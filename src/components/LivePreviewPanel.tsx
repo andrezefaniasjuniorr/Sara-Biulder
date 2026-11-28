@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import type { BuilderProjectContract, PreviewDevice, ProjectFiles } from '../types/builder';
 import { buildPreviewSrcDoc } from '../utils/previewBuilder';
-import { buildAiStudioExportPrompt } from '../utils/builderScaffolder';
+import { buildExternalStudioExportPrompt } from '../utils/builderScaffolder';
 import { GeneratedChatImageCard } from './GeneratedChatImageCard';
 import { downloadImageDataUrl, type SaraImageStyle } from '../services/imageGenService';
 
@@ -71,6 +71,8 @@ interface LivePreviewPanelProps {
     seed?: number
   ) => void;
   onUseGeneratedImageAsProfile?: (imageUrl: string) => Promise<void> | void;
+  onForceRebuildPreview?: () => void;
+  previewErrorNotice?: string | null;
 }
 
 export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
@@ -99,32 +101,50 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
   onRegenerateGeneratedImage,
   onTopQualityGeneratedImage,
   onUseGeneratedImageAsProfile,
+  onForceRebuildPreview,
+  previewErrorNotice = null,
 }) => {
   const [internalFullscreen, setInternalFullscreen] = useState(false);
-  const [showAiStudioModal, setShowAiStudioModal] = useState(false);
-  const [copiedAiPrompt, setCopiedAiPrompt] = useState(false);
+  const [showExternalStudioModal, setShowExternalStudioModal] = useState(false);
+  const [copiedExternalPrompt, setCopiedExternalPrompt] = useState(false);
   const isFullscreen =
     controlledFullscreen !== undefined ? controlledFullscreen : internalFullscreen;
   const toggleFullscreen = onToggleFullscreen || (() => setInternalFullscreen((v) => !v));
   const [debouncedFiles, setDebouncedFiles] = useState<ProjectFiles>(files);
-  const aiStudioPromptText = useMemo(
-    () => buildAiStudioExportPrompt(projectName, activeContract, files),
+  const prevIsBuildingRef = React.useRef(isBuilding);
+  const externalStudioPromptText = useMemo(
+    () => buildExternalStudioExportPrompt(projectName, activeContract, files),
     [projectName, activeContract, files]
   );
 
   useEffect(() => {
-    if (isBuilding) return;
+    const justFinishedBuild = prevIsBuildingRef.current && !isBuilding;
+    prevIsBuildingRef.current = isBuilding;
+
+    if (justFinishedBuild) {
+      setDebouncedFiles(files);
+      return;
+    }
 
     const timer = setTimeout(() => {
       setDebouncedFiles(files);
-    }, 150);
+    }, isBuilding ? 220 : 80);
     return () => clearTimeout(timer);
-  }, [files, isBuilding]);
+  }, [files, isBuilding, refreshSeed]);
 
   const srcDoc = useMemo(
-    () => buildPreviewSrcDoc(debouncedFiles),
-    [debouncedFiles, refreshSeed]
+    () => buildPreviewSrcDoc(debouncedFiles, { title: projectName || 'ESTÚDIO SARA' }),
+    [debouncedFiles, projectName, refreshSeed]
   );
+
+  const handleRebuildClick = () => {
+    setDebouncedFiles(files);
+    if (onForceRebuildPreview) {
+      onForceRebuildPreview();
+    } else {
+      onRefresh();
+    }
+  };
 
   const frameWidthClass =
     device === 'mobile'
@@ -147,6 +167,7 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
           <span>Sair da Apresentação</span>
         </button>
         <iframe
+          key={`pres_${refreshSeed}`}
           ref={iframeRef}
           title={`Apresentação — ${projectName}`}
           srcDoc={srcDoc}
@@ -206,11 +227,12 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
-            onClick={onRefresh}
-            className="px-2 py-1.5 rounded-lg bg-[#0A0A0F] border border-[#1F1F2E] text-[#A1A1AA] hover:text-white text-xs font-medium flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
-            title="Atualizar Preview"
+            onClick={handleRebuildClick}
+            className="px-2.5 py-1.5 rounded-lg bg-[#0A0A0F] border border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/15 hover:text-white text-xs font-medium flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+            title="Limpar cache e atualizar Preview"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
+            <RefreshCw className="w-3.5 h-3.5 text-emerald-300" />
+            <span>Atualizar Preview</span>
           </button>
 
           <button
@@ -224,12 +246,12 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
 
           <button
             type="button"
-            onClick={() => setShowAiStudioModal(true)}
+            onClick={() => setShowExternalStudioModal(true)}
             className="px-2.5 py-1.5 rounded-lg bg-[#0A0A0F] border border-cyan-500/40 text-cyan-200 hover:bg-cyan-500/15 text-xs font-medium flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
-            title="Gerar prompt completo para abrir no Google AI Studio"
+            title="Gerar prompt completo para abrir no Estúdio Externo"
           >
             <Sparkles className="w-3.5 h-3.5 text-cyan-300" />
-            <span className="hidden md:inline">Abrir no Google AI Studio</span>
+            <span className="hidden md:inline">Abrir no Estúdio Externo</span>
           </button>
 
           <button
@@ -264,18 +286,18 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
         </div>
       </div>
 
-      {/* Modal Abrir no Google AI Studio */}
-      {showAiStudioModal && (
+      {/* Modal Abrir no Estúdio Externo */}
+      {showExternalStudioModal && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-2xl rounded-2xl bg-[#0D1117] border border-cyan-500/40 shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
             <div className="px-4 py-3 border-b border-[#1E2433] flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-sm font-bold text-white">
                 <Sparkles className="w-4 h-4 text-cyan-400" />
-                <span>Abrir no Google AI Studio</span>
+                <span>Abrir no Estúdio Externo</span>
               </div>
               <button
                 type="button"
-                onClick={() => setShowAiStudioModal(false)}
+                onClick={() => setShowExternalStudioModal(false)}
                 className="p-1 rounded-lg text-[#A1A1AA] hover:text-white cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -283,11 +305,11 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
             </div>
             <div className="p-4 space-y-3 overflow-y-auto sara-scroll">
               <p className="text-xs text-[#A1A1AA] leading-relaxed">
-                Copia o prompt estruturado abaixo e cola no Google AI Studio para continuar ou expandir este projeto com toda a arquitetura, stack e pastas preservadas.
+                Copia o prompt estruturado abaixo e cola no teu Estúdio Externo para continuar ou expandir este projeto com toda a arquitetura, stack e pastas preservadas.
               </p>
               <textarea
                 readOnly
-                value={aiStudioPromptText}
+                value={externalStudioPromptText}
                 className="w-full h-64 rounded-xl bg-[#05080F] border border-[#1E2433] p-3 text-xs font-mono text-emerald-300 outline-none resize-none sara-scroll"
               />
             </div>
@@ -295,14 +317,14 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  navigator.clipboard?.writeText(aiStudioPromptText).catch(() => {});
-                  setCopiedAiPrompt(true);
-                  setTimeout(() => setCopiedAiPrompt(false), 2000);
+                  navigator.clipboard?.writeText(externalStudioPromptText).catch(() => {});
+                  setCopiedExternalPrompt(true);
+                  setTimeout(() => setCopiedExternalPrompt(false), 2000);
                 }}
                 className="px-3.5 py-2 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/50 text-cyan-100 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
               >
-                {copiedAiPrompt ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedAiPrompt ? 'Prompt Copiado!' : 'Copiar Prompt Completo'}</span>
+                {copiedExternalPrompt ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedExternalPrompt ? 'Prompt Copiado!' : 'Copiar Prompt Completo'}</span>
               </button>
               <a
                 href="https://aistudio.google.com/"
@@ -311,10 +333,23 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
                 className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-[#3B82F6] to-[#8B5CF6] text-white text-xs font-semibold flex items-center gap-1.5 hover:opacity-95"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
-                <span>Ir para Google AI Studio</span>
+                <span>Ir para Estúdio Externo</span>
               </a>
             </div>
           </div>
+        </div>
+      )}
+
+      {previewErrorNotice && (
+        <div className="px-3 py-2 bg-amber-950/90 border-b border-amber-500/50 text-xs text-amber-100 flex items-center justify-between gap-2 shrink-0">
+          <span>{previewErrorNotice}</span>
+          <button
+            type="button"
+            onClick={handleRebuildClick}
+            className="px-2 py-0.5 rounded bg-amber-500/25 border border-amber-400/50 text-[11px] font-semibold text-white cursor-pointer shrink-0"
+          >
+            Atualizar Preview
+          </button>
         </div>
       )}
 
@@ -322,6 +357,7 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
       <div className="relative flex-1 p-2 sm:p-3 flex items-center justify-center bg-[#07070B] overflow-hidden">
         <div className={`${frameWidthClass} overflow-hidden bg-[#0A0A0F] transition-all duration-200`}>
           <iframe
+            key={`preview_${refreshSeed}`}
             ref={iframeRef}
             title={`Preview ao vivo — ${projectName}`}
             srcDoc={srcDoc}

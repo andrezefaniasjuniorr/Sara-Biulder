@@ -1,4 +1,5 @@
 import type { ProjectFiles } from '../types/builder';
+import { deduplicateProjectFoldersAndFiles } from './builderScaffolder';
 
 function sortScriptFilesForExecution(paths: string[]): string[] {
   const rank = (p: string) => {
@@ -13,13 +14,17 @@ function sortScriptFilesForExecution(paths: string[]): string[] {
     if (lower.includes('scene')) return 8;
     if (lower.includes('page')) return 9;
     if (
-      lower.endsWith('app.js') ||
       lower.endsWith('main.js') ||
+      lower.endsWith('main.ts') ||
+      lower.endsWith('main.jsx') ||
+      lower.endsWith('main.tsx')
+    )
+      return 12;
+    if (
+      lower.endsWith('app.js') ||
       lower.endsWith('index.js') ||
       lower.endsWith('app.jsx') ||
       lower.endsWith('app.tsx') ||
-      lower.endsWith('main.ts') ||
-      lower.endsWith('main.tsx') ||
       lower.includes('/app/')
     )
       return 11;
@@ -165,9 +170,16 @@ function processScriptsForPreview(files: ProjectFiles, scriptPaths: string[]): {
     }
   }
 
+  const rawBody = chunks.join('\n\n');
+  const hasExplicitMount = /\b(createRoot|ReactDOM\.render)\b/.test(rawBody);
+  const autoMountFallback =
+    usesBabel && rawBody.trim() && !hasExplicitMount
+      ? `\n\n// === Auto-mount ESTÚDIO SARA ===\n;(function(){\n  var _rootEl = document.getElementById('root') || document.getElementById('app') || document.body.appendChild(Object.assign(document.createElement('div'), { id: 'root' }));\n  var _Comp = (typeof App !== 'undefined' ? App : (typeof Home !== 'undefined' ? Home : (typeof Main !== 'undefined' ? Main : null)));\n  if (_Comp && window.React && window.ReactDOM) {\n    if (window.ReactDOM.createRoot) { window.ReactDOM.createRoot(_rootEl).render(window.React.createElement(_Comp)); }\n    else if (window.ReactDOM.render) { window.ReactDOM.render(window.React.createElement(_Comp), _rootEl); }\n  }\n})();`
+      : '';
+
   return {
     externalImports,
-    bodyJs: chunks.join('\n\n'),
+    bodyJs: rawBody + autoMountFallback,
     usesBabel,
   };
 }
@@ -191,13 +203,14 @@ function escapeHtmlAttr(value: string): string {
  * (.html, .css, .js, .jsx, .ts, .tsx, .py, .json, .svg) + bibliotecas profissionais de gráficos & 3D.
  */
 export function buildPreviewSrcDoc(files: ProjectFiles, options: PreviewBuildOptions = {}): string {
-  const { forDeploy = false, title = 'Projeto Estúdio SARA' } = options;
-  const entries = Object.entries(files || {});
+  const { forDeploy = false, title = 'Projeto ESTÚDIO SARA' } = options;
+  const cleanFiles = deduplicateProjectFoldersAndFiles(files || {});
+  const entries = Object.entries(cleanFiles);
   const htmlEntry =
-    files['index.html'] !== undefined
-      ? files['index.html']
-      : files['web/index.html'] !== undefined
-      ? files['web/index.html']
+    cleanFiles['index.html'] !== undefined
+      ? cleanFiles['index.html']
+      : cleanFiles['web/index.html'] !== undefined
+      ? cleanFiles['web/index.html']
       : entries.find(([p]) => p.toLowerCase().endsWith('.html'))?.[1] || '';
 
   const cssEntries = entries
@@ -274,7 +287,7 @@ export function buildPreviewSrcDoc(files: ProjectFiles, options: PreviewBuildOpt
             </div>
           </div>
           <p class="text-[11px] text-slate-400 leading-relaxed">
-            Código Kotlin + Jetpack Compose completo em <code class="text-cyan-300">android-app/</code> pronto para descarregar e compilar no Android Studio.
+            Código Kotlin + Jetpack Compose completo em <code class="text-cyan-300">android-app/</code> pronto para descarregar e compilar no ambiente Android Kotlin.
           </p>
         </div>
       </div>
@@ -340,18 +353,55 @@ export function buildPreviewSrcDoc(files: ProjectFiles, options: PreviewBuildOpt
     }
   }
 
-  const { externalImports, bodyJs, usesBabel } = processScriptsForPreview(files, scriptPaths);
+  const { externalImports, bodyJs, usesBabel } = processScriptsForPreview(cleanFiles, scriptPaths);
   const useModuleScript = externalImports.length > 0 && !usesBabel;
   const usesMermaid =
     /\bmermaid\b/i.test(rawHtml) || entries.some(([p]) => /\.(mmd|mermaid)$/i.test(p));
   const hasPython = pythonFiles.length > 0;
 
+  // Garante sempre <div id="root"></div> quando há React/Babel e o HTML não possui root
+  if (usesBabel && !/id=["'](?:root|app)["']/i.test(bodyContent)) {
+    bodyContent = `<div id="root"></div>\n${bodyContent}`;
+  }
+
+  const safeBodyJs = bodyJs.replace(/<\/script>/gi, '<\\/script>');
   const userScriptBlock = bodyJs.trim()
     ? usesBabel
-      ? `<script type="text/babel" data-presets="react,typescript">\n${bodyJs}\n</script>`
+      ? `<script type="text/sara-tsx" id="__sara_babel_src">\n${safeBodyJs}\n</script>
+<script>
+  (function() {
+    function runSaraBabelPreview() {
+      var srcEl = document.getElementById('__sara_babel_src');
+      if (!srcEl) return;
+      var rawCode = srcEl.textContent || '';
+      if (!rawCode.trim()) return;
+      if (!window.Babel || typeof window.Babel.transform !== 'function') {
+        if (typeof window.__saraShowPreviewError === 'function') {
+          window.__saraShowPreviewError('Motor de compilação do preview indisponível.', 'index.html');
+        }
+        return;
+      }
+      try {
+        var compiled = window.Babel.transform(rawCode, { presets: ['react', 'typescript'] }).code;
+        (0, eval)(compiled);
+      } catch (err) {
+        var msg = (err && err.message) ? err.message : String(err);
+        console.error('Erro de compilação/execução:', msg);
+        if (typeof window.__saraShowPreviewError === 'function') {
+          window.__saraShowPreviewError(msg);
+        }
+      }
+    }
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', runSaraBabelPreview);
+    } else {
+      runSaraBabelPreview();
+    }
+  })();
+</script>`
       : useModuleScript
-      ? `<script type="module">\n${externalImports.join('\n')}\n\n${bodyJs}\n</script>`
-      : `<script>\ntry {\n${bodyJs}\n} catch (err) {\n  console.error('Erro de execução:', err && err.message ? err.message : err);\n}\n</script>`
+      ? `<script type="module">\ntry {\n${externalImports.join('\n')}\n\n${safeBodyJs}\n} catch (err) {\n  var m = (err && err.message) ? err.message : String(err);\n  console.error('Erro de execução:', m);\n  if (typeof window.__saraShowPreviewError === 'function') window.__saraShowPreviewError(m);\n}\n</script>`
+      : `<script>\ntry {\n${safeBodyJs}\n} catch (err) {\n  var m = (err && err.message) ? err.message : String(err);\n  console.error('Erro de execução:', m);\n  if (typeof window.__saraShowPreviewError === 'function') window.__saraShowPreviewError(m);\n}\n</script>`
     : '';
 
   const reactRuntimeShims = usesBabel
@@ -588,7 +638,48 @@ export function buildPreviewSrcDoc(files: ProjectFiles, options: PreviewBuildOpt
   const bridgeScript = `
     (function() {
       window.__SARA_PROJECT_FILES__ = ${JSON.stringify(projectDataMap).replace(/<\/script>/gi, '<\\/script>')};
+      var __saraPreviewHasError = false;
+      window.__saraShowPreviewError = function(rawErr, explicitMissing) {
+        if (__saraPreviewHasError) return;
+        __saraPreviewHasError = true;
+        var errText = String(rawErr || 'Erro inesperado no código');
+        var missingMatch = errText.match(/([A-Za-z0-9_./-]+\\.(?:tsx?|jsx?|css|html))|ReferenceError:\\s*(\\w+)\\s+is not defined/i);
+        var missingFile = explicitMissing || (missingMatch ? (missingMatch[1] || missingMatch[2]) : '');
+        var friendlyMsg = missingFile
+          ? 'O preview falhou porque falta ou tem erro em ' + missingFile + '. Vou corrigir agora.'
+          : 'O preview falhou ao carregar (' + errText.slice(0, 140) + '). Vou corrigir agora.';
+        try {
+          if (${forDeploy ? 'false' : 'true'}) {
+            window.parent.postMessage({
+              source: 'sara-preview-error',
+              message: errText,
+              missingFile: missingFile || undefined,
+              friendlyMessage: friendlyMsg
+            }, '*');
+          }
+        } catch (e) {}
+        try {
+          var host = document.getElementById('root') || document.body;
+          if (host) {
+            host.innerHTML =
+              '<div style="min-height:100vh;background:#090D16;color:#F8FAFC;display:flex;align-items:center;justify-content:center;padding:24px;font-family:Inter,system-ui,sans-serif;">' +
+              '<div style="max-width:460px;width:100%;background:#111827;border:1px solid rgba(245,158,11,0.45);border-radius:16px;padding:20px;box-shadow:0 12px 32px rgba(0,0,0,0.5);">' +
+              '<div style="font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#FBBF24;margin-bottom:8px;">ESTÚDIO SARA · Diagnóstico do Preview</div>' +
+              '<div style="font-size:14px;font-weight:600;color:#FFFFFF;line-height:1.5;margin-bottom:10px;">' + friendlyMsg.replace(/</g, '&lt;') + '</div>' +
+              '<div style="font-size:11px;font-family:monospace;color:#94A3B8;background:#05080F;border:1px solid #1E293B;border-radius:10px;padding:10px;word-break:break-word;">' + errText.slice(0, 260).replace(/</g, '&lt;') + '</div>' +
+              '</div></div>';
+          }
+        } catch (renderErr) {}
+      };
       ${consoleForwarding}
+
+      window.addEventListener('error', function(e) {
+        var target = e && e.target;
+        if (target && target.tagName === 'IMG') return;
+        if (e && e.message) {
+          window.__saraShowPreviewError(e.message);
+        }
+      });
 
       // Fallback automático para qualquer <img> externa que falhe ao carregar
       window.addEventListener('error', function(e) {
@@ -626,6 +717,14 @@ export function buildPreviewSrcDoc(files: ProjectFiles, options: PreviewBuildOpt
           });
           obs.observe(document.body, { childList: true, subtree: true });
         }
+        setTimeout(function() {
+          if (__saraPreviewHasError || !document.body) return;
+          var hasVisibleText = (document.body.innerText || '').trim().length > 0;
+          var hasVisualEl = Boolean(document.body.querySelector('canvas, svg, img, video, input, button, iframe'));
+          if (!hasVisibleText && !hasVisualEl && ${isBlank ? 'false' : 'true'}) {
+            window.__saraShowPreviewError('Nenhum componente foi montado no #root.', 'src/main.tsx');
+          }
+        }, 1250);
       });
     })();
   `;

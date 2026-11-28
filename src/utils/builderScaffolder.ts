@@ -41,6 +41,152 @@ function slugifyName(name: string): string {
   );
 }
 
+const FOLDER_ALIAS_MAP: Array<[RegExp, string]> = [
+  [/^(src\/)?servicos\//i, '$1services/'],
+  [/^(src\/)?componentes\//i, '$1components/'],
+  [/^(src\/)?paginas\//i, '$1pages/'],
+  [/^(src\/)?utilitarios\//i, '$1utils/'],
+  [/^(src\/)?estilos\//i, '$1styles/'],
+  [/^(src\/)?modelos\//i, '$1types/'],
+  [/^(src\/)?tipos\//i, '$1types/'],
+  [/^(src\/)?ganchos\//i, '$1hooks/'],
+  [/^(src\/)?contextos\//i, '$1contexts/'],
+];
+
+/**
+ * Normaliza caminhos de ficheiros e remove pastas duplicadas (ex: src/servicos vs src/services)
+ * garantindo que apenas uma versão canónica de cada ficheiro permaneça no projeto.
+ */
+export function deduplicateProjectFoldersAndFiles(files: ProjectFiles): ProjectFiles {
+  const result: ProjectFiles = {};
+  const entries = Object.entries(files || {});
+
+  for (const [rawPath, content] of entries) {
+    if (!rawPath) continue;
+    let normalized = rawPath.trim().replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '').replace(/\/{2,}/g, '/');
+    if (!normalized) continue;
+
+    let isAliasPath = false;
+    for (const [pattern, replacement] of FOLDER_ALIAS_MAP) {
+      if (pattern.test(normalized)) {
+        normalized = normalized.replace(pattern, replacement);
+        isAliasPath = true;
+      }
+    }
+
+    const existing = result[normalized];
+    if (existing === undefined) {
+      result[normalized] = content ?? '';
+    } else if (!isAliasPath && String(content || '').trim()) {
+      result[normalized] = content;
+    } else if (!String(existing || '').trim() && String(content || '').trim()) {
+      result[normalized] = content;
+    }
+  }
+
+  // Evita colisão entre ficheiro solto na raiz (App.tsx) e src/App.tsx quando ambos existem
+  if (result['src/App.tsx'] !== undefined && result['App.tsx'] !== undefined) {
+    if (!String(result['src/App.tsx'] || '').trim()) {
+      result['src/App.tsx'] = result['App.tsx'];
+    }
+    delete result['App.tsx'];
+  }
+  if (result['src/main.tsx'] !== undefined && result['src/main.jsx'] !== undefined) {
+    delete result['src/main.jsx'];
+  }
+
+  return result;
+}
+
+/**
+ * Garante que quando existem ficheiros React/TSX, existe um /src/main.tsx válido e um index.html
+ * com <div id="root"></div> apontando corretamente para a entrada.
+ */
+export function ensurePreviewEntryIntegrity(
+  files: ProjectFiles,
+  projectName = 'ESTÚDIO SARA'
+): ProjectFiles {
+  const next = deduplicateProjectFoldersAndFiles(files);
+  const keys = Object.keys(next);
+  const hasReactTsxFiles = keys.some(
+    (k) =>
+      /\.(tsx|jsx)$/i.test(k) &&
+      !/\.config\./i.test(k) &&
+      Boolean(String(next[k] || '').trim())
+  );
+
+  if (!hasReactTsxFiles) {
+    return next;
+  }
+
+  const appFile =
+    keys.find((k) => /^(web\/)?src\/App\.(tsx|jsx)$/i.test(k)) ||
+    keys.find((k) => /^(web\/)?App\.(tsx|jsx)$/i.test(k)) ||
+    keys.find((k) => /^(web\/)?src\/app\/page\.(tsx|jsx)$/i.test(k));
+
+  const mainPath = keys.find((k) => /^(web\/)?src\/main\.(tsx|jsx|ts|js)$/i.test(k));
+
+  if (!mainPath && appFile) {
+    const isWebPrefixed = appFile.startsWith('web/');
+    const targetMain = `${isWebPrefixed ? 'web/' : ''}src/main.tsx`;
+    const relApp = appFile
+      .replace(/^web\//, '')
+      .replace(/^src\//, './')
+      .replace(/\.(tsx|jsx)$/i, '');
+    const importTarget = relApp.startsWith('./') ? relApp : `./${relApp.replace(/^\//, '')}`;
+    next[targetMain] = `import React from 'react';
+import ReactDOM from 'react-dom/client';
+import App from '${importTarget}';
+
+const rootEl = document.getElementById('root');
+if (rootEl) {
+  ReactDOM.createRoot(rootEl).render(
+    <React.StrictMode>
+      <App />
+    </React.StrictMode>
+  );
+}
+`;
+  }
+
+  const indexKey = next['web/index.html'] !== undefined && !next['index.html'] ? 'web/index.html' : 'index.html';
+  const currentHtml = String(next[indexKey] || '').trim();
+  if (!currentHtml) {
+    next[indexKey] = `<!doctype html>
+<html lang="pt">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>${projectName}</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+`;
+  } else {
+    let patchedHtml = currentHtml;
+    if (!/id=["']root["']/i.test(patchedHtml)) {
+      if (/<body[^>]*>/i.test(patchedHtml)) {
+        patchedHtml = patchedHtml.replace(/<body([^>]*)>/i, '<body$1>\n    <div id="root"></div>');
+      } else {
+        patchedHtml = `<div id="root"></div>\n${patchedHtml}`;
+      }
+    }
+    if (!/\/src\/main\.(tsx|jsx|ts|js)/i.test(patchedHtml) && !/type=["']module["']/i.test(patchedHtml)) {
+      if (/<\/body>/i.test(patchedHtml)) {
+        patchedHtml = patchedHtml.replace(/<\/body>/i, '    <script type="module" src="/src/main.tsx"></script>\n  </body>');
+      } else {
+        patchedHtml += '\n<script type="module" src="/src/main.tsx"></script>';
+      }
+    }
+    next[indexKey] = patchedHtml;
+  }
+
+  return next;
+}
+
 /**
  * Varre todas as importações em ficheiros JS/TS/JSX/TSX e garante que
  * nenhuma dependência fique em falta no package.json nem ficheiros de config essenciais.
@@ -49,10 +195,10 @@ export function ensureCompleteProjectScaffoldAndDeps(
   files: ProjectFiles,
   contract: BuilderProjectContract | null | undefined
 ): { files: ProjectFiles; addedDeps: string[] } {
-  const next: ProjectFiles = { ...files };
+  const next: ProjectFiles = deduplicateProjectFoldersAndFiles(files);
   const addedDeps: string[] = [];
   const stack = contract?.stack || 'nextjs-vite-tsx';
-  const projectName = contract?.projectName || 'Projeto SARA';
+  const projectName = contract?.projectName || 'Projeto ESTÚDIO SARA';
   const slug = slugifyName(projectName);
 
   // Limpa comentários proibidos ("TODO", "aqui falta") caso alguma camada tenha deixado resíduo
@@ -323,20 +469,20 @@ npm run dev
 }
 ${
   needsAndroidScaffold
-    ? `\n### Android (Kotlin + Jetpack Compose)\nAbre a pasta \`android-app\` no Android Studio e executa \`app\` num emulador ou telemóvel.\n`
+    ? `\n### Android (Kotlin + Jetpack Compose)\nAbre a pasta \`android-app\` no teu ambiente Android Kotlin e executa \`app\` num emulador ou telemóvel.\n`
     : ''
 }
 `;
   }
 
-  return { files: next, addedDeps };
+  return { files: ensurePreviewEntryIntegrity(next, projectName), addedDeps };
 }
 
 /**
- * Gera um prompt completo e estruturado pronto para colar no Google AI Studio
- * (botão "Abrir no Google AI Studio").
+ * Gera um prompt completo e estruturado pronto para colar num estúdio externo
+ * (botão "Abrir no Estúdio Externo").
  */
-export function buildAiStudioExportPrompt(
+export function buildExternalStudioExportPrompt(
   projectName: string,
   contract: BuilderProjectContract | null | undefined,
   files: ProjectFiles

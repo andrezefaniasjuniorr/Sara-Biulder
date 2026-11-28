@@ -520,7 +520,7 @@ function buildResultFromJsonFallback(
       ? data.files
       : undefined;
   const hasFiles = Boolean(files);
-  const modelUsed = data?.modelUsed || 'gemini-4-hydrogen';
+  const modelUsed = data?.modelUsed || 'sara-builder-core';
 
   const meta: StreamMeta = {
     mode: hasFiles ? 'builder' : data?.mode === 'conversation' ? 'conversation' : 'builder',
@@ -573,7 +573,7 @@ function buildResultFromJsonFallback(
     strategicImprovements: meta.strategicImprovements,
     proactiveSuggestion: data?.proactiveSuggestion,
     assumedNotes: Array.isArray(data?.assumedNotes) ? data.assumedNotes : [],
-    engineLabel: isOwner ? `${modelUsed}${customKey ? ' + TXT' : ''}` : 'SARA OS',
+    engineLabel: 'SARA BUILDER',
     modelUsed,
     codeBlocks: files ? filesToCodeBlocks(files) : undefined,
     steps: (meta.steps || []).map((label, idx) => ({
@@ -801,7 +801,7 @@ export async function runSaraStream(params: {
     const decoder = new TextDecoder('utf-8');
     let sseBuffer = '';
     let rawModelText = '';
-    let modelUsed = 'gemini-4-hydrogen';
+    let modelUsed = 'sara-builder-core';
     let metaSent = false;
     let streamErroredMessage = '';
     let streamRetryable = false;
@@ -958,7 +958,7 @@ export async function runSaraStream(params: {
       missingFeatures: lastParsed.meta?.missingFeatures,
       strategicImprovements: lastParsed.meta?.strategicImprovements,
       proactiveSuggestion: lastParsed.meta?.suggestion,
-      engineLabel: isOwner ? `${modelUsed}${customKey ? ' + TXT' : ''}` : 'SARA OS',
+      engineLabel: 'SARA BUILDER',
       modelUsed,
       codeBlocks: hasFiles ? filesToCodeBlocks(lastParsed.files) : undefined,
       steps: stepLabels.map((label, idx) => ({
@@ -1119,7 +1119,7 @@ export async function askSaraBuilderStep(params: {
       : undefined,
     strategicImprovements: Array.isArray(data.strategicImprovements) ? data.strategicImprovements : undefined,
     assumedNotes: Array.isArray(data.assumedNotes) ? data.assumedNotes : [],
-    engineLabel: isOwner ? data.modelUsed || 'gemini-4-hydrogen' : 'SARA OS',
+    engineLabel: 'ESTÚDIO SARA',
     modelUsed: data.modelUsed,
     codeBlocks: data.files ? filesToCodeBlocks(data.files) : undefined,
   };

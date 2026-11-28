@@ -74,6 +74,10 @@ import type {
 } from './types/location';
 import { createStarterProject } from './utils/starterProject';
 import {
+  deduplicateProjectFoldersAndFiles,
+  ensurePreviewEntryIntegrity,
+} from './utils/builderScaffolder';
+import {
   askSaraBuilderStep,
   fetchSaraFastKickoff,
   filesToCodeBlocks,
@@ -203,6 +207,7 @@ import {
   isSaraCallMode as isSaraCallModeFlag,
   isSaraSilenced as isSaraSilencedFlag,
   isWithinStopCooldown,
+  parseBuilderCommandGate,
   parseVoiceCommand,
   pauseVoiceReading,
   playCompletionChime,
@@ -742,6 +747,8 @@ export default function App() {
   const [isEditorFullscreen, setIsEditorFullscreen] = useState(false);
   const [isPreviewFullscreen, setIsPreviewFullscreen] = useState(false);
   const [isPresentationMode, setIsPresentationMode] = useState(false);
+  const [previewErrorNotice, setPreviewErrorNotice] = useState<string | null>(null);
+  const lastAutoPreviewFixRef = useRef<{ msg: string; ts: number }>({ msg: '', ts: 0 });
   const [previewGeneratedImage, setPreviewGeneratedImage] =
     useState<GeneratedPreviewImageState | null>(null);
   const lastBuilderImageRef = useRef<GeneratedPreviewImageState | null>(null);
@@ -2390,14 +2397,44 @@ export default function App() {
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
-      if (event.data?.source !== 'sara-preview-console') return;
-      const level = event.data.level || 'log';
-      const message = String(event.data.message || '');
-      addConsoleLog(level, message);
+      if (event.data?.source === 'sara-preview-console') {
+        const level = event.data.level || 'log';
+        const message = String(event.data.message || '');
+        addConsoleLog(level, message);
+        return;
+      }
+
+      if (event.data?.source === 'sara-preview-error') {
+        const rawErr = String(event.data.message || 'Erro ao renderizar preview');
+        const friendlyErr = String(
+          event.data.friendlyMessage ||
+            `O preview falhou porque falta algo no código (${rawErr.slice(0, 120)}). Vou corrigir agora.`
+        );
+        setPreviewErrorNotice(friendlyErr);
+        addConsoleLog('error', rawErr);
+
+        if (workspaceModeRef.current === 'builder') {
+          const now = Date.now();
+          const prev = lastAutoPreviewFixRef.current;
+          const isSameCooldown = prev.msg === rawErr && now - prev.ts < 15000;
+          if (!isSameCooldown && !missionAbortRef.current) {
+            lastAutoPreviewFixRef.current = { msg: rawErr, ts: now };
+            showToast(friendlyErr);
+            setTimeout(() => {
+              handleSendMessageRef.current?.(
+                `Sara, corrigir este erro do preview mantendo o projeto completo e funcional: "${rawErr}"`,
+                undefined,
+                undefined,
+                'voice'
+              );
+            }, 120);
+          }
+        }
+      }
     };
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [addConsoleLog]);
+  }, [addConsoleLog, showToast]);
 
   const replaceCurrentProjectFiles = useCallback(
     (
@@ -2407,10 +2444,11 @@ export default function App() {
       merge = false,
       snapshotLabel?: string
     ) => {
+      setPreviewErrorNotice(null);
       setProjects((prev) =>
         prev.map((proj) => {
           if (proj.id !== currentProjectId) return proj;
-          const nextFiles = merge ? { ...proj.files, ...newFiles } : { ...newFiles };
+          const rawNextFiles = merge ? { ...proj.files, ...newFiles } : { ...newFiles };
 
           let nextVersions = proj.versions || [];
           if (snapshotLabel && Object.values(proj.files).some((v) => v?.trim())) {
@@ -2434,11 +2472,16 @@ export default function App() {
           const resolvedProjectType =
             merge && !isProjectBlank(proj.files) ? proj.type : newType || proj.type;
 
+          const cleanFiles = ensurePreviewEntryIntegrity(
+            deduplicateProjectFoldersAndFiles(rawNextFiles),
+            resolvedProjectName
+          );
+
           return {
             ...proj,
             name: resolvedProjectName,
             type: resolvedProjectType,
-            files: nextFiles,
+            files: cleanFiles,
             versions: nextVersions,
             updatedAt: new Date().toISOString(),
           };
@@ -2465,6 +2508,94 @@ export default function App() {
     },
     [currentProject.versions, replaceCurrentProjectFiles, showToast, addConsoleLog]
   );
+
+  const persistContractForProject = useCallback(
+    (
+      nextContract: BuilderProjectContract | null,
+      overrideFiles?: ProjectFiles,
+      overrideName?: string,
+      overrideType?: ProjectType
+    ) => {
+      activeContractRef.current = nextContract;
+      setActiveContract(nextContract);
+      const baseProj = currentProjectRef.current;
+      if (!effectiveStorageUid || !baseProj) return;
+      const updated = updateProjectStateFromRecord(
+        {
+          ...baseProj,
+          name: overrideName || baseProj.name,
+          type: overrideType || baseProj.type,
+          files: overrideFiles || baseProj.files,
+        },
+        {
+          goal: nextContract?.purpose || nextContract?.initialPrompt || baseProj.name,
+          lastStepDone: nextContract?.completedParts?.slice(-1)[0] || 'Contrato atualizado',
+          nextStep:
+            nextContract?.partsQueue?.[nextContract.currentPartIndex]?.title ||
+            'Estrutura definida',
+          missingFeatures: nextContract
+            ? nextContract.partsQueue
+                .filter((p) => p.status !== 'done')
+                .map((p) => p.title)
+            : [],
+          contract: nextContract,
+        },
+        effectiveStorageUid
+      );
+      salvarEstadoProjetoFirebase(updated, effectiveStorageUid).catch(() => {});
+    },
+    [effectiveStorageUid]
+  );
+
+  const handleCleanProject = useCallback(() => {
+    const rawFiles = currentProjectRef.current.files || {};
+    const beforeCount = Object.keys(rawFiles).length;
+    const cleaned = ensurePreviewEntryIntegrity(
+      deduplicateProjectFoldersAndFiles(rawFiles),
+      currentProjectRef.current.name
+    );
+    const afterKeys = Object.keys(cleaned);
+    replaceCurrentProjectFiles(cleaned, undefined, undefined, false, 'Limpeza do projeto');
+    if (!cleaned[activeFile]) {
+      setActiveFile(cleaned['index.html'] ? 'index.html' : afterKeys[0] || 'index.html');
+    }
+    latestErrorsRef.current = [];
+    setPreviewErrorNotice(null);
+    setConsoleLogs([]);
+    setRefreshSeed((s) => s + 1);
+    setMobileTab('preview');
+    const removedCount = Math.max(0, beforeCount - afterKeys.length);
+    addConsoleLog(
+      'success',
+      `[Limpeza] Projeto organizado (${afterKeys.length} ficheiros ativos, ${removedCount} duplicados removidos).`
+    );
+    showToast('Projeto limpo e preview reconstruído!');
+  }, [activeFile, addConsoleLog, replaceCurrentProjectFiles, showToast]);
+
+  const handleForceRebuildPreview = useCallback(() => {
+    const rawFiles = currentProjectRef.current.files || {};
+    const cleaned = ensurePreviewEntryIntegrity(
+      deduplicateProjectFoldersAndFiles(rawFiles),
+      currentProjectRef.current.name
+    );
+    const rawKeys = Object.keys(rawFiles);
+    const cleanKeys = Object.keys(cleaned);
+    const changed =
+      rawKeys.length !== cleanKeys.length ||
+      cleanKeys.some((k) => cleaned[k] !== rawFiles[k]);
+    if (changed) {
+      replaceCurrentProjectFiles(cleaned, undefined, undefined, false);
+    }
+    latestErrorsRef.current = [];
+    setPreviewErrorNotice(null);
+    setRefreshSeed((s) => s + 1);
+    setShowProjectsModal(false);
+    setShowSettingsModal(false);
+    setShowDeployModal(false);
+    setIsEditorFullscreen(false);
+    setMobileTab('preview');
+    showToast('Preview atualizado');
+  }, [replaceCurrentProjectFiles, showToast]);
 
   const handleSaveProjectToFirebase = useCallback(async () => {
     if (!effectiveStorageUid) {
@@ -3299,14 +3430,17 @@ Executa apenas esta etapa de forma 100% completa, real e funcional, mantendo os 
             forceSpeak: true,
           });
         } else {
+          setIsEditorFullscreen(false);
+          setMobileTab('preview');
+          setRefreshSeed((s) => s + 1);
           speakAsSara(
             finalReport.sleptOvernight
-              ? `Terminei enquanto descansavas! O projeto ${resolvedName} já está pronto.`
+              ? `Pronto, vê o preview. Terminei ${resolvedName} enquanto descansavas!`
               : errorsFixed > 0
-              ? `Tudo fechado! Concluí ${plannedTasks.length} etapas e corrigi ${errorsFixed} erros.`
-              : `Tudo pronto no ${resolvedName}, e já está testado.`,
+              ? `Pronto, vê o preview. Concluí ${plannedTasks.length} etapas e corrigi ${errorsFixed} erros.`
+              : `Pronto, vê o preview. O projeto ${resolvedName} já está construído e testado.`,
             voiceEnabledRef.current,
-            { level: 'short' }
+            { level: 'short', forceSpeak: true }
           );
         }
       } catch (err: any) {
@@ -3724,6 +3858,22 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         return;
       }
 
+      if (workspaceModeRef.current === 'builder') {
+        missionAbortRef.current = true;
+        setIsThinking(false);
+        setLiveBuild((prev) =>
+          prev.isBuilding
+            ? {
+                isBuilding: false,
+                phase: 'idle',
+                elapsedSeconds: 0,
+                steps: [],
+                createdFiles: [],
+              }
+            : prev
+        );
+      }
+
       if (speakAck) {
         speakAsSara(getVariedStopAckSpeech(), voiceEnabledRef.current, {
           level: 'short',
@@ -4104,6 +4254,18 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
 
       if (cmd.type === 'stop_all_and_pause') {
         stopSaraSpeech();
+        if (workspaceModeRef.current === 'builder') {
+          missionAbortRef.current = true;
+          setIsThinking(false);
+          setLiveBuild({
+            isBuilding: false,
+            phase: 'idle',
+            elapsedSeconds: 0,
+            steps: [],
+            createdFiles: [],
+          });
+          showToast('Construção parada');
+        }
         if (getVoiceReadingStatus().active && !getVoiceReadingStatus().paused) {
           pauseVoiceReading();
         }
@@ -4149,7 +4311,29 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         return true;
       }
       if (cmd.type === 'cancel_pending') {
-        cancelConfirmedAction();
+        if (pendingConfirmationRef.current) {
+          cancelConfirmedAction();
+        } else if (workspaceModeRef.current === 'builder') {
+          missionAbortRef.current = true;
+          stopSaraSpeech();
+          setManualProposal(EMPTY_MANUAL_PROPOSAL);
+          if (activeContractRef.current && !activeContractRef.current.locked) {
+            persistContractForProject(null);
+          }
+          setIsThinking(false);
+          setLiveBuild({
+            isBuilding: false,
+            phase: 'idle',
+            elapsedSeconds: 0,
+            steps: [],
+            createdFiles: [],
+          });
+          showToast('Ação cancelada');
+          speakAsSara('Entendido, cancelei a operação atual.', voiceEnabledRef.current, {
+            level: 'short',
+            forceSpeak: true,
+          });
+        }
         return true;
       }
 
@@ -4732,6 +4916,72 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         return true;
       }
 
+      if (cmd.type === 'exit_manual') {
+        setManualProposal(EMPTY_MANUAL_PROPOSAL);
+        if (activeContractRef.current && !activeContractRef.current.locked) {
+          persistContractForProject(null);
+        }
+        showToast('Saí do modo manual');
+        speakAsSara(
+          'Saí do modo manual. Diz um comando quando quiseres continuar ou construir.',
+          voiceEnabledRef.current,
+          { level: 'short', forceSpeak: true }
+        );
+        return true;
+      }
+
+      if (cmd.type === 'exit_automatic') {
+        handleSwitchMode('manual', 'Saí do modo automático. Agora estou em modo manual.');
+        return true;
+      }
+
+      if (cmd.type === 'clean_project') {
+        handleCleanProject();
+        speakAsSara(
+          'Projeto limpo, pastas duplicadas removidas e preview reconstruído.',
+          voiceEnabledRef.current,
+          { level: 'short', forceSpeak: true }
+        );
+        return true;
+      }
+
+      if (cmd.type === 'deploy_project') {
+        if (isOwner && getSavedGitHubToken()) {
+          try {
+            showToast('A preparar e enviar deploy...');
+            const res = await pushProjectToGitHub({
+              projectName: currentProject.name,
+              files: currentProject.files,
+            });
+            addConsoleLog('success', `[Deploy] Publicado em ${res.repoUrl}`);
+            showToast(`Deploy concluído: ${res.repoUrl}`);
+            setShowDeployModal(true);
+            speakAsSara(
+              `Deploy concluído para ${currentProject.name}. O link já está disponível no painel de deploy.`,
+              voiceEnabledRef.current,
+              { level: 'short', forceSpeak: true }
+            );
+          } catch {
+            setShowDeployModal(true);
+            showToast('Painel de deploy aberto');
+            speakAsSara(
+              'Abri o painel de deploy para concluir a publicação.',
+              voiceEnabledRef.current,
+              { level: 'short', forceSpeak: true }
+            );
+          }
+        } else {
+          setShowDeployModal(true);
+          showToast('Painel de deploy aberto');
+          speakAsSara(
+            `Abri o painel de deploy com o projeto ${currentProject.name} pronto para publicar.`,
+            voiceEnabledRef.current,
+            { level: 'short', forceSpeak: true }
+          );
+        }
+        return true;
+      }
+
       if (cmd.type === 'switch_automatic') {
         if (cmd.goal) {
           await runAutonomousMission(cmd.goal, { contextCue: cmd.contextCue, source: 'voice' });
@@ -4936,15 +5186,9 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
           level: 'short',
           forceSpeak: true,
         });
-        setShowProjectsModal(false);
-        setShowSettingsModal(false);
-        setShowDeployModal(false);
         setIsPresentationMode(false);
-        setIsEditorFullscreen(false);
         setIsPreviewFullscreen(false);
-        setMobileTab('preview');
-        setRefreshSeed((s) => s + 1);
-        showToast('Preview aberto');
+        handleForceRebuildPreview();
         return true;
       }
 
@@ -5299,8 +5543,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
       }
 
       if (cmd.type === 'refresh_preview') {
-        setRefreshSeed((s) => s + 1);
-        showToast('Preview atualizado');
+        handleForceRebuildPreview();
         speakAsSara(`Preview recarregado${callerVoc}.`, voiceEnabledRef.current, {
           level: 'short',
           forceSpeak: true,
@@ -5505,6 +5748,9 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
       handleToggleAppearOnMap,
       handlePermitBackground,
       handleStopBackground,
+      handleCleanProject,
+      handleForceRebuildPreview,
+      persistContractForProject,
     ]
   );
 
@@ -6158,49 +6404,11 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
     [runBuilderImageGeneration, session?.userId, showToast]
   );
 
-  // ==================== SARA BUILDER V2 (5 Chaves Gemini + Contrato Fixo + Construção por Partes) ====================
+  // ==================== SARA BUILDER V2 (Contrato Fixo + Construção por Partes) ====================
   useEffect(() => {
     const saved = loadActiveProjectState(currentProjectId, effectiveStorageUid || undefined);
     setActiveContract(saved?.contract || null);
   }, [currentProjectId, effectiveStorageUid]);
-
-  const persistContractForProject = useCallback(
-    (
-      nextContract: BuilderProjectContract | null,
-      overrideFiles?: ProjectFiles,
-      overrideName?: string,
-      overrideType?: ProjectType
-    ) => {
-      activeContractRef.current = nextContract;
-      setActiveContract(nextContract);
-      const baseProj = currentProjectRef.current;
-      if (!effectiveStorageUid || !baseProj) return;
-      const updated = updateProjectStateFromRecord(
-        {
-          ...baseProj,
-          name: overrideName || baseProj.name,
-          type: overrideType || baseProj.type,
-          files: overrideFiles || baseProj.files,
-        },
-        {
-          goal: nextContract?.purpose || nextContract?.initialPrompt || baseProj.name,
-          lastStepDone: nextContract?.completedParts?.slice(-1)[0] || 'Contrato atualizado',
-          nextStep:
-            nextContract?.partsQueue?.[nextContract.currentPartIndex]?.title ||
-            'Estrutura definida',
-          missingFeatures: nextContract
-            ? nextContract.partsQueue
-                .filter((p) => p.status !== 'done')
-                .map((p) => p.title)
-            : [],
-          contract: nextContract,
-        },
-        effectiveStorageUid
-      );
-      salvarEstadoProjetoFirebase(updated, effectiveStorageUid).catch(() => {});
-    },
-    [effectiveStorageUid]
-  );
 
   const executeBuilderV2Part = useCallback(
     async (
@@ -6385,6 +6593,11 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
             steps: [],
             createdFiles: [],
           });
+          if (!hasNext) {
+            setIsEditorFullscreen(false);
+            setMobileTab('preview');
+            setRefreshSeed((s) => s + 1);
+          }
           showToast(
             hasNext
               ? `Parte ${idx + 1} concluída! Pronta para "${nextPart?.title}".`
@@ -6393,7 +6606,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
           speakAsSara(
             hasNext
               ? `Parte ${idx + 1} de ${workingContract.projectName} pronta e testada${callerVoc}. Queres avançar para ${nextPart?.title}?`
-              : `Projeto ${workingContract.projectName} concluído e validado${callerVoc}. Já podes testar no preview ou descarregar.`,
+              : `Pronto, vê o preview. O projeto ${workingContract.projectName} está concluído e validado${callerVoc}.`,
             voiceEnabledRef.current,
             { level: 'medium', forceSpeak: true }
           );
@@ -6771,18 +6984,88 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
       const nowTime = new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' });
       const attachSummary = attachments?.length ? attachments.map((a) => a.name).join(', ') : undefined;
       const hasMediaOrFiles = Boolean(image) || Boolean(attachments && attachments.length > 0);
+      const builderGate = parseBuilderCommandGate(trimmed);
+      const contractNowForGate = activeContractRef.current;
+      const isPendingProposalApproval =
+        agentModeRef.current === 'manual' &&
+        manualProposal.active &&
+        (isApprovalMessage(trimmed) || isRejectionOrCancelMessage(trimmed));
+      const isPendingV2Approval =
+        Boolean(contractNowForGate) &&
+        (contractNowForGate!.phase === 'awaiting_approval' ||
+          contractNowForGate!.phase === 'building_parts') &&
+        (isApprovalMessage(trimmed) || isRejectionOrCancelMessage(trimmed));
+      const isReplyToV2Briefing =
+        Boolean(contractNowForGate) &&
+        contractNowForGate!.phase === 'briefing' &&
+        !isPureConversationIntent(trimmed, false, false, hasExistingCode);
+
+      const isExplicitBugFixOnCode =
+        hasExistingCode &&
+        (builderGate.kind === 'fix' ||
+          (/\b(corrige|corrigir|conserta|consertar|repara|resolve)\b.*\b(erro|bug|falha|console|preview)\b/i.test(
+            trimmed
+          ) &&
+            !isVoice));
+
+      const hasExplicitCodeIntent =
+        hasMediaOrFiles ||
+        builderGate.isExplicitBuilderCommand ||
+        isExplicitBugFixOnCode ||
+        isPendingProposalApproval ||
+        isPendingV2Approval ||
+        isReplyToV2Briefing;
+
       const isPureChatRequest =
         !hasMediaOrFiles &&
-        isPureConversationIntent(trimmed, false, false, hasExistingCode);
+        (!hasExplicitCodeIntent || isPureConversationIntent(trimmed, false, false, hasExistingCode));
 
       markUserActivity(isPureChatRequest ? 'chat' : 'builder');
 
+      // REGRA DE OURO DO ESTÚDIO SARA: sem palavra de comando explícita (CONSTRUIR / CRIAR / CORRIGIR / FAZ)
+      // nem resposta de aprovação ativa, fica em CONVERSA pura e NUNCA altera código ou avança etapas.
+      if (
+        workspaceModeRef.current === 'builder' &&
+        !isPlatformOnly &&
+        !hasExplicitCodeIntent
+      ) {
+        const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
+        const looksUnclearBuilderVoice =
+          isVoice &&
+          wordCount <= 3 &&
+          !isPureConversationIntent(trimmed, false, false, hasExistingCode);
+
+        if (looksUnclearBuilderVoice) {
+          const askIntent = 'Não percebi, queres que eu construa ou só conversamos?';
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `sara_ask_${Date.now()}`,
+              sender: 'sara',
+              text: askIntent,
+              timestamp: nowTime,
+              mode: 'conversation',
+              voiceDelivered: true,
+            },
+          ]);
+          speakAsSara(askIntent, voiceEnabledRef.current, { level: 'short', forceSpeak: true });
+          return;
+        }
+      }
+
+      // Em Modo AUTOMÁTICO, comando explícito de construção executa direto até concluir e mostrar preview
+      if (
+        !isPlatformOnly &&
+        !hasMediaOrFiles &&
+        agentModeRef.current === 'automatic' &&
+        builderGate.isExplicitBuilderCommand &&
+        builderGate.kind === 'build'
+      ) {
+        await runAutonomousMission(builderGate.goalText || trimmed, { source });
+        return;
+      }
+
       // ========== FLUXO OBRIGATÓRIO SARA BUILDER V2 (PASSO 1 Briefing -> PASSO 2 Estrutura -> PASSO 3 Aprovação -> PASSO 4 Construir por Partes) ==========
-      const isExplicitBugFixOnCode =
-        hasExistingCode &&
-        /\b(corrige|corrigir|conserta|consertar|repara|resolve)\b.*\b(erro|bug|falha|console|preview)\b/i.test(
-          trimmed
-        );
       const wantsSwitchProjectCmd = /^(sara[,\s]+)?(muda|mudar|troca|trocar)\s+de\s+projeto\b/i.test(
         trimmed
       );
@@ -7170,7 +7453,13 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
       }
 
       // No MODO MANUAL: se já há uma proposta aguardando aprovação/colaboração (mantido para fluxos com anexos/legado)
-      if (!isPlatformOnly && agentModeRef.current === 'manual' && manualProposal.active && !hasMediaOrFiles) {
+      if (
+        !isPlatformOnly &&
+        agentModeRef.current === 'manual' &&
+        manualProposal.active &&
+        !hasMediaOrFiles &&
+        hasExplicitCodeIntent
+      ) {
         if (isRejectionOrCancelMessage(trimmed)) {
           setManualProposal(EMPTY_MANUAL_PROPOSAL);
           const cancelReply =
@@ -7201,7 +7490,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         // Se respondeu com uma pergunta sobre a proposta (ex: "o que sugeres?"), responde em voz sem perder o plano
         const isQuestionOnProposal =
           isPureChatRequest || (/\?$/.test(trimmed) && !/\b(faz|executa|avanca|adiciona|coloca|muda|usa)\b/i.test(trimmed));
-        if (!isQuestionOnProposal) {
+        if (!isQuestionOnProposal && builderGate.isExplicitBuilderCommand) {
           const updatedQueue = manualProposal.stepsQueue.map((item, idx) =>
             idx === manualProposal.currentStepIndex
               ? {
@@ -7225,10 +7514,11 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         }
       }
 
-      // No MODO AUTOMÁTICO: qualquer pedido de criação, evolução ou correção dispara pipeline autónomo (fala primeiro + sugestões -> constrói -> testa -> corrige)
+      // No MODO AUTOMÁTICO: qualquer pedido de criação ou evolução dispara pipeline autónomo (fala primeiro + sugestões -> constrói -> testa -> corrige)
       if (
         !isPlatformOnly &&
         !isPureChatRequest &&
+        !isExplicitBugFixOnCode &&
         agentModeRef.current === 'automatic' &&
         !hasMediaOrFiles
       ) {
@@ -7240,6 +7530,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
       if (
         !isPlatformOnly &&
         !isPureChatRequest &&
+        !isExplicitBugFixOnCode &&
         agentModeRef.current === 'manual' &&
         !manualProposal.active &&
         !hasMediaOrFiles
@@ -7532,7 +7823,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
           createdFiles: [],
         });
 
-        if (!isPlatformOnly && result.updateFiles && result.files) {
+        if (!isPlatformOnly && !isPureChatRequest && hasExplicitCodeIntent && result.updateFiles && result.files) {
           const keepName = hasExistingCode && currentProject.name !== 'Novo Projeto';
           replaceCurrentProjectFiles(
             result.files,
@@ -7595,10 +7886,10 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
           setShowSettingsModal(true);
         }
 
-        const createdList = result.files ? Object.keys(result.files) : [];
+        const createdList = !isPureChatRequest && result.files ? Object.keys(result.files) : [];
 
         // REGRA: O que a Sara responde em voz (conversa pura sem código) fala PRIMEIRO e só depois executa ações da plataforma!
-        if (isPlatformOnly || (!result.updateFiles && (isVoice || result.mode === 'conversation'))) {
+        if (isPlatformOnly || isPureChatRequest || (!result.updateFiles && (isVoice || result.mode === 'conversation'))) {
           const spokenOnly = result.voiceSummary || result.reply || `Pronto${callerVoc}.`;
           speakAsSara(spokenOnly, voiceEnabledRef.current, {
             level: 'medium',
@@ -8599,6 +8890,8 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
             iframeRef={iframeRef}
             onChangeDevice={setPreviewDevice}
             onRefresh={() => setRefreshSeed((s) => s + 1)}
+            onForceRebuildPreview={handleForceRebuildPreview}
+            previewErrorNotice={previewErrorNotice}
             onDownloadZip={handleDownloadZip}
             onPushGitHub={() => setShowDeployModal(true)}
             onPublish={() => setShowDeployModal(true)}

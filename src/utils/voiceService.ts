@@ -26,7 +26,11 @@ export type VoiceCommandAction =
   | { type: 'voice_level'; level: VoiceLevel; raw: string }
   | { type: 'voice_speed'; direction: 'faster' | 'slower' | 'normal'; raw: string }
   | { type: 'switch_manual'; raw: string }
+  | { type: 'exit_manual'; raw: string }
   | { type: 'switch_automatic'; goal?: string; contextCue?: 'sleep' | 'leave'; raw: string }
+  | { type: 'exit_automatic'; raw: string }
+  | { type: 'clean_project'; raw: string }
+  | { type: 'deploy_project'; raw: string }
   | { type: 'pause_mission' }
   | { type: 'resume_mission' }
   | { type: 'open_report' }
@@ -1001,6 +1005,60 @@ function hasExplicitAppFeatureEdit(lower: string): boolean {
 }
 
 /**
+ * REGRA DE OURO DO ESTÚDIO SARA:
+ * Só considera comando de ação do Builder se começar com palavra de comando explícita:
+ * "SARA, CONSTRUIR ...", "SARA, CRIAR ...", "SARA, CORRIGIR ...", "SARA, FAZ ...".
+ * Tudo o resto sem palavra de comando é tratado como CONVERSA normal (nunca altera código).
+ */
+export function parseBuilderCommandGate(text: string): {
+  isExplicitBuilderCommand: boolean;
+  kind: 'build' | 'fix' | 'none';
+  goalText: string;
+} {
+  const clean = String(text || '').trim();
+  if (!clean) {
+    return { isExplicitBuilderCommand: false, kind: 'none', goalText: '' };
+  }
+  const norm = clean
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+
+  const fixMatch = norm.match(
+    /^(?:por\s+favor[,\s]+)?sara[,\s]+(?:corrigir|corrige|corrija|consertar|conserta|reparar|repara|ajustar|ajusta|editar|edita)\b([\s\S]*)$/i
+  );
+  if (fixMatch) {
+    const tail = clean.replace(/^(?:por\s+favor[,\s]+)?sara[,\s]+(?:corrigir|corrige|corrija|consertar|conserta|reparar|repara|ajustar|ajusta|editar|edita)\b[\s,:\-]*/i, '').trim();
+    return {
+      isExplicitBuilderCommand: true,
+      kind: 'fix',
+      goalText: tail || clean,
+    };
+  }
+
+  const buildMatch = norm.match(
+    /^(?:por\s+favor[,\s]+)?sara[,\s]+(?:construir|constroi|construa|criar|cria|crie|faz|fazer|gera|gerar)\b([\s\S]*)$/i
+  );
+  if (buildMatch) {
+    const lowerTail = (buildMatch[1] || '').trim().toLowerCase();
+    // Comandos de plataforma não são construção de código
+    if (/^(?:deploy|push|logout|login)\b/i.test(lowerTail)) {
+      return { isExplicitBuilderCommand: false, kind: 'none', goalText: '' };
+    }
+    const goalText = clean
+      .replace(/^(?:por\s+favor[,\s]+)?sara[,\s]+(?:construir|constroi|construa|criar|cria|crie|faz|fazer|gera|gerar)\b[\s,:\-]*/i, '')
+      .trim();
+    return {
+      isExplicitBuilderCommand: true,
+      kind: 'build',
+      goalText: goalText || clean,
+    };
+  }
+
+  return { isExplicitBuilderCommand: false, kind: 'none', goalText: '' };
+}
+
+/**
  * Deteta pedidos destrutivos ou ambíguos quando já existe código funcional no projeto.
  */
 export function detectAmbiguousOrDangerousPrompt(
@@ -1021,7 +1079,7 @@ export function detectAmbiguousOrDangerousPrompt(
 
   if (
     hasExistingCode &&
-    /\b(apaga\s+tudo|apagar\s+tudo|limpa\s+o\s+projeto|limpar\s+projeto|recria\s+do\s+zero|comeca\s+do\s+zero|reseta\s+tudo|remove\s+toda\s+a\s+logica|apaga\s+o\s+codigo|elimina\s+tudo)\b/i.test(
+    /\b(apaga\s+tudo|apagar\s+tudo|recria\s+do\s+zero|comeca\s+do\s+zero|reseta\s+tudo|remove\s+toda\s+a\s+logica|apaga\s+o\s+codigo|elimina\s+tudo)\b/i.test(
       lower
     )
   ) {
@@ -1082,6 +1140,15 @@ export function parseVoiceCommand(
     ) {
       return { type: 'cancel_pending', raw: clean };
     }
+  }
+
+  if (
+    context?.workspaceMode !== 'jarvis' &&
+    /^(?:sara[\s,.:!?]+)?(?:cancela|cancelar|aborta|abortar)(?:\s+(?:tudo|isso|construcao|projeto|a\s+etapa))?[\s.!?]*$/i.test(
+      lower
+    )
+  ) {
+    return { type: 'cancel_pending', raw: clean };
   }
 
   // Controlo imediato de Alarme a tocar ("desligar", "adiar 5 minutos") ou pedido explícito de alarme
@@ -2191,6 +2258,13 @@ export function parseVoiceCommand(
     }
 
     if (
+      /\b(limpa|limpar)\s+(o\s+)?projeto\b|\blimpar\s+pastas\s+duplicadas\b|\blimpa\s+duplicados\b/.test(
+        lower
+      )
+    ) {
+      return { type: 'clean_project', raw: clean };
+    }
+    if (
       /\b(abre|abrir|abres|mostra|mostrar|vai\s+para|entra\s+n[ao]s?|muda\s+para|ver|quero\s+ver|quero\s+abrir|podes?\s+abrir)\s+(?:o[s]?\s+|a[s]?\s+)?(ficheiros|arquivos|pastas|pasta|arvore)\b/.test(
         lower
       )
@@ -2262,13 +2336,17 @@ export function parseVoiceCommand(
       return { type: 'preview_desktop' };
     }
     if (
-      lower.includes('faz deploy') ||
-      lower.includes('fazer deploy') ||
+      /\b(faz|fazer)\s+(o\s+)?deploy\b/.test(lower) ||
+      lower.includes('publica o site') ||
+      lower.includes('publicar site') ||
+      lower.includes('publica o projeto')
+    ) {
+      return { type: 'deploy_project', raw: clean };
+    }
+    if (
       lower.includes('abre o deploy') ||
       lower.includes('abrir deploy') ||
-      lower.includes('quero abrir o deploy') ||
-      lower.includes('publica o site') ||
-      lower.includes('publicar site')
+      lower.includes('quero abrir o deploy')
     ) {
       return { type: 'open_deploy' };
     }
@@ -2276,7 +2354,13 @@ export function parseVoiceCommand(
       const preAuthorized = /\b(autorizo|confirmo|pode\s+fazer|podes\s+fazer|sim)\b/i.test(lower);
       return { type: 'push_github', preAuthorized };
     }
-    if (lower.includes('baixa o zip') || lower.includes('baixar zip') || lower.includes('baixar o zip') || lower.includes('descarrega o zip')) {
+    if (
+      lower.includes('baixa o zip') ||
+      lower.includes('baixar zip') ||
+      lower.includes('baixar o zip') ||
+      lower.includes('descarrega o zip') ||
+      /\b(descarrega|descarregar|baixa|baixar)\s+(o\s+)?projeto\b/.test(lower)
+    ) {
       return { type: 'download_zip' };
     }
     if (lower.includes('limpa o chat') || lower.includes('limpar chat') || lower.includes('limpar o chat')) {
@@ -2339,9 +2423,7 @@ export function parseVoiceCommand(
     return { type: 'undo_version' };
   }
   if (
-    lower.includes('atualiza o preview') ||
-    lower.includes('recarrega o preview') ||
-    lower.includes('recarregar preview')
+    /\b(atualiza|atualizar|recarrega|recarregar|refresca|refrescar)\s+(o\s+)?preview\b/.test(lower)
   ) {
     return { type: 'refresh_preview' };
   }
@@ -2367,11 +2449,28 @@ export function parseVoiceCommand(
     return { type: 'query_report', raw: clean };
   }
 
+  // Sair do Modo Automático ou Sair do Modo Manual
+  if (
+    /\b(sai|sair|desativa|desativar|desliga|desligar)\s+(do\s+|o\s+)?(modo\s+)?automatico\b/.test(
+      lower
+    )
+  ) {
+    return { type: 'exit_automatic', raw: clean };
+  }
+  if (
+    /\b(sai|sair|desativa|desativar|desliga|desligar)\s+(do\s+|o\s+)?(modo\s+)?manual\b/.test(
+      lower
+    )
+  ) {
+    return { type: 'exit_manual', raw: clean };
+  }
+
   // Ativar ou voltar para Modo Manual (sempre imediato)
   if (
     lower.includes('modo manual') ||
     lower.includes('ativa o manual') ||
     lower.includes('ativar manual') ||
+    lower.includes('ativa manual') ||
     lower.includes('muda para manual') ||
     lower.includes('muda para o manual') ||
     lower.includes('passa para manual') ||
@@ -2391,6 +2490,7 @@ export function parseVoiceCommand(
     lower.includes('modo automatico') ||
     lower.includes('ativa o automatico') ||
     lower.includes('ativar automatico') ||
+    lower.includes('ativa automatico') ||
     lower.includes('muda para automatico') ||
     lower.includes('muda para o automatico') ||
     lower.includes('passa para automatico') ||

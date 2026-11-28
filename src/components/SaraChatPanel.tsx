@@ -536,7 +536,29 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
         </div>
       </div>
 
-      {/* Barra das 5 Chaves Gemini / Equipa SARA BUILDER V2 */}
+      {/* Indicadores sempre visíveis de Estado do Estúdio SARA (Modo Atual + Estado do Microfone) */}
+      <div className="px-4 py-1.5 bg-[#090D16] border-b border-[#1E2433] flex items-center justify-between gap-2 text-[10px] font-mono tracking-wider uppercase shrink-0">
+        <span
+          className={`px-2 py-0.5 rounded border font-bold ${
+            agentMode === 'automatic'
+              ? 'bg-blue-500/15 border-blue-400/50 text-blue-200'
+              : 'bg-emerald-500/15 border-emerald-400/50 text-emerald-200'
+          }`}
+        >
+          MODO ATUAL: {agentMode === 'automatic' ? 'AUTOMÁTICO' : 'MANUAL'}
+        </span>
+        <span
+          className={`px-2 py-0.5 rounded border font-bold ${
+            isListening
+              ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-200'
+              : 'bg-slate-800/80 border-slate-600/50 text-slate-300'
+          }`}
+        >
+          MIC: {isListening ? 'LIGADO' : 'DESLIGADO'}
+        </span>
+      </div>
+
+      {/* Barra da Equipa SARA BUILDER V2 */}
       {(activeContract || activeAgentsTelemetry.length > 0) && (
         <div className="px-3 py-1.5 bg-[#080B12] border-b border-[#1E2433] flex items-center justify-between gap-2 overflow-x-auto sara-scroll shrink-0">
           <div className="flex items-center gap-1.5 shrink-0">
