@@ -1010,6 +1010,176 @@ async function executeDigestPromptPartStage(keys, body) {
   };
 }
 
+// Planeamento inteligente de Documentos, PDF, Slides e Excel (estrutura nunca fixa, adaptada ao conteúdo e tema)
+function buildDocumentPlanningInstruction(params) {
+  const {
+    format = 'pdf',
+    prompt = '',
+    siteContextText = '',
+    siteColorsHint = '',
+    previousSignatures = [],
+    requestedCount = null,
+    complexityHint = '',
+    themeHint = '',
+    userName = 'Utilizador',
+  } = params || {};
+
+  const prevSigText =
+    Array.isArray(previousSignatures) && previousSignatures.length > 0
+      ? `ESTILOS E ESTRUTURAS ANTERIORES (PROIBIDO REPETIR A MESMA SEQUÊNCIA): ${previousSignatures.slice(-5).join(' | ')}`
+      : 'Sem documentos anteriores ainda — escolhe uma estrutura original e única.';
+
+  const countRule =
+    requestedCount && Number(requestedCount) > 0
+      ? format === 'slides'
+        ? `QUANTIDADE OBRIGATÓRIA PEDIDA PELO UTILIZADOR: Gera EXATAMENTE ${Number(requestedCount)} slides no array "slides" (do slide 1 ao ${Number(requestedCount)}).`
+        : `QUANTIDADE OBRIGATÓRIA PEDIDA PELO UTILIZADOR: Calibra a densidade de conteúdo para gerar EXATAMENTE ${Number(requestedCount)} páginas (estimatedPages: ${Number(requestedCount)}).`
+      : format === 'slides'
+      ? `QUANTIDADE INTELIGENTE DE SLIDES (NUNCA FIXA):
+   - Se o pedido for simples / resumo rápido -> 3 a 4 slides objetivos (sem encher).
+   - Se for tema médio -> 6 a 8 slides variados.
+   - Se for tema complexo / apresentação completa -> 10 a 16 slides bem divididos por subtemas.`
+      : format === 'excel'
+      ? `QUANTIDADE INTELIGENTE DE FOLHAS (SHEETS):
+   - Simples -> 1 folha limpa com colunas exatas do tema.
+   - Complexo -> 2 a 4 folhas temáticas (ex: Resumo Executivo, Registos Detalhados, Projeções/Totais).`
+      : `QUANTIDADE INTELIGENTE DE PÁGINAS/SECÇÕES (NUNCA FIXA):
+   - Se for simples / resumo rápido -> 1 página curta (includeCover: false, includeToc: false, 3-5 blocos densos).
+   - Se for médio -> 3 a 5 páginas equilibradas.
+   - Se for complexo / relatório completo -> 8 a 15 páginas (includeCover: true, includeToc: true, Introdução, múltiplos capítulos com tabelas e gráficos, Conclusão).`;
+
+  const siteRule = siteContextText
+    ? `\nCONTEÚDO REAL LIDO DO ECRÃ / SITE ATUAL (USA ESTES DADOS REAIS COMO BASE PRINCIPAL):\n${siteContextText.slice(0, 14000)}\n${
+        siteColorsHint ? `CORES DETETADAS NO SITE: ${siteColorsHint}` : ''
+      }`
+    : '';
+
+  return `Analisa primeiro este pedido e decide a estrutura MAIS ADEQUADA — é ESTRITAMENTE PROIBIDO usar um modelo fixo!
+Utilizador: ${userName}
+Formato pedido: ${format.toUpperCase()}
+Pedido: "${prompt}"
+${complexityHint ? `Pista de complexidade: ${complexityHint}` : ''}
+${themeHint ? `Pista de tema: ${themeHint}` : ''}
+${countRule}
+${prevSigText}
+${siteRule}
+
+REGRAS DE PENSAMENTO ANTES DE CRIAR:
+1. O que é este conteúdo? (Currículo, Relatório de Empresa, Apresentação Escolar, Proposta de Negócio, Resumo Rápido, Marketing, Planilha Financeira, Captura do Site Atual, Manual Técnico, etc.)
+2. É simples ou complexo? Se for simples, sê conciso e NÃO enchas páginas. Se for complexo, aprofunda com capítulos, subtemas, tabelas, KPIs e gráficos com números realistas.
+3. Adapta o DESIGN e a PALETA DE CORES ao tema (6 dígitos hex válidos, ex: "#1E3A8A"):
+   - Currículo ("resume"): limpo, profissional, tons sóbrios (ex: ardósia/azul-marinho ou grafite), sem capa nem enchimento, focado em experiência/competências/formação.
+   - Relatório de empresa ("company_report"): corporativo, cores da empresa/site, Capa + Índice (se longo), KPIs, tabelas comparativas e pelo menos 1 gráfico ("bar" ou "line").
+   - Apresentação de escola ("school_presentation"): cores vivas educativas (azul-turquesa, âmbar, coral, índigo), blocos visuais/diagramas, tópicos didáticos claros.
+   - Proposta de negócio ("business_proposal"): elegante e persuasiva, vantagens, tabela de preços ("pricing_cards" ou "table"), cronograma ("timeline") e bloco de contrato/assinatura ("contract_signature").
+   - Resumo rápido ("quick_summary"): 1 única página direta, zero capa, zero índice, pontos-chave imediatos.
+4. VARIAÇÃO OBRIGATÓRIA: Alterna a ordem dos blocos e layouts de slides para que este ${format.toUpperCase()} seja estruturalmente DIFERENTE dos anteriores.
+
+DEVOLVE APENAS JSON VÁLIDO (sem texto fora do JSON) com exatamente esta estrutura:
+{
+  "title": "Título principal do documento",
+  "subtitle": "Subtítulo contextual",
+  "authorOrOrg": "Nome do autor, equipa ou empresa relevante",
+  "themeCategory": "resume|company_report|school_presentation|business_proposal|quick_summary|marketing_pitch|site_capture|financial_ledger|technical_manual|custom",
+  "complexity": "simple|moderate|complex",
+  "thinkingSummary": "Explicação curta em pt-PT (1-2 frases) de como pensaste esta estrutura: o que é o conteúdo, se é simples/complexo e porquê este número de páginas/slides e elementos.",
+  "structureSignature": "assinatura-curta-da-sequencia-de-blocos-ex-capa-kpi-grafico-tabela-conclusao",
+  "estimatedPages": 4,
+  "includeCover": true,
+  "includeToc": false,
+  "palette": {
+    "primary": "#1D4ED8",
+    "secondary": "#0F172A",
+    "accent": "#0EA5E9",
+    "background": "#FFFFFF",
+    "surface": "#F8FAFC",
+    "text": "#0F172A",
+    "mutedText": "#475569"
+  },
+  "blocks": [
+    {
+      "type": "heading|subheading|paragraph|bullets|numbered_list|callout|kpi_row|table|chart|two_column|timeline|pricing_cards|contract_signature|visual_banner|page_break",
+      "title": "Opcional",
+      "text": "Texto completo e rico em pt-PT quando aplicável",
+      "accentLabel": "Etiqueta opcional",
+      "items": ["item 1", "item 2"],
+      "kpis": [{"label": "Métrica", "value": "120k", "note": "+18%"}],
+      "table": {"title": "Título da tabela", "columns": ["Col A", "Col B"], "rows": [["Dado 1", 100]], "summaryRow": ["Total", 100]},
+      "chart": {"type": "bar|line|pie", "title": "Título do gráfico", "labels": ["Jan", "Fev", "Mar"], "series": [{"name": "Série", "values": [10, 25, 40]}], "unit": "MZN"},
+      "leftColumn": {"title": "Coluna Esquerda", "items": ["..."]},
+      "rightColumn": {"title": "Coluna Direita", "items": ["..."]},
+      "timelineSteps": [{"step": "Fase 1", "title": "...", "detail": "..."}],
+      "pricingTiers": [{"name": "Plano Base", "price": "15.000 MZN", "highlight": false, "features": ["..."]}],
+      "contractParties": {"provider": "...", "client": "...", "termsSummary": "...", "validity": "30 dias"}
+    }
+  ],
+  "slides": [
+    {
+      "slideNumber": 1,
+      "layout": "hero_cover|agenda_grid|split_visual|kpi_metrics|comparison_table|chart_focus|timeline_steps|quote_highlight|two_column|pricing_cards|closing_cta",
+      "title": "Título do slide",
+      "subtitle": "Subtítulo",
+      "accentTag": "Etiqueta curta",
+      "bodyText": "Texto explicativo",
+      "bullets": ["Ponto 1", "Ponto 2"],
+      "kpis": [{"label": "...", "value": "...", "note": "..."}],
+      "table": {"title": "...", "columns": ["..."], "rows": [["..."]]},
+      "chart": {"type": "bar|line|pie", "title": "...", "labels": ["A", "B"], "series": [{"name": "Série", "values": [10, 20]}], "unit": ""},
+      "leftColumn": {"title": "...", "items": ["..."]},
+      "rightColumn": {"title": "...", "items": ["..."]},
+      "timelineSteps": [{"step": "1", "title": "...", "detail": "..."}],
+      "pricingTiers": [{"name": "...", "price": "...", "highlight": true, "features": ["..."]}],
+      "callout": "Destaque opcional",
+      "visualCaption": "Descrição visual para banner/ilustração",
+      "speakerNotes": "Notas breves de apresentação"
+    }
+  ],
+  "sheets": [
+    {
+      "name": "Nome curto da folha",
+      "subtitle": "Descrição da folha",
+      "columns": ["Coluna Real 1", "Coluna Real 2", "Coluna Real 3"],
+      "rows": [["Texto", 1200, "Estado"]],
+      "summaryNote": "Nota de resumo",
+      "highlightTotals": true
+    }
+  ]
+}
+
+IMPORTANTE:
+- Preenche SEMPRE o array principal do formato pedido ("slides" completo para slides, "blocks" completo para pdf/word, "sheets" completo para excel).
+- Para "slides": varia o campo "layout" entre slides consecutivos (nunca uses o mesmo layout em todos os slides)!
+- Para "pdf"/"word": cria conteúdo substancial, bem escrito em português de Portugal claro e formal simples, sem placeholders nem "..." genéricos.
+- Para "excel": cria colunas 100% específicas para o tema pedido (min. 5 a 12 linhas realistas por folha) com números numéricos reais nas colunas de valores/quantidades.`;
+}
+
+async function executePlanDocumentStage(keys, body) {
+  const format = String(body?.format || 'pdf').toLowerCase();
+  const role = format === 'slides' ? 'DESIGNER' : 'ARQUITETA';
+
+  const res = await callRoleWithFailover(
+    keys,
+    role,
+    (model) => ({
+      model,
+      contents: buildDocumentPlanningInstruction(body),
+      config: {
+        systemInstruction: `${PT_BASE_RULE}\nÉs especialista sénior em arquitetura documental, design editorial, apresentações executivas e modelação de folhas de cálculo. NUNCA uses estruturas fixas.`,
+        ...(model.startsWith('gemini-4') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+        responseMimeType: 'application/json',
+      },
+    }),
+    30000
+  );
+
+  const parsed = safeParseJson(res.text);
+  return {
+    stage: 'plan_document',
+    blueprint: parsed,
+    agentTelemetry: [{ role, keySlot: res.keySlotUsed, modelUsed: res.modelUsed, status: 'done' }],
+  };
+}
+
 export async function runBuilderV2Stage(body, overrideHeader) {
   const keys = resolveBuilderV2Keys(overrideHeader);
   const stage = String(body?.stage || 'briefing');
@@ -1019,6 +1189,9 @@ export async function runBuilderV2Stage(body, overrideHeader) {
   }
   if (stage === 'digest_prompt_part') {
     return executeDigestPromptPartStage(keys, body);
+  }
+  if (stage === 'plan_document') {
+    return executePlanDocumentStage(keys, body);
   }
   if (stage === 'briefing') {
     return executeBriefingStage(keys, body);

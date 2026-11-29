@@ -17,10 +17,11 @@ import {
   Check,
   ExternalLink,
 } from 'lucide-react';
-import type { BuilderProjectContract, PreviewDevice, ProjectFiles } from '../types/builder';
+import type { AdaptiveDocumentBlueprint, BuilderProjectContract, PreviewDevice, ProjectFiles } from '../types/builder';
 import { buildPreviewSrcDoc } from '../utils/previewBuilder';
 import { buildExternalStudioExportPrompt } from '../utils/builderScaffolder';
 import { GeneratedChatImageCard } from './GeneratedChatImageCard';
+import { DocumentPreviewViewer } from './DocumentPreviewViewer';
 import { downloadImageDataUrl, type SaraImageStyle } from '../services/imageGenService';
 
 export interface GeneratedPreviewImageState {
@@ -57,6 +58,8 @@ interface LivePreviewPanelProps {
   activeContract?: BuilderProjectContract | null;
   generatedImage?: GeneratedPreviewImageState | null;
   onCloseGeneratedImage?: () => void;
+  generatedDocument?: AdaptiveDocumentBlueprint | null;
+  onCloseGeneratedDocument?: () => void;
   onSelectGeneratedImageStyle?: (messageId: string, prompt: string, style: SaraImageStyle) => void;
   onRegenerateGeneratedImage?: (
     messageId: string,
@@ -97,6 +100,8 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
   activeContract = null,
   generatedImage = null,
   onCloseGeneratedImage,
+  generatedDocument = null,
+  onCloseGeneratedDocument,
   onSelectGeneratedImageStyle,
   onRegenerateGeneratedImage,
   onTopQualityGeneratedImage,
@@ -432,6 +437,14 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
               />
             </div>
           </div>
+        )}
+
+        {/* Visualizador de Documentos, PDF, Slides e Excel no Painel Direito */}
+        {generatedDocument && !isBuilding && (
+          <DocumentPreviewViewer
+            doc={generatedDocument}
+            onClose={() => onCloseGeneratedDocument?.()}
+          />
         )}
 
         {/* Overlay ao vivo durante construção */}

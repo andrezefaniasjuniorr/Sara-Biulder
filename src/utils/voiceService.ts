@@ -962,6 +962,14 @@ export function isAssistantExplanationIntent(text: string): boolean {
   if (extractImageGenRequest(text) || parseImageVoiceCommand(text)) {
     return false;
   }
+  if (
+    /\b(pdf|slide|slides|powerpoint|pptx|documento|word|docx|excel|xlsx|planilha|curriculo|curriculum|proposta\s+de\s+negocio|relatorio\s+completo|resumo\s+rapido)\b/i.test(
+      lower
+    ) &&
+    /\b(cria|criar|crie|faz|fazer|gera|gerar|gere|prepara|elabora|monta|exporta)\b/i.test(lower)
+  ) {
+    return false;
+  }
 
   // Se pede alteração explícita no código/site/projeto atual, fica no Builder
   if (

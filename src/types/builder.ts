@@ -191,6 +191,146 @@ export interface BuilderV2DeliveryReport {
   nextPartTitle?: string;
 }
 
+export type DocumentFormat = 'pdf' | 'slides' | 'word' | 'excel';
+
+export type DocumentThemeCategory =
+  | 'resume'
+  | 'company_report'
+  | 'school_presentation'
+  | 'business_proposal'
+  | 'quick_summary'
+  | 'marketing_pitch'
+  | 'site_capture'
+  | 'financial_ledger'
+  | 'technical_manual'
+  | 'custom';
+
+export interface DocumentChartSpec {
+  type: 'bar' | 'line' | 'pie';
+  title: string;
+  labels: string[];
+  series: Array<{
+    name: string;
+    values: number[];
+  }>;
+  unit?: string;
+}
+
+export interface DocumentTableSpec {
+  title?: string;
+  columns: string[];
+  rows: Array<Array<string | number>>;
+  summaryRow?: Array<string | number>;
+}
+
+export type DocumentBlockType =
+  | 'heading'
+  | 'subheading'
+  | 'paragraph'
+  | 'bullets'
+  | 'numbered_list'
+  | 'callout'
+  | 'kpi_row'
+  | 'table'
+  | 'chart'
+  | 'two_column'
+  | 'timeline'
+  | 'pricing_cards'
+  | 'contract_signature'
+  | 'visual_banner'
+  | 'page_break';
+
+export interface DocumentBlock {
+  type: DocumentBlockType;
+  title?: string;
+  text?: string;
+  items?: string[];
+  accentLabel?: string;
+  kpis?: Array<{ label: string; value: string; note?: string }>;
+  table?: DocumentTableSpec;
+  chart?: DocumentChartSpec;
+  leftColumn?: { title: string; items: string[] };
+  rightColumn?: { title: string; items: string[] };
+  timelineSteps?: Array<{ step: string; title: string; detail: string }>;
+  pricingTiers?: Array<{ name: string; price: string; highlight?: boolean; features: string[] }>;
+  contractParties?: { provider: string; client: string; termsSummary: string; validity?: string };
+}
+
+export type SlideLayoutVariant =
+  | 'hero_cover'
+  | 'agenda_grid'
+  | 'split_visual'
+  | 'kpi_metrics'
+  | 'comparison_table'
+  | 'chart_focus'
+  | 'timeline_steps'
+  | 'quote_highlight'
+  | 'two_column'
+  | 'pricing_cards'
+  | 'closing_cta';
+
+export interface DocumentSlideSpec {
+  slideNumber: number;
+  layout: SlideLayoutVariant;
+  title: string;
+  subtitle?: string;
+  accentTag?: string;
+  bodyText?: string;
+  bullets?: string[];
+  kpis?: Array<{ label: string; value: string; note?: string }>;
+  table?: DocumentTableSpec;
+  chart?: DocumentChartSpec;
+  leftColumn?: { title: string; items: string[] };
+  rightColumn?: { title: string; items: string[] };
+  timelineSteps?: Array<{ step: string; title: string; detail: string }>;
+  pricingTiers?: Array<{ name: string; price: string; highlight?: boolean; features: string[] }>;
+  callout?: string;
+  visualCaption?: string;
+  speakerNotes?: string;
+}
+
+export interface ExcelSheetSpec {
+  name: string;
+  subtitle?: string;
+  columns: string[];
+  rows: Array<Array<string | number>>;
+  summaryNote?: string;
+  highlightTotals?: boolean;
+}
+
+export interface DocumentPalette {
+  primary: string;
+  secondary: string;
+  accent: string;
+  background: string;
+  surface: string;
+  text: string;
+  mutedText: string;
+}
+
+export interface AdaptiveDocumentBlueprint {
+  id: string;
+  format: DocumentFormat;
+  title: string;
+  subtitle?: string;
+  authorOrOrg?: string;
+  dateLabel: string;
+  themeCategory: DocumentThemeCategory;
+  complexity: 'simple' | 'moderate' | 'complex';
+  thinkingSummary: string;
+  structureSignature: string;
+  requestedCount?: number;
+  estimatedPages?: number;
+  includeCover: boolean;
+  includeToc: boolean;
+  palette: DocumentPalette;
+  blocks: DocumentBlock[];
+  slides: DocumentSlideSpec[];
+  sheets: ExcelSheetSpec[];
+  sourceSiteName?: string;
+  createdAt: string;
+}
+
 export interface ChatCodeBlock {
   path: string;
   code: string;
@@ -208,9 +348,10 @@ export interface ChatMessage {
   generatedImageTopQuality?: boolean;
   awaitingImageStyle?: boolean;
   isGeneratingImage?: boolean;
+  generatedDocument?: AdaptiveDocumentBlueprint;
   attachedFileName?: string;
   timestamp: string;
-  mode?: 'conversation' | 'builder' | 'mission' | 'error-fix' | 'manual-proposal' | 'contract-proposal' | 'briefing' | 'scope-guard';
+  mode?: 'conversation' | 'builder' | 'mission' | 'error-fix' | 'manual-proposal' | 'contract-proposal' | 'briefing' | 'scope-guard' | 'document';
   suggestion?: string;
   architectureSummary?: string;
   strategicImprovements?: string[];

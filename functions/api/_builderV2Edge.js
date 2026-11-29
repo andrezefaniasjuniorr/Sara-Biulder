@@ -941,5 +941,98 @@ Gera código completo em português, zero TODOs, nomes claros, zero pastas ou fu
     };
   }
 
+  if (stage === 'plan_document') {
+    const {
+      format = 'pdf',
+      prompt = '',
+      siteContextText = '',
+      siteColorsHint = '',
+      previousSignatures = [],
+      requestedCount = null,
+      complexityHint = '',
+      themeHint = '',
+      userName = 'Utilizador',
+    } = body || {};
+    const fmt = String(format).toLowerCase();
+    const role = fmt === 'slides' ? 'DESIGNER' : 'ARQUITETA';
+
+    const prevSigText =
+      Array.isArray(previousSignatures) && previousSignatures.length > 0
+        ? `ESTILOS ANTERIORES (PROIBIDO REPETIR): ${previousSignatures.slice(-5).join(' | ')}`
+        : 'Escolhe uma estrutura original e única.';
+
+    const countRule =
+      requestedCount && Number(requestedCount) > 0
+        ? fmt === 'slides'
+          ? `Gera EXATAMENTE ${Number(requestedCount)} slides no array "slides".`
+          : `Calibra o conteúdo para gerar EXATAMENTE ${Number(requestedCount)} páginas (estimatedPages: ${Number(requestedCount)}).`
+        : fmt === 'slides'
+        ? 'Simples: 3-4 slides. Médio: 6-8 slides. Complexo: 10-16 slides divididos por temas.'
+        : fmt === 'excel'
+        ? 'Simples: 1 folha. Complexo: 2-4 folhas com colunas reais específicas do tema.'
+        : 'Simples/resumo: 1 página (sem capa/índice). Médio: 3-5 páginas. Complexo/relatório completo: 8-15 páginas (capa, índice, tabelas, gráficos, conclusão).';
+
+    const siteRule = siteContextText
+      ? `\nCONTEÚDO REAL DO SITE ATUAL:\n${String(siteContextText).slice(0, 14000)}\n${siteColorsHint ? `CORES: ${siteColorsHint}` : ''}`
+      : '';
+
+    const docPrompt = `Analisa o conteúdo e pensa na estrutura ideal — PROIBIDO usar padrão fixo!
+Utilizador: ${userName}
+Formato: ${fmt.toUpperCase()}
+Pedido: "${prompt}"
+${complexityHint ? `Complexidade: ${complexityHint}` : ''}
+${themeHint ? `Tema: ${themeHint}` : ''}
+${countRule}
+${prevSigText}
+${siteRule}
+
+Adapta o design ao tema (Currículo limpo; Relatório de empresa c/ tabelas e gráfico; Apresentação escolar colorida; Proposta de negócio c/ preços, vantagens e contrato; Resumo rápido em 1 página).
+Devolve APENAS JSON válido com:
+{
+  "title": "...",
+  "subtitle": "...",
+  "authorOrOrg": "...",
+  "themeCategory": "resume|company_report|school_presentation|business_proposal|quick_summary|marketing_pitch|site_capture|financial_ledger|technical_manual|custom",
+  "complexity": "simple|moderate|complex",
+  "thinkingSummary": "Explicação em pt-PT do porquê desta estrutura e contagem.",
+  "structureSignature": "assinatura-unica",
+  "estimatedPages": 4,
+  "includeCover": true,
+  "includeToc": false,
+  "palette": { "primary": "#1D4ED8", "secondary": "#0F172A", "accent": "#0EA5E9", "background": "#FFFFFF", "surface": "#F8FAFC", "text": "#0F172A", "mutedText": "#475569" },
+  "blocks": [],
+  "slides": [],
+  "sheets": []
+}
+Preenche os blocos/slides/sheets completos com dados reais, tabelas, kpis, gráficos (bar/line/pie) e textos ricos em pt-PT.`;
+
+    const res = await callRoleEdgeWithFailover(
+      keys,
+      role,
+      (model) => ({
+        system_instruction: {
+          parts: [
+            {
+              text: `${PT_BASE_RULE}\nÉs especialista em arquitetura documental e design visual adaptativo. Nunca uses estrutura fixa.`,
+            },
+          ],
+        },
+        contents: [{ role: 'user', parts: [{ text: docPrompt }] }],
+        generationConfig: {
+          ...(model.startsWith('gemini-4') ? { thinkingConfig: { thinkingLevel: 'LOW' } } : {}),
+          responseMimeType: 'application/json',
+        },
+      }),
+      30000
+    );
+
+    const parsed = safeParseJson(res.text);
+    return {
+      stage: 'plan_document',
+      blueprint: parsed,
+      agentTelemetry: [{ role, keySlot: res.keySlotUsed, modelUsed: res.modelUsed, status: 'done' }],
+    };
+  }
+
   throw new Error(`Etapa desconhecida no Builder V2: ${stage}`);
 }

@@ -24,6 +24,7 @@ import {
   AlarmClock,
 } from 'lucide-react';
 import type {
+  AdaptiveDocumentBlueprint,
   AgentMode,
   AttachedFile,
   BuilderAgentTelemetry,
@@ -100,6 +101,9 @@ import {
   runBuilderV2Structure,
 } from './services/builderV2Service';
 import { LONG_PROMPT_THRESHOLD, formatDotThousands } from './utils/longPromptProcessor';
+import { parseDocumentRequest } from './utils/documentIntent';
+import { extractCurrentSiteContent } from './utils/siteContentExtractor';
+import { planAdaptiveDocument } from './services/documentPlannerService';
 import {
   apagarProjetoNoFirebase,
   buscarEstadosProjetosFirebase,
@@ -804,6 +808,8 @@ export default function App() {
   const lastAutoPreviewFixRef = useRef<{ msg: string; ts: number }>({ msg: '', ts: 0 });
   const [previewGeneratedImage, setPreviewGeneratedImage] =
     useState<GeneratedPreviewImageState | null>(null);
+  const [previewGeneratedDocument, setPreviewGeneratedDocument] =
+    useState<AdaptiveDocumentBlueprint | null>(null);
   const lastBuilderImageRef = useRef<GeneratedPreviewImageState | null>(null);
 
   const [errorsFixedCount, setErrorsFixedCount] = useState<number>(() =>
@@ -7254,6 +7260,128 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
         return;
       }
 
+      const docReq = !image ? parseDocumentRequest(trimmed) : null;
+      if (docReq) {
+        const docNowTime = new Date().toLocaleTimeString('pt-PT', {
+          hour: '2-digit',
+          minute: '2-digit',
+        });
+        if (!isVoice) {
+          const docUsrMsg: ChatMessage = {
+            id: `usr_${Date.now()}`,
+            sender: 'user',
+            text: trimmed,
+            attachedFileName: attachments?.length
+              ? attachments.map((a) => a.name).join(', ')
+              : undefined,
+            timestamp: docNowTime,
+          };
+          setMessages((prev) => [...prev, docUsrMsg]);
+          if (effectiveStorageUid) {
+            salvarMensagemChatFirebase(docUsrMsg, currentProject.id, effectiveStorageUid);
+          }
+        }
+
+        const formatNamePt =
+          docReq.format === 'slides'
+            ? 'apresentação em Slides'
+            : docReq.format === 'excel'
+            ? 'planilha Excel'
+            : docReq.format === 'word'
+            ? 'documento Word'
+            : 'documento PDF';
+
+        setIsThinking(true);
+        setLiveBuild({
+          isBuilding: true,
+          phase: 'thinking',
+          currentStepLabel: `A analisar conteúdo e desenhar ${formatNamePt} adaptativo...`,
+          elapsedSeconds: 0,
+          steps: [],
+          createdFiles: [],
+          completedFiles: [],
+        });
+
+        try {
+          let siteContext = docReq.fromCurrentSite
+            ? extractCurrentSiteContent(iframeRef, currentProject.files, currentProject.name)
+            : null;
+
+          if (attachments && attachments.length > 0) {
+            const attachedText = attachments
+              .filter((a) => a.content)
+              .map((a) => `[${a.name}]\n${String(a.content || '').slice(0, 8000)}`)
+              .join('\n\n');
+            if (attachedText) {
+              siteContext = {
+                title: siteContext?.title || attachments[0].name,
+                summaryText: [siteContext?.summaryText || '', attachedText].filter(Boolean).join('\n\n'),
+                colorsHint: siteContext?.colorsHint || '',
+              };
+            }
+          }
+
+          const { blueprint } = await planAdaptiveDocument({
+            request: docReq,
+            siteContext,
+            userName: session?.callName || session?.fullName || 'Utilizador',
+          });
+
+          setPreviewGeneratedImage(null);
+          setPreviewGeneratedDocument(blueprint);
+
+          const countDetail =
+            blueprint.format === 'slides'
+              ? `${blueprint.slides.length} slide(s)`
+              : blueprint.format === 'excel'
+              ? `${blueprint.sheets.length} folha(s)`
+              : `${blueprint.estimatedPages || 1} página(s)`;
+
+          const saraDocMsg: ChatMessage = {
+            id: `sara_doc_${Date.now()}`,
+            sender: 'sara',
+            text: `Criei ${
+              blueprint.format === 'slides'
+                ? 'a tua apresentação'
+                : blueprint.format === 'excel'
+                ? 'a tua planilha Excel'
+                : blueprint.format === 'word'
+                ? 'o teu documento Word'
+                : 'o teu PDF'
+            } **"${blueprint.title}"** (${countDetail}).\n\n${blueprint.thinkingSummary}`,
+            timestamp: docNowTime,
+            mode: 'document',
+            generatedDocument: blueprint,
+            engineLabel: 'ESTÚDIO SARA · Documentos',
+            voiceDelivered: true,
+          };
+
+          setMessages((prev) => [...prev, saraDocMsg]);
+          if (effectiveStorageUid) {
+            salvarMensagemChatFirebase(saraDocMsg, currentProject.id, effectiveStorageUid);
+          }
+          addConsoleLog(
+            'success',
+            `Documento ${blueprint.format.toUpperCase()} gerado (${countDetail}): ${blueprint.title}`
+          );
+          speakAsSara(
+            `Preparei ${formatNamePt} com ${countDetail} adaptado ao teu tema. Já está pronto para ver no Preview e descarregar.`,
+            voiceEnabledRef.current,
+            { level: 'short', forceSpeak: true }
+          );
+        } finally {
+          setIsThinking(false);
+          setLiveBuild({
+            isBuilding: false,
+            phase: 'idle',
+            elapsedSeconds: 0,
+            steps: [],
+            createdFiles: [],
+          });
+        }
+        return;
+      }
+
       const cmd = parseVoiceCommand(trimmed, voiceContextRef.current);
       if (cmd.type === 'start_listening') {
         if (micAllowedSavedRef.current) {
@@ -9617,6 +9745,13 @@ Pedido do utilizador: ${activePrompt}`
               await saveUserProfilePhoto(session.userId, imgUrl);
               showToast('Foto de perfil atualizada!');
             }}
+            onOpenGeneratedDocumentPreview={(doc) => {
+              setPreviewGeneratedImage(null);
+              setPreviewGeneratedDocument(doc);
+              if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+                setMobileTab('preview');
+              }
+            }}
             activeContract={activeContract}
             activeAgentsTelemetry={activeAgentsTelemetry}
             onApproveContractV2={(autoAll) => void handleApproveContractV2(autoAll)}
@@ -9656,6 +9791,8 @@ Pedido do utilizador: ${activePrompt}`
             activeContract={activeContract}
             generatedImage={previewGeneratedImage}
             onCloseGeneratedImage={() => setPreviewGeneratedImage(null)}
+            generatedDocument={previewGeneratedDocument}
+            onCloseGeneratedDocument={() => setPreviewGeneratedDocument(null)}
             onSelectGeneratedImageStyle={(msgId, prompt, style) => {
               void runBuilderImageGeneration(prompt, {
                 targetMessageId: msgId,

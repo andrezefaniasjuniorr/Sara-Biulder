@@ -28,6 +28,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type {
+  AdaptiveDocumentBlueprint,
   AgentMode,
   AttachedFile,
   BuilderAgentTelemetry,
@@ -41,6 +42,7 @@ import type {
 } from '../types/builder';
 import { convertFileToMultimodalImage, type ConvertedImage } from '../services/saraAiService';
 import { GeneratedChatImageCard } from './GeneratedChatImageCard';
+import { GeneratedDocumentCard } from './GeneratedDocumentCard';
 import { downloadImageDataUrl, type SaraImageStyle } from '../services/imageGenService';
 import { formatDotThousands, LONG_PROMPT_THRESHOLD } from '../utils/longPromptProcessor';
 
@@ -101,6 +103,7 @@ interface SaraChatPanelProps {
     previousSeed?: number
   ) => void;
   onUseGeneratedImageAsProfile?: (imageUrl: string) => Promise<void> | void;
+  onOpenGeneratedDocumentPreview?: (doc: AdaptiveDocumentBlueprint) => void;
   activeContract?: BuilderProjectContract | null;
   activeAgentsTelemetry?: BuilderAgentTelemetry[];
   onApproveContractV2?: (autoAllParts: boolean) => void;
@@ -241,6 +244,7 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
   onSelectGeneratedImageStyle,
   onTopQualityGeneratedImage,
   onUseGeneratedImageAsProfile,
+  onOpenGeneratedDocumentPreview,
   activeContract = null,
   activeAgentsTelemetry = [],
   onApproveContractV2,
@@ -1013,6 +1017,12 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
                             await onUseGeneratedImageAsProfile(msg.imageUrl);
                           }
                         }}
+                      />
+                    )}
+                    {msg.generatedDocument && (
+                      <GeneratedDocumentCard
+                        doc={msg.generatedDocument}
+                        onOpenPreview={onOpenGeneratedDocumentPreview}
                       />
                     )}
                   </div>
