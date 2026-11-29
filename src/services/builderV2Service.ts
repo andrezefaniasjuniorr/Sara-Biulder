@@ -3,9 +3,29 @@ import type {
   BuilderProjectContract,
   ChatMessage,
   ProjectFiles,
+  SmartIdeaItem,
 } from '../types/builder';
 import { getSavedGeminiKey } from './saraAiService';
 import { ensureCompleteProjectScaffoldAndDeps } from '../utils/builderScaffolder';
+import {
+  LONG_PROMPT_THRESHOLD,
+  buildStructuredPartAnnotatedPrompt,
+  splitPromptIntoReadableParts,
+  type PromptPartDigest,
+} from '../utils/longPromptProcessor';
+
+export interface BuilderV2ImageAnalyzeResponse {
+  stage: 'analyze_image';
+  visionSummary: string;
+  colors: string;
+  layout: string;
+  buttons: string[];
+  texts: string[];
+  style: string;
+  projectType: string;
+  voiceSummary: string;
+  agentTelemetry: BuilderAgentTelemetry[];
+}
 
 export interface BuilderV2BriefingResponse {
   stage: 'briefing';
@@ -24,6 +44,7 @@ export interface BuilderV2StructureResponse {
   reply: string;
   voiceSummary: string;
   contract: BuilderProjectContract;
+  smartIdeas?: SmartIdeaItem[];
   agentTelemetry: BuilderAgentTelemetry[];
 }
 
@@ -44,6 +65,7 @@ export interface BuilderV2BuildPartResponse {
   };
   designNotes: string[];
   addedDependencies: string[];
+  smartIdeas?: SmartIdeaItem[];
   agentTelemetry: BuilderAgentTelemetry[];
 }
 
@@ -72,6 +94,19 @@ async function postBuilderV2<T>(payload: Record<string, unknown>): Promise<T> {
   return data as T;
 }
 
+export async function runBuilderV2ImageAnalyze(params: {
+  imageBase64: string;
+  imageMimeType: string;
+  prompt?: string;
+}): Promise<BuilderV2ImageAnalyzeResponse> {
+  return postBuilderV2<BuilderV2ImageAnalyzeResponse>({
+    stage: 'analyze_image',
+    imageBase64: params.imageBase64,
+    imageMimeType: params.imageMimeType,
+    prompt: params.prompt || '',
+  });
+}
+
 export async function runBuilderV2Briefing(params: {
   prompt: string;
   history: ChatMessage[];
@@ -92,12 +127,18 @@ export async function runBuilderV2Structure(params: {
   briefingPrompt?: string;
   existingContract?: BuilderProjectContract | null;
   isRefinement?: boolean;
+  imageBase64?: string;
+  imageMimeType?: string;
+  imageAnalysisSummary?: string;
 }): Promise<BuilderV2StructureResponse> {
   return postBuilderV2<BuilderV2StructureResponse>({
     stage: params.isRefinement ? 'refine_structure' : 'structure',
     prompt: params.prompt,
     briefingPrompt: params.briefingPrompt || '',
     existingContract: params.existingContract || null,
+    imageBase64: params.imageBase64,
+    imageMimeType: params.imageMimeType,
+    imageAnalysisSummary: params.imageAnalysisSummary || '',
   });
 }
 
@@ -107,6 +148,8 @@ export async function runBuilderV2BuildPart(params: {
   existingFiles: ProjectFiles;
   attemptNumber?: number;
   userAdjustment?: string;
+  imageBase64?: string;
+  imageMimeType?: string;
 }): Promise<BuilderV2BuildPartResponse> {
   const raw = await postBuilderV2<Omit<BuilderV2BuildPartResponse, 'addedDependencies'>>({
     stage: 'build_part',
@@ -115,6 +158,8 @@ export async function runBuilderV2BuildPart(params: {
     existingFiles: params.existingFiles,
     attemptNumber: params.attemptNumber || 1,
     userAdjustment: params.userAdjustment || '',
+    imageBase64: params.imageBase64,
+    imageMimeType: params.imageMimeType,
   });
 
   const merged = { ...params.existingFiles, ...(raw.files || {}) };
@@ -140,3 +185,84 @@ export async function runBuilderV2ScopeCheck(params: {
     contract: params.contract,
   });
 }
+
+export async function digestLongPromptInParts(
+  prompt: string,
+  onProgress?: (completedParts: number, totalParts: number) => void
+): Promise<{
+  enrichedPrompt: string;
+  totalChars: number;
+  partsRead: number;
+  digested: boolean;
+}> {
+  const fullText = String(prompt || '');
+  if (fullText.length <= LONG_PROMPT_THRESHOLD) {
+    return {
+      enrichedPrompt: fullText,
+      totalChars: fullText.length,
+      partsRead: 1,
+      digested: false,
+    };
+  }
+
+  const parts = splitPromptIntoReadableParts(fullText);
+  const totalParts = parts.length;
+  const digests: PromptPartDigest[] = new Array(totalParts);
+  let completed = 0;
+
+  const batchSize = 3;
+  for (let start = 0; start < totalParts; start += batchSize) {
+    const batch = parts.slice(start, start + batchSize);
+    await Promise.all(
+      batch.map(async (chunkText, offset) => {
+        const partIndex = start + offset;
+        try {
+          const res = await postBuilderV2<{
+            summary?: string;
+            requirements?: string[];
+            screensOrModules?: string[];
+            colorsOrStyle?: string;
+          }>({
+            stage: 'digest_prompt_part',
+            partIndex,
+            totalParts,
+            chunkText,
+          });
+          digests[partIndex] = {
+            partIndex,
+            totalParts,
+            charCount: chunkText.length,
+            summary: res.summary || `Parte ${partIndex + 1}/${totalParts} lida integralmente`,
+            requirements: Array.isArray(res.requirements) ? res.requirements : [],
+            screensOrModules: Array.isArray(res.screensOrModules) ? res.screensOrModules : [],
+            colorsOrStyle: res.colorsOrStyle || '',
+          };
+        } catch {
+          const fallbackLines = chunkText
+            .split(/\n+/)
+            .map((l) => l.trim())
+            .filter(Boolean)
+            .slice(0, 12);
+          digests[partIndex] = {
+            partIndex,
+            totalParts,
+            charCount: chunkText.length,
+            summary: `Parte ${partIndex + 1}/${totalParts} preservada integralmente (${chunkText.length} caracteres).`,
+            requirements: fallbackLines,
+          };
+        } finally {
+          completed += 1;
+          onProgress?.(completed, totalParts);
+        }
+      })
+    );
+  }
+
+  return {
+    enrichedPrompt: buildStructuredPartAnnotatedPrompt(fullText, parts, digests),
+    totalChars: fullText.length,
+    partsRead: totalParts,
+    digested: true,
+  };
+}
+

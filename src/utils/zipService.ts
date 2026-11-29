@@ -1,8 +1,9 @@
 import JSZip from 'jszip';
 import type { ProjectFiles } from '../types/builder';
+import { generateBuildOutputArtifacts } from './buildOutputManager';
 import { buildPreviewSrcDoc, ensureDeployableIndexHtml } from './previewBuilder';
 
-export function buildStandaloneHtml(files: ProjectFiles, projectTitle = 'Projeto Estúdio SARA'): string {
+export function buildStandaloneHtml(files: ProjectFiles, projectTitle = 'Projeto ESTÚDIO SARA'): string {
   return buildPreviewSrcDoc(files, { forDeploy: true, title: projectTitle });
 }
 
@@ -14,14 +15,16 @@ export async function downloadProjectZip(files: ProjectFiles, projectName: strin
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-|-$/g, '') || 'sara-projeto';
 
-  const entries = Object.entries(files || {});
+  const buildRes = generateBuildOutputArtifacts(files || {}, null, projectName);
+  const preparedFiles = buildRes.files;
+  const entries = Object.entries(preparedFiles);
   let hasIndexHtml = false;
 
   for (const [pathKey, content] of entries) {
     const cleanPath = pathKey.replace(/^\/+/, '');
     if (cleanPath === 'index.html') {
       hasIndexHtml = true;
-      zip.file(cleanPath, ensureDeployableIndexHtml(files, projectName));
+      zip.file(cleanPath, ensureDeployableIndexHtml(preparedFiles, projectName));
     } else {
       zip.file(cleanPath, content || '');
     }
@@ -30,14 +33,14 @@ export async function downloadProjectZip(files: ProjectFiles, projectName: strin
   const hasWebFiles = entries.some(
     ([p, c]) => /\.(html|htm|tsx|jsx|js|mjs|css)$/i.test(p) && Boolean(c?.trim())
   );
-  if (!hasIndexHtml && hasWebFiles) {
-    zip.file('index.html', buildStandaloneHtml(files, projectName));
+  if (!hasIndexHtml && hasWebFiles && buildRes.buildFolder !== '/app/build') {
+    zip.file('index.html', buildStandaloneHtml(preparedFiles, projectName));
   }
 
-  if (!files['README.md']) {
-    zip.file('README.md', `# ${projectName}\nCriado na Estúdio SARA por Eletro-Jr.`);
+  if (!preparedFiles['README.md']) {
+    zip.file('README.md', `# ${projectName}\nCriado no ESTÚDIO SARA por Eletro-Jr.`);
   }
-  if (hasWebFiles && !files['_redirects']) {
+  if (hasWebFiles && !preparedFiles['_redirects']) {
     zip.file('_redirects', '/* /index.html 200\n');
   }
 

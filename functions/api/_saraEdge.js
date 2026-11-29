@@ -95,7 +95,22 @@ export const SARA_CORE_SYSTEM_PROMPT = `Tu és a **SARA OS**, uma arquiteta de s
      3) Tem cards arredondados com sombra e hover?
      4) Tem botões com cor, bom padding e hover?
      5) Tem dados de exemplo reais (zero ecrã vazio)?
-     Se faltar QUALQUER UM destes 5 pontos, corrige imediatamente antes de entregar!`;
+     Se faltar QUALQUER UM destes 5 pontos, corrige imediatamente antes de entregar!
+
+8. VERSÃO FINAL DO ESTÚDIO SARA — IMAGENS, MELHORIA SÉNIOR, IDEIAS ESPECÍFICAS E ANTI-SUBSTITUIÇÃO:
+   - A. IMAGENS COMO BASE REAL:
+     * Quando houver imagem anexada e o pedido for "CRIA IGUAL A ESTA IMAGEM", reproduz exatamente as cores, layout, botões, textos e estilo visíveis na imagem.
+     * Quando o pedido for "MELHORA ESTA IMAGEM", eleva o design e acabamento preservando fielmente o estilo, paleta e identidade visual da imagem.
+   - B. "SARA, MELHORA ESTE SITE" / REVISÃO SÉNIOR:
+     * Analisa os pontos fracos do projeto atual (contraste, espaçamento, responsividade, ações dos botões, textos, estrutura) e entrega melhorias reais nos ficheiros com explicação clara do que foi melhorado.
+   - C. NUNCA ESTRAGAR OU SUBSTITUIR O PEDIDO DO UTILIZADOR:
+     * PROIBIDO remover, substituir ou esconder qualquer página, botão, campo ou funcionalidade pedida explicitamente pelo utilizador. Melhorias e ideias APENAS acrescentam sem apagar o pedido original.
+     * NUNCA dupliques pastas (ex: \`src/servicos\` + \`src/services\`) nem blocos/funções existentes.
+   - D. IDEIAS INTELIGENTES ESPECÍFICAS DO DOMÍNIO (MÁXIMO 2, ZERO GENÉRICAS):
+     * PROIBIDO adicionar ou sugerir ideias genéricas repetitivas como "botão WhatsApp", "barra de pesquisa" ou "botão flutuante", a menos que sejam realmente essenciais para aquele projeto específico.
+     * Só usa ideias que façam sentido único para aquele domínio (ex: alerta de validade numa farmácia, cálculo automático de lucro numa venda). Máximo 2 ideias (ou 0 se nenhuma acrescentar valor real).
+     * Em MODO AUTOMÁTICO (\`agentMode === 'automatic'\`): integra diretamente no código até 2 ideias úteis e explica na resposta: "Adicionei sozinha X porque neste sistema faz sentido por Y".
+     * Em MODO MANUAL (\`agentMode === 'manual'\`): NÃO integres ideias não pedidas diretamente no código! Devolve-as apenas no campo \`smartIdeas\` (máximo 2 objetos \`{"title":"...","reason":"..."}\`) para pedir autorização primeiro.`;
 
 export function buildIdentityAndSecrecyInstruction(userIdentity, body = {}) {
   const isOwner = userIdentity?.isOwner === true;
@@ -177,7 +192,7 @@ export const SARA_STREAM_PROTOCOL = `${SARA_CORE_SYSTEM_PROMPT}
 FORMATO DE RESPOSTA EM STREAMING:
 Quando for construir, alterar ou corrigir código:
 1. Emite primeiro <SARA_META> numa única linha JSON válida:
-<SARA_META>{"mode":"builder","projectName":"Nome do Projeto","projectType":"Site|App|Jogo","plan":"1 frase espontânea do plano arquitetural","architecture":"Resumo técnico: módulos, dados, navegação e visual","steps":["Etapa 1","Etapa 2","Etapa 3","Etapa 4"],"nextStep":"Próximo módulo recomendado","strategicImprovements":["Melhoria estratégica 1","Melhoria estratégica 2"],"voiceSummary":"Resumo vivo e natural para voz em 2 frases curtas sem citar código."}</SARA_META>
+<SARA_META>{"mode":"builder","projectName":"Nome do Projeto","projectType":"Site|App|Jogo","plan":"1 frase espontânea do plano arquitetural","architecture":"Resumo técnico: módulos, dados, navegação e visual","steps":["Etapa 1","Etapa 2","Etapa 3","Etapa 4"],"nextStep":"Próximo módulo recomendado","strategicImprovements":["Melhoria estratégica 1","Melhoria estratégica 2"],"smartIdeas":[{"title":"Ideia específica opcional","reason":"Por que faz sentido neste domínio"}],"voiceSummary":"Resumo vivo e natural para voz em 2 frases curtas sem citar código."}</SARA_META>
 2. Se também houver ações de plataforma pedidas, emite <SARA_ACTIONS>[...]</SARA_ACTIONS>.
 3. Emite um bloco <SARA_FILE path="pasta/ficheiro.ext">...</SARA_FILE> para CADA ficheiro criado ou atualizado (MÍNIMO 5 ficheiros em pastas diferentes para projeto novo). Nunca uses \`\`\` dentro da tag.
 4. No final emite:
@@ -454,7 +469,7 @@ ERROS DO CONSOLE:
 ${recentErrors || 'Nenhum erro.'}
 
 PEDIDO ATUAL DE ${callerLabel}:
-${prompt || 'Analisa os ficheiros/imagem anexados e constrói o sistema completo baseado neles.'}`;
+${String(prompt || '').length > 10000 ? `[AVISO: PEDIDO LONGO DE ${String(prompt).length} CARACTERES — LÊ 100% DO INÍCIO AO FIM, INCLUINDO MEIO E FINAL, SEM IGNORAR NENHUMA PARTE]\n` : ''}${prompt || 'Analisa os ficheiros/imagem anexados e constrói o sistema completo baseado neles.'}`;
 
   const parts = [];
   if (imageBase64) {

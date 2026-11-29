@@ -114,6 +114,11 @@ export interface ScreenContextInfo {
   openModal?: 'projects' | 'settings' | 'deploy' | 'presentation' | null;
 }
 
+export interface SmartIdeaItem {
+  title: string;
+  reason: string;
+}
+
 export interface PendingVoiceConfirmation {
   id: string;
   title: string;
@@ -121,7 +126,8 @@ export interface PendingVoiceConfirmation {
   action:
     | { type: 'push_github' }
     | { type: 'clear_chat' }
-    | { type: 'destructive_prompt'; prompt: string; source: 'text' | 'voice' };
+    | { type: 'destructive_prompt'; prompt: string; source: 'text' | 'voice' }
+    | { type: 'smart_ideas'; ideas: SmartIdeaItem[]; projectName?: string };
 }
 
 export type BuilderStackType = 'nextjs-vite-tsx' | 'android-kotlin' | 'hybrid-web-android';
@@ -168,6 +174,7 @@ export interface BuilderProjectContract {
   phase: BuilderV2Phase;
   locked: boolean;
   initialPrompt?: string;
+  imageAnalysisSummary?: string;
   updatedAt: string;
   lastAuditSummary?: string;
 }
@@ -207,6 +214,8 @@ export interface ChatMessage {
   suggestion?: string;
   architectureSummary?: string;
   strategicImprovements?: string[];
+  smartIdeas?: SmartIdeaItem[];
+  imageAnalysisSummary?: string;
   voiceDelivered?: boolean;
   hasCodeUpdate?: boolean;
   engineLabel?: string;

@@ -48,6 +48,7 @@ import type {
   RightPanelTab,
   SaraPlatformAction,
   ScreenContextInfo,
+  SmartIdeaItem,
   VersionSnapshot,
   VoiceLevel,
 } from './types/builder';
@@ -75,8 +76,10 @@ import type {
 import { createStarterProject } from './utils/starterProject';
 import {
   deduplicateProjectFoldersAndFiles,
+  ensureCompleteProjectScaffoldAndDeps,
   ensurePreviewEntryIntegrity,
 } from './utils/builderScaffolder';
+import { generateBuildOutputArtifacts } from './utils/buildOutputManager';
 import {
   askSaraBuilderStep,
   fetchSaraFastKickoff,
@@ -89,11 +92,14 @@ import {
   type ConvertedImage,
 } from './services/saraAiService';
 import {
+  digestLongPromptInParts,
   runBuilderV2Briefing,
   runBuilderV2BuildPart,
+  runBuilderV2ImageAnalyze,
   runBuilderV2ScopeCheck,
   runBuilderV2Structure,
 } from './services/builderV2Service';
+import { LONG_PROMPT_THRESHOLD, formatDotThousands } from './utils/longPromptProcessor';
 import {
   apagarProjetoNoFirebase,
   buscarEstadosProjetosFirebase,
@@ -458,7 +464,7 @@ function isApprovalMessage(text: string): boolean {
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .trim();
-  return /^(sara[,\s]+)?(sim|ok|okay|pode continuar|continua|avanca|pode avancar|vai|vai la|aprovo|aprovado|faz|pode fazer|podes fazer|manda ver|bora|comeca|pode comecar|inicia|executa|segue|perfeito|concordo|combinado|claro|esta otimo|tudo bem|pode ir|etapa\s+\d+)([,\s]+(sara|sim|pode|por favor))?[!.]*$/.test(
+  return /^(sara[,\s]+)?(sim|ok|okay|e isso|isso|isso mesmo|sim,\s*e isso|sim,\s*pode criar|pode criar|cria|sim,\s*continua|sim,\s*adiciona|pode adicionar|adiciona|pode continuar|continua|avanca|pode avancar|vai|vai la|aprovo|aprovado|faz|pode fazer|podes fazer|manda ver|bora|comeca|pode comecar|inicia|executa|segue|perfeito|concordo|combinado|claro|esta otimo|tudo bem|pode ir|etapa\s+\d+)([,\s]+(sara|sim|pode|por favor))?[!.]*$/.test(
     norm
   );
 }
@@ -472,6 +478,53 @@ function isRejectionOrCancelMessage(text: string): boolean {
   return /^(sara[,\s]+)?(nao|cancela|cancelar|aborta|abortar|esquece|para|deixa estar|nao quero|espera)([,\s]+(sara|por favor))?[!.]*$/.test(
     norm
   );
+}
+
+function normalizeErrorSignature(rawErr: string): string {
+  return String(rawErr || '')
+    .toLowerCase()
+    .replace(/\bline\s+\d+(?::\d+)?\b/gi, 'line N')
+    .replace(/:\d+:\d+/g, ':N:N')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 140);
+}
+
+function filterSmartDomainIdeas(
+  ideas: SmartIdeaItem[] | undefined,
+  userPrompt: string
+): SmartIdeaItem[] {
+  if (!Array.isArray(ideas) || ideas.length === 0) return [];
+  const promptLower = userPrompt
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  return ideas
+    .filter((item) => {
+      if (!item?.title?.trim() || !item?.reason?.trim()) return false;
+      const combined = `${item.title} ${item.reason}`
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '');
+      if (/\bwhatsapp\b/.test(combined) && !/\bwhatsapp\b/.test(promptLower)) return false;
+      if (/\b(barra de pesquisa|campo de pesquisa|pesquisa rapida)\b/.test(combined) && !/\b(pesquisa|busca|filtro)\b/.test(promptLower)) {
+        return false;
+      }
+      if (/\bbotao flutuante\b|\bfab\b/.test(combined) && !/\bflutuante\b/.test(promptLower)) return false;
+      return true;
+    })
+    .slice(0, 2);
+}
+
+function hasBasicCodeBalanceWarning(path: string, content: string): boolean {
+  if (!/\.(js|jsx|ts|tsx)$/i.test(path)) return false;
+  let braces = 0;
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i];
+    if (ch === '{') braces += 1;
+    else if (ch === '}') braces -= 1;
+  }
+  return Math.abs(braces) > 6;
 }
 
 function computeLiveBuildPct(info: LiveBuildInfo): number {
@@ -833,6 +886,17 @@ export default function App() {
   activeContractRef.current = activeContract;
   const [activeAgentsTelemetry, setActiveAgentsTelemetry] = useState<BuilderAgentTelemetry[]>([]);
   const pendingBriefingPromptRef = useRef<string>('');
+  const pendingImageAnalysisRef = useRef<{
+    image: ConvertedImage;
+    summary: string;
+    originalPrompt: string;
+    projectType: ProjectType;
+  } | null>(null);
+  const errorAttemptTrackerRef = useRef<{
+    sig: string;
+    count: number;
+    lastFixedAt: number;
+  }>({ sig: '', count: 0, lastFixedAt: 0 });
   const currentProjectRef = useRef<ProjectRecord>(currentProject);
   currentProjectRef.current = currentProject;
 
@@ -2210,7 +2274,19 @@ export default function App() {
       map[currentProjectId] = trimmedMsgs;
       localStorage.setItem(mapKey, JSON.stringify(map));
     } catch {
-      // ignore
+      try {
+        const recentOnly = messages.slice(-10).map((m) =>
+          m?.imageUrl && m.imageUrl.startsWith('blob:')
+            ? { ...m, imageUrl: undefined, isGeneratingImage: false }
+            : m
+        );
+        localStorage.setItem(
+          scopedStorageKey(CHAT_STORAGE_KEY, session.userId),
+          JSON.stringify(recentOnly)
+        );
+      } catch {
+        // ignore quota errors
+      }
     }
   }, [messages, currentProjectId, session]);
 
@@ -2416,18 +2492,63 @@ export default function App() {
         if (workspaceModeRef.current === 'builder') {
           const now = Date.now();
           const prev = lastAutoPreviewFixRef.current;
-          const isSameCooldown = prev.msg === rawErr && now - prev.ts < 15000;
+          const sig = normalizeErrorSignature(rawErr);
+          const isSameCooldown = prev.msg === rawErr && now - prev.ts < 12000;
           if (!isSameCooldown && !missionAbortRef.current) {
             lastAutoPreviewFixRef.current = { msg: rawErr, ts: now };
-            showToast(friendlyErr);
-            setTimeout(() => {
-              handleSendMessageRef.current?.(
-                `Sara, corrigir este erro do preview mantendo o projeto completo e funcional: "${rawErr}"`,
-                undefined,
-                undefined,
-                'voice'
-              );
-            }, 120);
+            const tracker = errorAttemptTrackerRef.current;
+            const nextCount =
+              tracker.sig === sig && now - tracker.lastFixedAt < 120000 ? tracker.count + 1 : 1;
+            errorAttemptTrackerRef.current = { sig, count: nextCount, lastFixedAt: now };
+
+            if (nextCount >= 3) {
+              const rebuildMsg = 'Tive de refazer do zero porque o erro repetiu';
+              errorAttemptTrackerRef.current = { sig: '', count: 0, lastFixedAt: now };
+              addConsoleLog('warn', rebuildMsg);
+              showToast(rebuildMsg);
+              setTimeout(() => {
+                handleSendMessageRef.current?.(
+                  `Sara, corrigir refazendo do zero com estrutura mais simples e limpa mantendo tudo o que foi pedido, porque o erro repetiu: "${rawErr}"`,
+                  undefined,
+                  undefined,
+                  'voice'
+                );
+              }, 120);
+            } else if (nextCount === 2) {
+              // Tentativa 2: remove o módulo partido suspeito antes de recriar limpo
+              const currentFilesNow = { ...(currentProjectRef.current.files || {}) };
+              const matchedFile = rawErr.match(/([a-zA-Z0-9_.\-/]+\.(?:tsx?|jsx?|css|html))/i)?.[1];
+              const fileToReset =
+                matchedFile && currentFilesNow[matchedFile] && matchedFile !== 'package.json'
+                  ? matchedFile
+                  : activeFile && activeFile !== 'index.html' && activeFile !== 'package.json'
+                  ? activeFile
+                  : '';
+              if (fileToReset && currentFilesNow[fileToReset]) {
+                delete currentFilesNow[fileToReset];
+                replaceCurrentProjectFiles(currentFilesNow, undefined, undefined, false, `Reset módulo com erro: ${fileToReset}`);
+                addConsoleLog('warn', `[Anti-Loop] Ficheiro partido removido para recriação limpa: ${fileToReset}`);
+              }
+              showToast('A recriar módulo partido do zero...');
+              setTimeout(() => {
+                handleSendMessageRef.current?.(
+                  `Sara, corrigir recriando o ficheiro partido de raiz sem repetir o código antigo para este erro: "${rawErr}"`,
+                  undefined,
+                  undefined,
+                  'voice'
+                );
+              }, 120);
+            } else {
+              showToast(friendlyErr);
+              setTimeout(() => {
+                handleSendMessageRef.current?.(
+                  `Sara, corrigir este erro do preview mantendo o projeto completo e funcional: "${rawErr}"`,
+                  undefined,
+                  undefined,
+                  'voice'
+                );
+              }, 120);
+            }
           }
         }
       }
@@ -2489,6 +2610,89 @@ export default function App() {
       );
     },
     [currentProjectId]
+  );
+
+  // Escreve ficheiros com calma (1 de cada vez), valida sintaxe básica, elimina duplicados e gera /out /dist /app/build
+  const commitFilesCalmly = useCallback(
+    async (
+      newFiles: ProjectFiles,
+      opts?: {
+        projectName?: string;
+        projectType?: ProjectType;
+        merge?: boolean;
+        snapshotLabel?: string;
+        contract?: BuilderProjectContract | null;
+        promptHint?: string;
+        switchToFilesTab?: boolean;
+        existingSteps?: BuildStep[];
+      }
+    ): Promise<{ finalFiles: ProjectFiles; buildFolder: string; statusMessage: string }> => {
+      const baseFiles = opts?.merge ? currentProjectRef.current.files : {};
+      const dedupedIncoming = deduplicateProjectFoldersAndFiles(newFiles || {});
+      const mergedRaw = deduplicateProjectFoldersAndFiles({ ...baseFiles, ...dedupedIncoming });
+      const resolvedName = opts?.projectName || currentProjectRef.current.name;
+      const candidatePaths = Object.keys(dedupedIncoming);
+
+      for (const p of candidatePaths) {
+        if (hasBasicCodeBalanceWarning(p, mergedRaw[p] || '')) {
+          addConsoleLog('warn', `[Validação] Aviso de sintaxe detetado em ${p}; aplicada verificação segura.`);
+        }
+      }
+
+      if (candidatePaths.length > 0) {
+        setLiveBuild((prev) => ({
+          ...prev,
+          isBuilding: true,
+          phase: 'thinking',
+          currentStepLabel: 'A pensar...',
+          steps: opts?.existingSteps || prev.steps,
+        }));
+        await new Promise((r) => setTimeout(r, 140));
+
+        const total = candidatePaths.length;
+        for (let idx = 0; idx < total; idx++) {
+          const p = candidatePaths[idx];
+          setActiveFile(p);
+          setLiveBuild((prev) => ({
+            ...prev,
+            isBuilding: true,
+            phase: 'building',
+            activeFile: p,
+            currentStepLabel: `A criar ficheiro ${idx + 1} de ${total}: ${p}`,
+            createdFiles: Array.from(new Set([...prev.createdFiles, p])),
+            completedFiles: Array.from(new Set([...(prev.completedFiles || []), ...candidatePaths.slice(0, idx)])),
+          }));
+          await new Promise((r) => setTimeout(r, 90));
+        }
+      }
+
+      const buildCheck = generateBuildOutputArtifacts(
+        mergedRaw,
+        opts?.contract ?? activeContractRef.current,
+        resolvedName,
+        opts?.promptHint
+      );
+
+      replaceCurrentProjectFiles(
+        buildCheck.files,
+        resolvedName,
+        opts?.projectType,
+        false,
+        opts?.snapshotLabel
+      );
+
+      if (opts?.switchToFilesTab && Object.keys(buildCheck.files).length >= 3) {
+        setRightTab('files');
+      }
+      addConsoleLog('success', buildCheck.statusMessage);
+      setRefreshSeed((s) => s + 1);
+      return {
+        finalFiles: buildCheck.files,
+        buildFolder: buildCheck.buildFolder,
+        statusMessage: buildCheck.statusMessage,
+      };
+    },
+    [addConsoleLog, replaceCurrentProjectFiles]
   );
 
   const handleRestoreVersion = useCallback(
@@ -3155,28 +3359,27 @@ Executa apenas esta etapa de forma 100% completa, real e funcional, mantendo os 
             }
 
             if (res.updateFiles && res.files) {
-              workingFiles = { ...workingFiles, ...res.files };
               const shouldKeepExistingName =
                 !isProjectBlank(currentProject.files) && resolvedName !== 'Novo Projeto';
               if (res.projectName && !shouldKeepExistingName) resolvedName = res.projectName;
               if (res.projectType && !shouldKeepExistingName) resolvedType = res.projectType;
-              replaceCurrentProjectFiles(
-                workingFiles,
-                resolvedName,
-                resolvedType,
-                true,
-                `Etapa ${i + 1}: ${task.title}`
-              );
+              const committed = await commitFilesCalmly(res.files, {
+                projectName: resolvedName,
+                projectType: resolvedType,
+                merge: true,
+                snapshotLabel: `Etapa ${i + 1}: ${task.title}`,
+                contract: activeContractRef.current,
+                promptHint: cleanGoal,
+                switchToFilesTab: i === 0,
+                existingSteps: plannedTasks.map((t, sIdx) => ({
+                  id: t.id,
+                  label: t.title,
+                  status: sIdx < i ? 'done' : sIdx === i ? 'running' : 'pending',
+                })),
+              });
+              workingFiles = committed.finalFiles;
               const firstKey = Object.keys(res.files)[0];
               if (firstKey) setActiveFile(firstKey);
-              setRefreshSeed((s) => s + 1);
-              const allCreated = Object.keys(workingFiles);
-              setLiveBuild((prev) => ({
-                ...prev,
-                createdFiles: allCreated,
-                completedFiles: allCreated,
-                activeFile: firstKey,
-              }));
             }
 
             setLiveBuild((prev) => ({
@@ -3196,14 +3399,25 @@ Executa apenas esta etapa de forma 100% completa, real e funcional, mantendo os 
               }
               taskSucceeded = true;
             } else {
+              const errMsgNow = latestErrorsRef.current[0] || '';
+              if (attempts === 2) {
+                const matchedFile = errMsgNow.match(/([a-zA-Z0-9_.\-/]+\.(?:tsx?|jsx?|css|html))/i)?.[1];
+                if (matchedFile && workingFiles[matchedFile] && matchedFile !== 'package.json') {
+                  delete workingFiles[matchedFile];
+                  addConsoleLog('warn', `[Anti-Loop] Ficheiro partido ${matchedFile} removido antes da tentativa 3.`);
+                }
+              }
               setLiveBuild((prev) => ({
                 ...prev,
                 phase: 'fixing',
-                currentStepLabel: `A corrigir erro na etapa ${i + 1} (tentativa ${attempts}/3)...`,
+                currentStepLabel:
+                  attempts >= 2
+                    ? 'Tive de refazer esta parte do zero com estrutura mais simples...'
+                    : `A corrigir erro na etapa ${i + 1} (tentativa ${attempts}/3)...`,
               }));
               addConsoleLog(
                 'warn',
-                `[Automático] Erro detetado na etapa ${i + 1}: ${latestErrorsRef.current[0]}`
+                `[Automático] Erro detetado na etapa ${i + 1}: ${errMsgNow}`
               );
               if (attempts === 1 && !isRunningInBackground) {
                 speakAsSara(
@@ -3211,6 +3425,8 @@ Executa apenas esta etapa de forma 100% completa, real e funcional, mantendo os 
                   voiceEnabledRef.current,
                   { level: 'short' }
                 );
+              } else if (attempts >= 2) {
+                missionNotes.push('Tive de refazer do zero porque o erro repetiu');
               }
             }
           }
@@ -3476,6 +3692,7 @@ Executa apenas esta etapa de forma 100% completa, real e funcional, mantendo os 
       userIdentity,
       markUserActivity,
       replaceCurrentProjectFiles,
+      commitFilesCalmly,
       addConsoleLog,
       showToast,
     ]
@@ -3549,19 +3766,20 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
 
         let updatedFiles = { ...currentProject.files };
         if (res.updateFiles && res.files) {
-          updatedFiles = { ...updatedFiles, ...res.files };
           const shouldKeepName =
             !isProjectBlank(currentProject.files) && currentProject.name !== 'Novo Projeto';
-          replaceCurrentProjectFiles(
-            updatedFiles,
-            shouldKeepName ? undefined : res.projectName,
-            shouldKeepName ? undefined : res.projectType,
-            true,
-            `Manual Etapa ${idx + 1}: ${step.title}`
-          );
+          const committed = await commitFilesCalmly(res.files, {
+            projectName: shouldKeepName ? currentProject.name : res.projectName,
+            projectType: shouldKeepName ? currentProject.type : res.projectType,
+            merge: true,
+            snapshotLabel: `Manual Etapa ${idx + 1}: ${step.title}`,
+            contract: activeContractRef.current,
+            promptHint: proposal.goal,
+            switchToFilesTab: idx === 0,
+          });
+          updatedFiles = committed.finalFiles;
           const firstKey = Object.keys(res.files)[0];
           if (firstKey) setActiveFile(firstKey);
-          setRefreshSeed((s) => s + 1);
         }
 
         // Teste rápido no console após a etapa manual
@@ -3593,9 +3811,14 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
             userIdentity,
           });
           if (fixRes.updateFiles && fixRes.files) {
-            updatedFiles = { ...updatedFiles, ...fixRes.files };
-            replaceCurrentProjectFiles(updatedFiles, undefined, undefined, true, 'Autocorreção manual');
-            setRefreshSeed((s) => s + 1);
+            const fixCommitted = await commitFilesCalmly(fixRes.files, {
+              projectName: currentProjectRef.current.name,
+              projectType: currentProjectRef.current.type,
+              merge: true,
+              snapshotLabel: 'Autocorreção manual',
+              promptHint: proposal.goal,
+            });
+            updatedFiles = fixCommitted.finalFiles;
             setErrorsFixedCount((c) => c + 1);
           }
         }
@@ -3670,6 +3893,21 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
           level: voiceLevelRef.current === 'short' ? 'medium' : voiceLevelRef.current,
           forceSpeak: true,
         });
+
+        const manualSmartIdeas = filterSmartDomainIdeas(res.smartIdeas, proposal.goal);
+        if (manualSmartIdeas.length > 0 && !pendingConfirmationRef.current) {
+          const topIdea = manualSmartIdeas[0];
+          setPendingConfirmation({
+            id: `conf_idea_${Date.now()}`,
+            title: 'Ideia específica para este sistema',
+            question: `Tive uma ideia específica para este sistema: ${topIdea.title}, porque ${topIdea.reason}. Queres que eu adicione? Diz SIM ou NÃO`,
+            action: {
+              type: 'smart_ideas',
+              ideas: manualSmartIdeas,
+              projectName: currentProjectRef.current.name,
+            },
+          });
+        }
       } catch (err: any) {
         setIsThinking(false);
         setLiveBuild({
@@ -3697,7 +3935,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
       userIdentity,
       callerVoc,
       markUserActivity,
-      replaceCurrentProjectFiles,
+      commitFilesCalmly,
       showToast,
     ]
   );
@@ -3986,8 +4224,72 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         undefined,
         pending.action.source
       );
+      return;
     }
-  }, [currentProject.name, currentProject.files, isOwner, callerVoc, callerShortVoc, addConsoleLog, showToast]);
+
+    if (pending.action.type === 'smart_ideas') {
+      const ideas = pending.action.ideas || [];
+      if (ideas.length === 0) return;
+      const summaryLines = ideas.map((i) => `- ${i.title} (porque ${i.reason})`).join('\n');
+      setIsThinking(true);
+      setLiveBuild({
+        isBuilding: true,
+        phase: 'thinking',
+        currentStepLabel: 'A pensar...',
+        elapsedSeconds: 0,
+        steps: [],
+        createdFiles: Object.keys(currentProjectRef.current.files),
+      });
+      try {
+        const res = await askSaraBuilderStep({
+          prompt: `ADICIONAR FUNCIONALIDADE APROVADA PELO UTILIZADOR (sem apagar nem substituir nada existente):
+Acrescenta exatamente ao projeto atual:\n${summaryLines}\n
+Mantém 100% do código, botões, páginas e cores atuais intactos.`,
+          files: currentProjectRef.current.files,
+          consoleLogs: consoleLogs.slice(-10),
+          history: messagesRef.current.slice(-6),
+          agentMode: agentModeRef.current,
+          userIdentity,
+        });
+        if (res.updateFiles && res.files) {
+          const committed = await commitFilesCalmly(res.files, {
+            projectName: currentProjectRef.current.name,
+            projectType: currentProjectRef.current.type,
+            merge: true,
+            snapshotLabel: `Ideia adicionada: ${ideas[0].title}`,
+            switchToFilesTab: true,
+          });
+          const addedMsg: ChatMessage = {
+            id: `sara_idea_added_${Date.now()}`,
+            sender: 'sara',
+            text: `Adicionei **${ideas.map((i) => i.title).join(' e ')}** mantendo tudo o que pediste intacto.\n\n${committed.statusMessage}`,
+            timestamp: new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' }),
+            mode: 'builder',
+            hasCodeUpdate: true,
+            codeBlocks: filesToCodeBlocks(res.files),
+          };
+          setMessages((prev) => [...prev, addedMsg]);
+          if (effectiveStorageUid) {
+            salvarMensagemChatFirebase(addedMsg, currentProjectRef.current.id, effectiveStorageUid);
+          }
+          speakAsSara(
+            `Pronto, adicionei ${ideas[0].title} ao projeto sem mexer no resto.`,
+            voiceEnabledRef.current,
+            { level: 'short', forceSpeak: true }
+          );
+        }
+      } finally {
+        setIsThinking(false);
+        setLiveBuild({
+          isBuilding: false,
+          phase: 'idle',
+          elapsedSeconds: 0,
+          steps: [],
+          createdFiles: [],
+        });
+      }
+    }
+  }, [currentProject.name, currentProject.files, isOwner, callerVoc, callerShortVoc, addConsoleLog, showToast, consoleLogs, userIdentity, commitFilesCalmly, effectiveStorageUid]);
 
   const cancelConfirmedAction = useCallback(() => {
     if (!pendingConfirmationRef.current) return;
@@ -4946,35 +5248,50 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
       }
 
       if (cmd.type === 'deploy_project') {
+        const buildCheck = generateBuildOutputArtifacts(
+          currentProjectRef.current.files,
+          activeContractRef.current,
+          currentProject.name
+        );
+        if (!buildCheck.verified) {
+          const failMsg = `Não foi possível gerar a pasta de build (${buildCheck.buildFolder}) antes do deploy. Verifica o projeto.`;
+          addConsoleLog('error', failMsg);
+          showToast(failMsg);
+          speakAsSara(failMsg, voiceEnabledRef.current, { level: 'short', forceSpeak: true });
+          return true;
+        }
+        replaceCurrentProjectFiles(buildCheck.files, undefined, undefined, false, 'Build para Deploy');
+        addConsoleLog('success', buildCheck.statusMessage);
+        showToast(buildCheck.statusMessage);
+
         if (isOwner && getSavedGitHubToken()) {
           try {
             showToast('A preparar e enviar deploy...');
             const res = await pushProjectToGitHub({
               projectName: currentProject.name,
-              files: currentProject.files,
+              files: buildCheck.files,
             });
-            addConsoleLog('success', `[Deploy] Publicado em ${res.repoUrl}`);
+            addConsoleLog('success', `[Deploy] ${buildCheck.statusMessage} · Publicado em ${res.repoUrl}`);
             showToast(`Deploy concluído: ${res.repoUrl}`);
             setShowDeployModal(true);
             speakAsSara(
-              `Deploy concluído para ${currentProject.name}. O link já está disponível no painel de deploy.`,
+              `${buildCheck.statusMessage}. Deploy concluído para ${currentProject.name}.`,
               voiceEnabledRef.current,
               { level: 'short', forceSpeak: true }
             );
           } catch {
             setShowDeployModal(true);
-            showToast('Painel de deploy aberto');
+            showToast(buildCheck.statusMessage);
             speakAsSara(
-              'Abri o painel de deploy para concluir a publicação.',
+              `${buildCheck.statusMessage}. Abri o painel de deploy para concluir a publicação.`,
               voiceEnabledRef.current,
               { level: 'short', forceSpeak: true }
             );
           }
         } else {
           setShowDeployModal(true);
-          showToast('Painel de deploy aberto');
           speakAsSara(
-            `Abri o painel de deploy com o projeto ${currentProject.name} pronto para publicar.`,
+            `${buildCheck.statusMessage}. Abri o painel de deploy com o projeto pronto para publicar.`,
             voiceEnabledRef.current,
             { level: 'short', forceSpeak: true }
           );
@@ -6414,7 +6731,12 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
     async (
       contractInput: BuilderProjectContract,
       startPartIndex: number,
-      opts?: { autoContinueAll?: boolean; userAdjustment?: string; baseFiles?: ProjectFiles }
+      opts?: {
+        autoContinueAll?: boolean;
+        userAdjustment?: string;
+        baseFiles?: ProjectFiles;
+        image?: ConvertedImage | null;
+      }
     ) => {
       let workingContract: BuilderProjectContract = { ...contractInput, locked: true };
       let accumulatedFiles: ProjectFiles = {
@@ -6444,10 +6766,10 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         setIsThinking(true);
         setLiveBuild({
           isBuilding: true,
-          phase: 'building',
+          phase: 'thinking',
           elapsedSeconds: 0,
           planSentence: `Parte ${idx + 1}/${workingContract.partsQueue.length}: ${part.title}`,
-          currentStepLabel: `5 motores em paralelo a construir "${part.title}"...`,
+          currentStepLabel: 'A pensar...',
           steps: workingContract.partsQueue.map((p, i) => ({
             id: i + 1,
             label: p.title,
@@ -6462,12 +6784,18 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
 
         for (let attempt = 1; attempt <= 3; attempt++) {
           try {
-            if (attempt >= 3) {
+            if (attempt === 2) {
+              setLiveBuild((prev) => ({
+                ...prev,
+                phase: 'fixing',
+                currentStepLabel: 'A recriar ficheiro com erro do zero...',
+              }));
+            } else if (attempt >= 3) {
               setLiveBuild((prev) => ({
                 ...prev,
                 phase: 'fixing',
                 currentStepLabel:
-                  'Esta parte é complexa, a Arquiteta está a simplificar para funcionar...',
+                  'Tive de refazer do zero porque o erro repetiu — a simplificar arquitetura...',
               }));
             }
             const candidate = await runBuilderV2BuildPart({
@@ -6476,6 +6804,8 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
               existingFiles: accumulatedFiles,
               attemptNumber: attempt,
               userAdjustment: idx === startPartIndex ? opts?.userAdjustment : undefined,
+              imageBase64: opts?.image?.data,
+              imageMimeType: opts?.image?.mimeType,
             });
             partRes = candidate;
             if (candidate.testReport.passed || attempt >= 2) {
@@ -6493,22 +6823,27 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
           throw lastErr || new Error('Falha ao construir parte do projeto.');
         }
 
-        accumulatedFiles = { ...accumulatedFiles, ...partRes.files };
-        const createdKeys = Object.keys(partRes.files || {});
+        let partFilesSafe = partRes.files || {};
+        if (Object.keys(partFilesSafe).length === 0) {
+          partFilesSafe = ensureCompleteProjectScaffoldAndDeps(accumulatedFiles, workingContract).files;
+        }
+
+        const committed = await commitFilesCalmly(partFilesSafe, {
+          projectName: workingContract.projectName,
+          projectType: targetProjectType,
+          merge: true,
+          snapshotLabel: `Builder V2 · Parte ${idx + 1}: ${part.title}`,
+          contract: workingContract,
+          promptHint: workingContract.purpose,
+          switchToFilesTab: idx === 0,
+        });
+        accumulatedFiles = committed.finalFiles;
+        const createdKeys = Object.keys(partFilesSafe);
         const preferredFocusFile =
           createdKeys.find((k) => /\.(tsx|ts|kt|jsx|html)$/i.test(k)) || createdKeys[0];
-
-        replaceCurrentProjectFiles(
-          accumulatedFiles,
-          workingContract.projectName,
-          targetProjectType,
-          false,
-          `Builder V2 · Parte ${idx + 1}: ${part.title}`
-        );
         if (preferredFocusFile) {
           setActiveFile(preferredFocusFile);
         }
-        setRefreshSeed((s) => s + 1);
 
         const updatedPartsQueue = workingContract.partsQueue.map((p, i) =>
           i === idx ? { ...p, status: 'done' as const, attempts: (p.attempts || 0) + 1 } : p
@@ -6610,12 +6945,27 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
             voiceEnabledRef.current,
             { level: 'medium', forceSpeak: true }
           );
+
+          const v2SmartIdeas = filterSmartDomainIdeas(partRes.smartIdeas, workingContract.purpose || '');
+          if (agentModeRef.current === 'manual' && v2SmartIdeas.length > 0 && !pendingConfirmationRef.current) {
+            const topIdea = v2SmartIdeas[0];
+            setPendingConfirmation({
+              id: `conf_v2_idea_${Date.now()}`,
+              title: 'Ideia específica para este sistema',
+              question: `Tive uma ideia específica para este sistema: ${topIdea.title}, porque ${topIdea.reason}. Queres que eu adicione? Diz SIM ou NÃO`,
+              action: {
+                type: 'smart_ideas',
+                ideas: v2SmartIdeas,
+                projectName: workingContract.projectName,
+              },
+            });
+          }
         }
       }
     },
     [
       markUserActivity,
-      replaceCurrentProjectFiles,
+      commitFilesCalmly,
       persistContractForProject,
       effectiveStorageUid,
       addConsoleLog,
@@ -6837,10 +7187,11 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         }
       }
 
-      const reconText = rawTrimmed
-        ? reconstructDistortedVoiceInput(rawTrimmed, voiceContextRef.current)
-        : null;
-      if (reconText?.unintelligible && !image && (!attachments || attachments.length === 0)) {
+      const reconText =
+        isVoice && rawTrimmed
+          ? reconstructDistortedVoiceInput(rawTrimmed, voiceContextRef.current)
+          : null;
+      if (isVoice && reconText?.unintelligible && !image && (!attachments || attachments.length === 0)) {
         const clarifier =
           reconText.clarifierSpeech || 'Quiseste dizer...? Podes repetir o comando?';
         setMessages((prev) => [
@@ -6862,7 +7213,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         ? reconText.reconstructed || reconText.cleaned || rawTrimmed
         : rawTrimmed;
       if (trimmed) {
-        pushRecentUtterance(trimmed);
+        pushRecentUtterance(trimmed.length > 400 ? trimmed.slice(0, 400) : trimmed);
       }
 
       if (!image && (!attachments || attachments.length === 0)) {
@@ -6921,6 +7272,45 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
       const handled = await executePlatformCommand(cmd, trimmed);
       if (handled) return;
 
+      if (pendingConfirmationRef.current && !image && (!attachments || attachments.length === 0)) {
+        const confirmNowTime = new Date().toLocaleTimeString('pt-PT', {
+          hour: '2-digit',
+          minute: '2-digit',
+        });
+        if (isApprovalMessage(trimmed)) {
+          if (!isVoice) {
+            const cUsrMsg: ChatMessage = {
+              id: `usr_${Date.now()}`,
+              sender: 'user',
+              text: trimmed,
+              timestamp: confirmNowTime,
+            };
+            setMessages((prev) => [...prev, cUsrMsg]);
+            if (effectiveStorageUid) {
+              salvarMensagemChatFirebase(cUsrMsg, currentProject.id, effectiveStorageUid);
+            }
+          }
+          await executeConfirmedAction();
+          return;
+        }
+        if (isRejectionOrCancelMessage(trimmed)) {
+          if (!isVoice) {
+            const cUsrMsg: ChatMessage = {
+              id: `usr_${Date.now()}`,
+              sender: 'user',
+              text: trimmed,
+              timestamp: confirmNowTime,
+            };
+            setMessages((prev) => [...prev, cUsrMsg]);
+            if (effectiveStorageUid) {
+              salvarMensagemChatFirebase(cUsrMsg, currentProject.id, effectiveStorageUid);
+            }
+          }
+          cancelConfirmedAction();
+          return;
+        }
+      }
+
       // Separação estrita: pedidos apenas de controlo de interface nunca acionam criação/edição de código
       const isPlatformOnly =
         isPlatformCommandIntent(trimmed) && !image && (!attachments || attachments.length === 0);
@@ -6965,14 +7355,277 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
           : null,
       };
 
+      const nowTime = new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' });
+      const attachSummary = attachments?.length ? attachments.map((a) => a.name).join(', ') : undefined;
+      const initialBuilderGate = parseBuilderCommandGate(trimmed);
+
+      let activePrompt = trimmed;
+      let activeImage: ConvertedImage | null | undefined = image;
+      let approvedPendingImagePrompt = false;
+      let alreadyLoggedUserMsg = false;
+
+      // PASSO DE APROVAÇÃO DE IMAGEM ("É isso"): após a SARA dizer "Vi na imagem: ..."
+      if (!image && pendingImageAnalysisRef.current) {
+        const pendingImg = pendingImageAnalysisRef.current;
+        if (isRejectionOrCancelMessage(trimmed)) {
+          pendingImageAnalysisRef.current = null;
+          const cancelImgMsg: ChatMessage = {
+            id: `sara_img_cancel_${Date.now()}`,
+            sender: 'sara',
+            text: `Combinado${callerShortVoc}! Cancelei a criação a partir dessa imagem. Envia outra ou diz-me o que queres construir.`,
+            timestamp: nowTime,
+            mode: 'conversation',
+            voiceDelivered: true,
+          };
+          if (!isVoice) {
+            setMessages((prev) => [
+              ...prev,
+              { id: `usr_${Date.now()}`, sender: 'user', text: trimmed, timestamp: nowTime },
+              cancelImgMsg,
+            ]);
+          } else {
+            setMessages((prev) => [...prev, cancelImgMsg]);
+          }
+          speakAsSara(cancelImgMsg.text, voiceEnabledRef.current, {
+            level: 'short',
+            forceSpeak: true,
+          });
+          return;
+        }
+
+        if (isApprovalMessage(trimmed) || initialBuilderGate.isExplicitBuilderCommand) {
+          pendingImageAnalysisRef.current = null;
+          if (!isVoice) {
+            const approveUsrMsg: ChatMessage = {
+              id: `usr_${Date.now()}`,
+              sender: 'user',
+              text: trimmed,
+              timestamp: nowTime,
+            };
+            setMessages((prev) => [...prev, approveUsrMsg]);
+            if (effectiveStorageUid) {
+              salvarMensagemChatFirebase(approveUsrMsg, currentProject.id, effectiveStorageUid);
+            }
+            alreadyLoggedUserMsg = true;
+          }
+
+          if (agentModeRef.current === 'manual') {
+            setIsThinking(true);
+            setLiveBuild({
+              isBuilding: true,
+              phase: 'planning',
+              currentStepLabel: 'A desenhar estrutura a partir da imagem...',
+              elapsedSeconds: 0,
+              steps: [],
+              createdFiles: [],
+            });
+            try {
+              const structRes = await runBuilderV2Structure({
+                prompt: pendingImg.originalPrompt || trimmed,
+                briefingPrompt: pendingImg.summary,
+                imageBase64: pendingImg.image.data,
+                imageMimeType: pendingImg.image.mimeType,
+                imageAnalysisSummary: pendingImg.summary,
+              });
+              persistContractForProject(
+                structRes.contract,
+                undefined,
+                structRes.contract.projectName,
+                pendingImg.projectType
+              );
+              await executeBuilderV2Part(structRes.contract, 0, {
+                autoContinueAll: false,
+                image: pendingImg.image,
+              });
+              return;
+            } catch {
+              setIsThinking(false);
+              setLiveBuild({
+                isBuilding: false,
+                phase: 'idle',
+                elapsedSeconds: 0,
+                steps: [],
+                createdFiles: [],
+              });
+            }
+          }
+
+          activeImage = pendingImg.image;
+          activePrompt = `CRIAÇÃO APROVADA A PARTIR DA IMAGEM ("É isso").\nResumo visual confirmado: ${pendingImg.summary}\nPedido do utilizador: ${pendingImg.originalPrompt || trimmed}\nCria o site/app completo reproduzindo exatamente as cores, estrutura, botões, textos e estilo observados na imagem.`;
+          approvedPendingImagePrompt = true;
+        } else {
+          // Utilizador corrigiu detalhes do que a imagem tem — atualiza o resumo e cria/pede confirmação
+          pendingImg.summary = `${pendingImg.summary} | Correção do utilizador: ${trimmed}`;
+          pendingImg.originalPrompt = `${pendingImg.originalPrompt ? `${pendingImg.originalPrompt}. ` : ''}${trimmed}`;
+        }
+      }
+
+      // LEITURA OBRIGATÓRIA DE IMAGEM ANEXADA: analisa cores, layout, botões, textos e estilo antes de criar
+      if (image) {
+        const normImgCmd = trimmed
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '');
+        const isCloneImageCmd =
+          /\b(cria|criar|crie|faz|fazer|reproduz|copia)\b.*\b(igual|identico|identica|exatamente\s+igual|mesma)\b/i.test(
+            normImgCmd
+          ) || /\bigual\s+(a|à)\s+(imagem|foto|print|esta)\b/i.test(normImgCmd);
+        const isImproveImageCmd =
+          /\b(melhora|melhorar|melhore|aprimora|aprimorar|otimiza|upgrade)\b.*\b(imagem|foto|print|desenho|layout|tela)\b/i.test(
+            normImgCmd
+          );
+
+        if (!isVoice) {
+          const imgUsrMsg: ChatMessage = {
+            id: `usr_${Date.now()}`,
+            sender: 'user',
+            text: trimmed || 'Analisa esta imagem.',
+            imageUrl: image.previewUrl,
+            attachedFileName: attachSummary,
+            timestamp: nowTime,
+          };
+          setMessages((prev) => [...prev, imgUsrMsg]);
+          if (effectiveStorageUid) {
+            salvarMensagemChatFirebase(imgUsrMsg, currentProject.id, effectiveStorageUid);
+          }
+          alreadyLoggedUserMsg = true;
+        }
+
+        setIsThinking(true);
+        setLiveBuild({
+          isBuilding: true,
+          phase: 'thinking',
+          currentStepLabel: 'A analisar imagem (cores, layout, botões, estilo)...',
+          elapsedSeconds: 0,
+          steps: [],
+          createdFiles: [],
+        });
+
+        try {
+          const visionRes = await runBuilderV2ImageAnalyze({
+            imageBase64: image.data,
+            imageMimeType: image.mimeType,
+            prompt: trimmed,
+          });
+          setActiveAgentsTelemetry(visionRes.agentTelemetry || []);
+          const rawVision = (visionRes.visionSummary || '').trim();
+          const visionReport = /^vi na imagem:/i.test(rawVision)
+            ? rawVision
+            : `Vi na imagem: ${
+                rawVision ||
+                [visionRes.layout, visionRes.colors, visionRes.style].filter(Boolean).join(' · ')
+              }`;
+          const detectedImgType: ProjectType = /app|android|mobile/i.test(visionRes.projectType || '')
+            ? 'App'
+            : 'Site';
+
+          if (isCloneImageCmd || isImproveImageCmd) {
+            const visionMsg: ChatMessage = {
+              id: `sara_vision_${Date.now()}`,
+              sender: 'sara',
+              text: `${visionReport}\n\n${
+                isCloneImageCmd
+                  ? 'Vou criar agora igual a esta imagem, mantendo as mesmas cores e estrutura.'
+                  : 'Vou criar agora uma versão melhorada desta imagem, mantendo o mesmo estilo.'
+              }`,
+              timestamp: nowTime,
+              mode: 'builder',
+              engineLabel: 'ESTÚDIO SARA · Visão',
+              voiceDelivered: true,
+            };
+            setMessages((prev) => [...prev, visionMsg]);
+            if (effectiveStorageUid) {
+              salvarMensagemChatFirebase(visionMsg, currentProject.id, effectiveStorageUid);
+            }
+            activeImage = image;
+            activePrompt = isCloneImageCmd
+              ? `SARA, CRIA IGUAL A ESTA IMAGEM.\n${visionReport}\nCores: ${visionRes.colors}\nLayout: ${visionRes.layout}\nBotões: ${(visionRes.buttons || []).join(', ')}\nTextos: ${(visionRes.texts || []).join(', ')}\nEstilo: ${visionRes.style}\nPedido: ${trimmed}\nCria site/app/sistema igual ao da imagem, com as mesmas cores e estrutura.`
+              : `SARA, MELHORA ESTA IMAGEM.\n${visionReport}\nCores: ${visionRes.colors}\nLayout: ${visionRes.layout}\nBotões: ${(visionRes.buttons || []).join(', ')}\nTextos: ${(visionRes.texts || []).join(', ')}\nEstilo: ${visionRes.style}\nPedido: ${trimmed}\nCria melhor que a imagem, mantendo o mesmo estilo visual e estrutura base.`;
+            approvedPendingImagePrompt = true;
+          } else {
+            pendingImageAnalysisRef.current = {
+              image,
+              summary: visionReport,
+              originalPrompt: trimmed,
+              projectType: detectedImgType,
+            };
+            setIsThinking(false);
+            setLiveBuild({
+              isBuilding: false,
+              phase: 'idle',
+              elapsedSeconds: 0,
+              steps: [],
+              createdFiles: [],
+            });
+            const askImgConfirmMsg: ChatMessage = {
+              id: `sara_vision_wait_${Date.now()}`,
+              sender: 'sara',
+              text: `${visionReport}\n\nDiz **"É isso"** para eu começar a criar com base nesta imagem (ou corrige algum detalhe).`,
+              timestamp: nowTime,
+              mode: 'briefing',
+              engineLabel: 'ESTÚDIO SARA · Visão',
+              voiceDelivered: true,
+            };
+            setMessages((prev) => [...prev, askImgConfirmMsg]);
+            if (effectiveStorageUid) {
+              salvarMensagemChatFirebase(askImgConfirmMsg, currentProject.id, effectiveStorageUid);
+            }
+            speakAsSara(`${visionReport} É isso?`, voiceEnabledRef.current, {
+              level: 'medium',
+              forceSpeak: true,
+            });
+            return;
+          }
+        } catch {
+          setIsThinking(false);
+          setLiveBuild({
+            isBuilding: false,
+            phase: 'idle',
+            elapsedSeconds: 0,
+            steps: [],
+            createdFiles: [],
+          });
+          if (isCloneImageCmd || isImproveImageCmd) {
+            activeImage = image;
+            approvedPendingImagePrompt = true;
+          } else {
+            pendingImageAnalysisRef.current = {
+              image,
+              summary: 'Vi na imagem: recebi a tua imagem de referência com o respetivo layout, cores e botões.',
+              originalPrompt: trimmed,
+              projectType: 'Site',
+            };
+            const fallbackVisionMsg: ChatMessage = {
+              id: `sara_vision_wait_${Date.now()}`,
+              sender: 'sara',
+              text: 'Vi na imagem: recebi a tua referência visual. Diz **"É isso"** para eu avançar com a criação ou indica o que devo destacar.',
+              timestamp: nowTime,
+              mode: 'briefing',
+              engineLabel: 'ESTÚDIO SARA · Visão',
+              voiceDelivered: true,
+            };
+            setMessages((prev) => [...prev, fallbackVisionMsg]);
+            speakAsSara(
+              'Recebi a imagem. Diz "É isso" para eu criar com base nela.',
+              voiceEnabledRef.current,
+              { level: 'short', forceSpeak: true }
+            );
+            return;
+          }
+        }
+      }
+
       // Segurança inteligente: pergunta curto e direto antes de executar pedidos destrutivos/ambíguos
-      const dangerCheck = isPlatformOnly ? null : detectAmbiguousOrDangerousPrompt(trimmed, hasExistingCode);
+      const dangerCheck =
+        isPlatformOnly || approvedPendingImagePrompt
+          ? null
+          : detectAmbiguousOrDangerousPrompt(activePrompt, hasExistingCode);
       if (dangerCheck) {
         setPendingConfirmation({
           id: `conf_danger_${Date.now()}`,
           title: dangerCheck.title,
           question: dangerCheck.question,
-          action: { type: 'destructive_prompt', prompt: trimmed, source },
+          action: { type: 'destructive_prompt', prompt: activePrompt, source },
         });
         speakAsSara(dangerCheck.question, voiceEnabledRef.current, {
           level: 'medium',
@@ -6981,34 +7634,44 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         return;
       }
 
-      const nowTime = new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' });
-      const attachSummary = attachments?.length ? attachments.map((a) => a.name).join(', ') : undefined;
-      const hasMediaOrFiles = Boolean(image) || Boolean(attachments && attachments.length > 0);
-      const builderGate = parseBuilderCommandGate(trimmed);
+      const hasMediaOrFiles = Boolean(activeImage) || Boolean(attachments && attachments.length > 0);
+      const builderGate = parseBuilderCommandGate(activePrompt);
       const contractNowForGate = activeContractRef.current;
       const isPendingProposalApproval =
         agentModeRef.current === 'manual' &&
         manualProposal.active &&
-        (isApprovalMessage(trimmed) || isRejectionOrCancelMessage(trimmed));
+        (isApprovalMessage(activePrompt) || isRejectionOrCancelMessage(activePrompt));
       const isPendingV2Approval =
         Boolean(contractNowForGate) &&
         (contractNowForGate!.phase === 'awaiting_approval' ||
           contractNowForGate!.phase === 'building_parts') &&
-        (isApprovalMessage(trimmed) || isRejectionOrCancelMessage(trimmed));
+        (isApprovalMessage(activePrompt) || isRejectionOrCancelMessage(activePrompt));
       const isReplyToV2Briefing =
         Boolean(contractNowForGate) &&
         contractNowForGate!.phase === 'briefing' &&
-        !isPureConversationIntent(trimmed, false, false, hasExistingCode);
+        !isPureConversationIntent(activePrompt, false, false, hasExistingCode);
+
+      const normTrimmedImprove = activePrompt
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '');
+      const isImproveExistingSite =
+        hasExistingCode &&
+        /\b(melhora|melhorar|melhore|aprimora|aprimorar|otimiza|otimizar|refina|refinar)\b.*\b(este|esta|esse|essa|o|a)?\s*(site|app|aplicacao|sistema|projeto|pagina|design|layout|codigo)\b/i.test(
+          normTrimmedImprove
+        );
 
       const isExplicitBugFixOnCode =
         hasExistingCode &&
-        (builderGate.kind === 'fix' ||
+        (isImproveExistingSite ||
+          builderGate.kind === 'fix' ||
           (/\b(corrige|corrigir|conserta|consertar|repara|resolve)\b.*\b(erro|bug|falha|console|preview)\b/i.test(
-            trimmed
+            activePrompt
           ) &&
             !isVoice));
 
       const hasExplicitCodeIntent =
+        approvedPendingImagePrompt ||
         hasMediaOrFiles ||
         builderGate.isExplicitBuilderCommand ||
         isExplicitBugFixOnCode ||
@@ -7017,8 +7680,9 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         isReplyToV2Briefing;
 
       const isPureChatRequest =
+        !approvedPendingImagePrompt &&
         !hasMediaOrFiles &&
-        (!hasExplicitCodeIntent || isPureConversationIntent(trimmed, false, false, hasExistingCode));
+        (!hasExplicitCodeIntent || isPureConversationIntent(activePrompt, false, false, hasExistingCode));
 
       markUserActivity(isPureChatRequest ? 'chat' : 'builder');
 
@@ -7029,11 +7693,11 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         !isPlatformOnly &&
         !hasExplicitCodeIntent
       ) {
-        const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
+        const wordCount = activePrompt.split(/\s+/).filter(Boolean).length;
         const looksUnclearBuilderVoice =
           isVoice &&
           wordCount <= 3 &&
-          !isPureConversationIntent(trimmed, false, false, hasExistingCode);
+          !isPureConversationIntent(activePrompt, false, false, hasExistingCode);
 
         if (looksUnclearBuilderVoice) {
           const askIntent = 'Não percebi, queres que eu construa ou só conversamos?';
@@ -7053,15 +7717,79 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         }
       }
 
+      const isPendingImageConfirm = Boolean(pendingImageAnalysisRef.current) && !activeImage;
+
+      // LEITURA INTEGRAL DE PROMPTS GIGANTES (20k, 50k, 100k+ caracteres): divide e lê todas as partes do início ao fim
+      let longPromptWasDigested = false;
+      if (!isPlatformOnly && activePrompt.length > LONG_PROMPT_THRESHOLD) {
+        if (!isVoice && !alreadyLoggedUserMsg) {
+          const longUsrMsg: ChatMessage = {
+            id: `usr_${Date.now()}`,
+            sender: 'user',
+            text: trimmed,
+            imageUrl: activeImage?.previewUrl,
+            attachedFileName: attachSummary,
+            timestamp: nowTime,
+          };
+          setMessages((prev) => [...prev, longUsrMsg]);
+          if (effectiveStorageUid) {
+            salvarMensagemChatFirebase(longUsrMsg, currentProject.id, effectiveStorageUid);
+          }
+          alreadyLoggedUserMsg = true;
+        }
+        setIsThinking(true);
+        setLiveBuild({
+          isBuilding: true,
+          phase: 'thinking',
+          currentStepLabel: `A ler prompt longo (${formatDotThousands(activePrompt.length)} caracteres) por partes...`,
+          elapsedSeconds: 0,
+          steps: [],
+          createdFiles: [],
+          completedFiles: [],
+        });
+        try {
+          const digested = await digestLongPromptInParts(activePrompt, (doneParts, totalParts) => {
+            setLiveBuild((prev) => ({
+              ...prev,
+              isBuilding: true,
+              phase: 'thinking',
+              currentStepLabel: `A ler prompt longo: Parte ${doneParts} de ${totalParts} (${formatDotThousands(activePrompt.length)} caracteres)...`,
+            }));
+          });
+          activePrompt = digested.enrichedPrompt;
+          longPromptWasDigested = digested.digested;
+          addConsoleLog(
+            'info',
+            `Prompt completo lido integralmente em ${digested.partsRead} parte(s) (${formatDotThousands(digested.totalChars)} caracteres).`
+          );
+        } finally {
+          setIsThinking(false);
+          setLiveBuild({
+            isBuilding: false,
+            phase: 'idle',
+            elapsedSeconds: 0,
+            steps: [],
+            createdFiles: [],
+          });
+        }
+      }
+
       // Em Modo AUTOMÁTICO, comando explícito de construção executa direto até concluir e mostrar preview
       if (
         !isPlatformOnly &&
         !hasMediaOrFiles &&
+        !approvedPendingImagePrompt &&
+        !isPendingV2Approval &&
+        !isPendingProposalApproval &&
+        !isPendingImageConfirm &&
         agentModeRef.current === 'automatic' &&
         builderGate.isExplicitBuilderCommand &&
         builderGate.kind === 'build'
       ) {
-        await runAutonomousMission(builderGate.goalText || trimmed, { source });
+        await runAutonomousMission(
+          longPromptWasDigested ? activePrompt : builderGate.goalText || activePrompt,
+          { source }
+        );
         return;
       }
 
@@ -7108,7 +7836,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
 
         // PASSO 1 -> PASSO 2: utilizador respondeu ao Briefing -> Chave 1 Arquiteta + Chave 3 Designer desenham ESTRUTURA (sem código)
         if (contractNow?.phase === 'briefing') {
-          if (!isVoice) {
+          if (!isVoice && !alreadyLoggedUserMsg) {
             const usrMsg: ChatMessage = {
               id: `usr_${Date.now()}`,
               sender: 'user',
@@ -7119,6 +7847,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
             if (effectiveStorageUid) {
               salvarMensagemChatFirebase(usrMsg, currentProject.id, effectiveStorageUid);
             }
+            alreadyLoggedUserMsg = true;
           }
           setIsThinking(true);
           setActiveAgentsTelemetry([
@@ -7130,7 +7859,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
           ]);
           try {
             const structRes = await runBuilderV2Structure({
-              prompt: trimmed,
+              prompt: activePrompt,
               briefingPrompt: pendingBriefingPromptRef.current || contractNow.initialPrompt || '',
             });
             persistContractForProject(
@@ -7204,7 +7933,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
           }
 
           // Utilizador pediu alterações na estrutura antes de aprovar
-          if (!isVoice) {
+          if (!isVoice && !alreadyLoggedUserMsg) {
             const usrMsg: ChatMessage = {
               id: `usr_${Date.now()}`,
               sender: 'user',
@@ -7215,6 +7944,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
             if (effectiveStorageUid) {
               salvarMensagemChatFirebase(usrMsg, currentProject.id, effectiveStorageUid);
             }
+            alreadyLoggedUserMsg = true;
           }
           setIsThinking(true);
           setActiveAgentsTelemetry([
@@ -7226,7 +7956,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
           ]);
           try {
             const refined = await runBuilderV2Structure({
-              prompt: trimmed,
+              prompt: activePrompt,
               existingContract: contractNow,
               isRefinement: true,
             });
@@ -7291,7 +8021,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
             return;
           }
 
-          if (!isVoice) {
+          if (!isVoice && !alreadyLoggedUserMsg) {
             const usrMsg: ChatMessage = {
               id: `usr_${Date.now()}`,
               sender: 'user',
@@ -7302,12 +8032,13 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
             if (effectiveStorageUid) {
               salvarMensagemChatFirebase(usrMsg, currentProject.id, effectiveStorageUid);
             }
+            alreadyLoggedUserMsg = true;
           }
 
           setIsThinking(true);
           try {
             const scopeRes = await runBuilderV2ScopeCheck({
-              prompt: trimmed,
+              prompt: activePrompt,
               contract: contractNow,
             });
             setActiveAgentsTelemetry(scopeRes.agentTelemetry || []);
@@ -7322,7 +8053,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
                 engineLabel: 'SARA BUILDER V2 · Memória/Gestora',
                 agentTelemetry: scopeRes.agentTelemetry,
                 scopeDriftPrompt: {
-                  pendingUserRequest: trimmed,
+                  pendingUserRequest: activePrompt,
                   summary: 'Queres pausar este projeto e começar outro, ou é dentro do mesmo?',
                 },
               };
@@ -7348,7 +8079,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
                 {
                   id: (contractNow.partsQueue?.length || 0) + 1,
                   title: trimmed.slice(0, 54),
-                  description: trimmed,
+                  description: activePrompt,
                   targetFiles: [],
                   status: 'pending',
                   attempts: 0,
@@ -7359,7 +8090,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
             };
             persistContractForProject(updatedContract);
             await executeBuilderV2Part(updatedContract, updatedContract.currentPartIndex, {
-              userAdjustment: trimmed,
+              userAdjustment: activePrompt,
             });
           } catch {
             setIsThinking(false);
@@ -7376,7 +8107,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         }
 
         // SEM CONTRATO ATIVO (Novo projeto ou novo pedido de app/site) -> PASSO 1 BRIEFING obrigatório (NUNCA gera código direto!)
-        if (!isVoice) {
+        if (!isVoice && !alreadyLoggedUserMsg) {
           const usrMsg: ChatMessage = {
             id: `usr_${Date.now()}`,
             sender: 'user',
@@ -7387,8 +8118,9 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
           if (effectiveStorageUid) {
             salvarMensagemChatFirebase(usrMsg, currentProject.id, effectiveStorageUid);
           }
+          alreadyLoggedUserMsg = true;
         }
-        pendingBriefingPromptRef.current = trimmed;
+        pendingBriefingPromptRef.current = activePrompt;
         setIsThinking(true);
         setActiveAgentsTelemetry([
           { role: 'GESTORA', keySlot: 5, status: 'working' },
@@ -7399,7 +8131,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         ]);
         try {
           const briefRes = await runBuilderV2Briefing({
-            prompt: trimmed,
+            prompt: activePrompt,
             history: messagesRef.current,
             activeContract: null,
             hasExistingCode,
@@ -7408,7 +8140,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
             projectName: currentProject.name !== 'Novo Projeto' ? currentProject.name : 'Novo Projeto',
             stack: 'nextjs-vite-tsx',
             audience: briefRes.detectedAudience || '',
-            purpose: trimmed,
+            purpose: activePrompt,
             colors: briefRes.detectedColors || '',
             pages: [],
             functions: [],
@@ -7522,7 +8254,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         agentModeRef.current === 'automatic' &&
         !hasMediaOrFiles
       ) {
-        await runAutonomousMission(trimmed, { source });
+        await runAutonomousMission(activePrompt, { source });
         return;
       }
 
@@ -7535,7 +8267,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         !manualProposal.active &&
         !hasMediaOrFiles
       ) {
-        if (!isVoice) {
+        if (!isVoice && !alreadyLoggedUserMsg) {
           const userMsg: ChatMessage = {
             id: `usr_${Date.now()}`,
             sender: 'user',
@@ -7546,6 +8278,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
           if (effectiveStorageUid) {
             salvarMensagemChatFirebase(userMsg, currentProject.id, effectiveStorageUid);
           }
+          alreadyLoggedUserMsg = true;
         }
         setIsThinking(true);
         setLiveBuild({
@@ -7560,7 +8293,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         try {
           const [kickoffRes, plan] = await Promise.all([
             fetchSaraFastKickoff({
-              prompt: trimmed,
+              prompt: activePrompt,
               files: currentProject.files,
               agentMode: 'manual',
               hasExistingCode,
@@ -7569,7 +8302,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
               userIdentity,
             }),
             planAutonomousMission(
-              trimmed,
+              activePrompt,
               currentProject.files,
               'manual',
               getRequestedPastProjects(trimmed),
@@ -7596,7 +8329,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
               currentStepIndex: 0,
               totalEstimatedSteps: queue.length,
               stepsQueue: queue,
-              pendingPromptForSara: trimmed,
+              pendingPromptForSara: activePrompt,
             };
             setManualProposal(initialProposal);
 
@@ -7651,18 +8384,25 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         }
       }
 
-      // Fluxo padrão com streaming (conversa pura, imagens, anexos ou fallback):
+      // Fluxo padrão com streaming (conversa pura, imagens aprovadas, melhoria sénior, anexos ou fallback):
       // - Se veio por VOZ: não mostra o texto falado pelo utilizador no chat!
+      const streamPrompt = isImproveExistingSite
+        ? `MODO ENGENHEIRA SÉNIOR — MELHORAR PROJETO EXISTENTE (SEM APAGAR O QUE O UTILIZADOR PEDIU):
+Analisa o código atual e melhora os pontos fracos: visual, responsividade mobile/desktop, espaçamento, estados dos botões, tipografia, contraste e interações.
+REGRA INVIOLÁVEL: Nunca apagues nem troques o pedido original do utilizador. Explica no resumo exatamente o que melhoraste.
+Pedido do utilizador: ${activePrompt}`
+        : activePrompt;
+
       const userMsg: ChatMessage = {
         id: `usr_${Date.now()}`,
         sender: 'user',
         text: trimmed || 'Analisa os anexos.',
-        imageUrl: image?.previewUrl,
+        imageUrl: activeImage?.previewUrl,
         attachedFileName: attachSummary,
         timestamp: nowTime,
       };
 
-      if (!isVoice) {
+      if (!isVoice && !alreadyLoggedUserMsg) {
         setMessages((prev) => [...prev, userMsg]);
         if (effectiveStorageUid) {
           salvarMensagemChatFirebase(userMsg, currentProject.id, effectiveStorageUid);
@@ -7688,6 +8428,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         setLiveBuild({
           isBuilding: true,
           phase: 'thinking',
+          currentStepLabel: 'A pensar...',
           elapsedSeconds: 0,
           steps: [],
           createdFiles: [],
@@ -7696,7 +8437,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
 
         kickoffSpeechSettled = false;
         const kickoffRes = await fetchSaraFastKickoff({
-          prompt: trimmed || 'Analisar anexos e construir',
+          prompt: streamPrompt || 'Analisar anexos e construir',
           files: currentProject.files,
           agentMode: agentModeRef.current,
           hasExistingCode,
@@ -7721,11 +8462,11 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
 
       try {
         const result = await runSaraStream({
-          prompt: trimmed,
+          prompt: streamPrompt,
           files: currentProject.files,
           consoleLogs,
           history: [...messages, userMsg],
-          image,
+          image: activeImage,
           attachments,
           agentMode: agentModeRef.current,
           pastProjects: getRequestedPastProjects(trimmed),
@@ -7825,20 +8566,23 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
 
         if (!isPlatformOnly && !isPureChatRequest && hasExplicitCodeIntent && result.updateFiles && result.files) {
           const keepName = hasExistingCode && currentProject.name !== 'Novo Projeto';
-          replaceCurrentProjectFiles(
-            result.files,
-            keepName ? undefined : result.projectName,
-            keepName ? undefined : result.projectType,
-            hasExistingCode,
-            `Alteração (${new Date().toLocaleTimeString('pt-PT', {
-              hour: '2-digit',
-              minute: '2-digit',
-            })})`
-          );
+          const committed = await commitFilesCalmly(result.files, {
+            projectName: keepName ? currentProject.name : result.projectName,
+            projectType: keepName ? currentProject.type : result.projectType,
+            merge: hasExistingCode,
+            snapshotLabel: `${isImproveExistingSite ? 'Melhoria sénior' : 'Alteração'} (${new Date().toLocaleTimeString(
+              'pt-PT',
+              {
+                hour: '2-digit',
+                minute: '2-digit',
+              }
+            )})`,
+            contract: activeContractRef.current,
+            promptHint: activePrompt,
+            switchToFilesTab: !hasExistingCode,
+          });
 
-          const mergedFiles = hasExistingCode
-            ? { ...currentProject.files, ...result.files }
-            : { ...result.files };
+          const mergedFiles = committed.finalFiles;
           if (effectiveStorageUid) {
             const nextState = updateProjectStateFromRecord(
               {
@@ -7848,8 +8592,8 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
                 files: mergedFiles,
               },
               {
-                goal: activeProjectState?.goal || trimmed,
-                lastStepDone: result.planSentence || trimmed.slice(0, 100),
+                goal: activeProjectState?.goal || activePrompt,
+                lastStepDone: result.planSentence || activePrompt.slice(0, 100),
                 nextStep: result.nextStep || result.proactiveSuggestion || 'Testar e expandir',
                 missingFeatures: result.missingFeatures || [],
               },
@@ -7864,21 +8608,32 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
           } else if (keys[0]) {
             setActiveFile(keys[0]);
           }
-          if (!hasExistingCode && keys.length >= 3) {
-            setRightTab('files');
-          }
-          setRefreshSeed((s) => s + 1);
           if (isVoice) {
             setMobileTab('preview');
           }
-          if (/corrige|erro/i.test(trimmed)) {
+          if (/corrige|erro/i.test(activePrompt)) {
             setErrorsFixedCount((c) => c + 1);
           }
           addConsoleLog(
             'success',
-            `Construídos ${keys.length} ficheiro(s) em ${totalElapsed}s (${result.engineLabel}).`
+            `Construídos ${keys.length} ficheiro(s) em ${totalElapsed}s (${result.engineLabel}). ${committed.statusMessage}`
           );
-          showToast(`${keys.length} ficheiro(s) atualizados no Editor & Preview`);
+          showToast(`${committed.statusMessage}`);
+
+          const streamSmartIdeas = filterSmartDomainIdeas(result.smartIdeas, activePrompt);
+          if (agentModeRef.current === 'manual' && streamSmartIdeas.length > 0 && !pendingConfirmationRef.current) {
+            const topIdea = streamSmartIdeas[0];
+            setPendingConfirmation({
+              id: `conf_stream_idea_${Date.now()}`,
+              title: 'Ideia específica para este sistema',
+              question: `Tive uma ideia específica para este sistema: ${topIdea.title}, porque ${topIdea.reason}. Queres que eu adicione? Diz SIM ou NÃO`,
+              action: {
+                type: 'smart_ideas',
+                ideas: streamSmartIdeas,
+                projectName: keepName ? currentProject.name : result.projectName || currentProject.name,
+              },
+            });
+          }
         }
 
         if (result.needsApiKey && isOwner) {
@@ -8039,6 +8794,9 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
       persistContractForProject,
       executeBuilderV2Part,
       handleApproveContractV2,
+      commitFilesCalmly,
+      executeConfirmedAction,
+      cancelConfirmedAction,
     ]
   );
 

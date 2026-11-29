@@ -3,8 +3,10 @@ import type { BuilderProjectContract, ProjectFiles } from '../types/builder';
 const BASE_WEB_DEPENDENCIES: Record<string, string> = {
   react: '^19.0.0',
   'react-dom': '^19.0.0',
+  'react-router-dom': '^7.1.0',
   next: '^15.2.0',
   vite: '^6.2.0',
+  '@vitejs/plugin-react': '^4.3.4',
   typescript: '^5.8.0',
   tailwindcss: '^3.4.17',
   postcss: '^8.4.49',
@@ -250,7 +252,14 @@ export function ensureCompleteProjectScaffoldAndDeps(
     };
 
     for (const [dep, ver] of Object.entries(BASE_WEB_DEPENDENCIES)) {
-      if (dep === 'typescript' || dep === '@types/react' || dep === '@types/react-dom' || dep === 'postcss' || dep === 'autoprefixer') {
+      if (
+        dep === 'typescript' ||
+        dep === '@types/react' ||
+        dep === '@types/react-dom' ||
+        dep === 'postcss' ||
+        dep === 'autoprefixer' ||
+        dep === '@vitejs/plugin-react'
+      ) {
         if (!existingDevDeps[dep] && !existingDeps[dep]) {
           existingDevDeps[dep] = ver;
           addedDeps.push(dep);
@@ -299,6 +308,27 @@ export default defineConfig({
     },
   },
 });
+`;
+    }
+
+    const isNextProject =
+      Object.keys(next).some((k) =>
+        /(^|\/)(next\.config\.(js|mjs|ts)|src\/app\/|app\/page\.(tsx|jsx|ts|js))$/i.test(k)
+      ) ||
+      Object.values(next).some((v) => /from\s+['"]next(\/|['"])/.test(String(v || ''))) ||
+      /\bnext(\.?js)?\b/i.test(`${contract?.purpose || ''} ${contract?.initialPrompt || ''}`);
+
+    if (isNextProject && !next[`${webPrefix}next.config.js`] && !next[`${webPrefix}next.config.mjs`]) {
+      next[`${webPrefix}next.config.js`] = `/** @type {import('next').NextConfig} */
+// Configuração Next.js com exportação estática automática para a pasta /out
+const nextConfig = {
+  output: 'export',
+  images: {
+    unoptimized: true,
+  },
+};
+
+export default nextConfig;
 `;
     }
 
@@ -441,6 +471,52 @@ dependencies {
         </activity>
     </application>
 </manifest>
+`;
+    }
+
+    const hasMainActivityKt = Object.keys(next).some((k) => /MainActivity\.kt$/i.test(k));
+    if (!hasMainActivityKt) {
+      next['android-app/app/src/main/kotlin/com/projeto/ui/MainActivity.kt'] = `package com.projeto.ui
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+
+// Ecrã principal da aplicação Android em Jetpack Compose
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    EcraPrincipal(titulo = "${projectName.replace(/"/g, '')}")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun EcraPrincipal(titulo: String) {
+    Column(
+        modifier = Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(text = titulo, style = MaterialTheme.typography.headlineMedium)
+    }
+}
 `;
     }
   }

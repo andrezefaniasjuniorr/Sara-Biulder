@@ -42,6 +42,7 @@ import type {
 import { convertFileToMultimodalImage, type ConvertedImage } from '../services/saraAiService';
 import { GeneratedChatImageCard } from './GeneratedChatImageCard';
 import { downloadImageDataUrl, type SaraImageStyle } from '../services/imageGenService';
+import { formatDotThousands, LONG_PROMPT_THRESHOLD } from '../utils/longPromptProcessor';
 
 interface SaraChatPanelProps {
   messages: ChatMessage[];
@@ -118,7 +119,9 @@ function formatTimer(seconds: number): string {
 }
 
 function getSmartTypingSuggestions(text: string): string[] {
-  const lower = text.toLowerCase();
+  const sample =
+    text.length > 3000 ? `${text.slice(0, 1500)} ${text.slice(-1500)}` : text;
+  const lower = sample.toLowerCase();
   if (!lower.trim()) {
     return ['Criar site profissional', 'Criar App web', 'Criar Jogo', 'Dá-me ideias'];
   }
@@ -247,6 +250,8 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
   onDownloadProjectZip,
 }) => {
   const [input, setInput] = useState('');
+  const [pastedCharCount, setPastedCharCount] = useState<number | null>(null);
+  const [expandedUserMsgIds, setExpandedUserMsgIds] = useState<Record<string, boolean>>({});
   const [selectedImage, setSelectedImage] = useState<ConvertedImage | null>(null);
   const [attachments, setAttachments] = useState<AttachedFile[]>([]);
   const [copiedCode, setCopiedCode] = useState(false);
@@ -269,13 +274,18 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
     mission.currentIndex,
   ]);
 
-  // Auto-expande a caixa de texto estilo WhatsApp até 5 linhas (~120px)
+  // Auto-expande a caixa de texto para cima até ~10 linhas (~236px) sem travar em prompts gigantes, ativando scroll depois
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = 'auto';
-    const maxHeight = 120; // ~5 linhas confortáveis
-    el.style.height = `${Math.min(el.scrollHeight, maxHeight)}px`;
+    const rafId = window.requestAnimationFrame(() => {
+      const maxHeight = 236; // ~10 linhas (20px/linha + padding)
+      el.style.height = 'auto';
+      const nextHeight = Math.min(el.scrollHeight, maxHeight);
+      el.style.height = `${Math.max(44, nextHeight)}px`;
+      el.style.overflowY = el.scrollHeight > maxHeight ? 'auto' : 'hidden';
+    });
+    return () => window.cancelAnimationFrame(rafId);
   }, [input]);
 
   const handleFilesDropOrSelect = async (fileList: File[]) => {
@@ -344,6 +354,10 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
         return;
       }
     }
+    const pastedText = e.clipboardData?.getData('text/plain') || '';
+    if (pastedText.length > 0) {
+      setPastedCharCount(pastedText.length);
+    }
   };
 
   const handleDrop = async (e: React.DragEvent<HTMLElement>) => {
@@ -368,10 +382,11 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
     const img = selectedImage;
     const filesToSend = attachments;
     setInput('');
+    setPastedCharCount(null);
     setSelectedImage(null);
     setAttachments([]);
     if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto';
+      textareaRef.current.style.height = '44px';
     }
     onSendMessage(
       text ||
@@ -778,7 +793,7 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
       )}
 
       {/* Feed Técnico de Criação (Voz roda em 2.º plano, chat exibe apenas engenharia e entregas) */}
-      <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3.5 sara-scroll bg-[#0A0D14]">
+      <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 space-y-3.5 sara-scroll bg-[#0A0D14]">
         {messages.length === 0 && !isThinking && !liveBuild.isBuilding && (
           <div className="rounded-xl bg-[#0D1117] border border-[#1E2433] p-4 space-y-3">
             <div className="flex items-center justify-between gap-2 border-b border-[#1E2433] pb-2">
@@ -925,7 +940,26 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
                 )}
 
                 {isUser ? (
-                  <p className="whitespace-pre-wrap select-text">{msg.text}</p>
+                  msg.text.length > 3500 ? (
+                    <div className="space-y-2">
+                      <p className="whitespace-pre-wrap select-text break-words">
+                        {expandedUserMsgIds[msg.id] ? msg.text : `${msg.text.slice(0, 1800)}...`}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedUserMsgIds((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
+                        }
+                        className="text-[11px] font-mono px-2 py-0.5 rounded bg-black/25 hover:bg-black/40 border border-white/20 text-blue-100 cursor-pointer"
+                      >
+                        {expandedUserMsgIds[msg.id]
+                          ? 'Recolher texto'
+                          : `Ver tudo (${formatDotThousands(msg.text.length)} caracteres)`}
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="whitespace-pre-wrap select-text break-words">{msg.text}</p>
+                  )
                 ) : (
                   <div className="text-xs sm:text-sm select-text">
                     <ReactMarkdown
@@ -1342,7 +1376,7 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
                 <Loader2 className="w-4 h-4 animate-spin text-cyan-400 shrink-0" />
                 <span className="truncate">
                   {liveBuild.phase === 'thinking'
-                    ? 'A analisar contexto, estrutura e dependências...'
+                    ? liveBuild.currentStepLabel || 'A pensar...'
                     : liveBuild.phase === 'planning'
                     ? liveBuild.planSentence || 'A definir arquitetura modular por pastas...'
                     : liveBuild.phase === 'testing'
@@ -1498,7 +1532,7 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
         </div>
       )}
 
-      {/* Barra de Escrever Estilo WhatsApp (Arredondada, cresce até 5 linhas, botões dentro) */}
+      {/* Barra de Escrever Sem Limite (Cresce até ~10 linhas, scroll interno, botão enviar sempre visível) */}
       <form
         onSubmit={handleFormSubmit}
         className="p-2.5 sm:p-3 border-t border-cyan-500/20 bg-[#090C12] shrink-0"
@@ -1544,11 +1578,17 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
             ref={textareaRef}
             rows={1}
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              setInput(nextVal);
+              if (!nextVal) {
+                setPastedCharCount(null);
+              }
+            }}
             onKeyDown={handleComposerKeyDown}
             onPaste={handlePaste}
-            placeholder={`Escreve ou fala com a Sara, ${isOwner ? 'Eletro-Jr' : callName}... (Enter envia, Shift+Enter quebra linha)`}
-            className="flex-1 min-w-0 bg-transparent text-[15px] tracking-normal [word-spacing:normal] text-white placeholder-[#A1A1AA]/60 outline-none resize-none overflow-y-auto overflow-x-auto sara-scroll px-4 py-3 leading-5 max-h-[120px]"
+            placeholder={`Escreve ou cola qualquer prompt (sem limite) para a Sara, ${isOwner ? 'Eletro-Jr' : callName}...`}
+            className="flex-1 min-w-0 bg-transparent text-[15px] tracking-normal [word-spacing:normal] text-white placeholder-[#A1A1AA]/60 outline-none resize-none overflow-y-auto break-words sara-scroll px-3 py-2.5 leading-5 min-h-[44px] max-h-[236px]"
           />
 
           <button
@@ -1580,6 +1620,30 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
             <Send className="w-4 h-4" />
           </button>
         </div>
+
+        {(input.length > 0 || pastedCharCount !== null) && (
+          <div className="mt-1.5 px-2 flex items-center justify-between gap-2 text-[11px] font-mono text-[#A1A1AA]">
+            <span className="truncate">
+              {pastedCharCount !== null && pastedCharCount > 0 ? (
+                <>
+                  <span className="text-cyan-300 font-semibold">
+                    {formatDotThousands(pastedCharCount)} caracteres colados
+                  </span>
+                  {input.length > 0 && input.length !== pastedCharCount
+                    ? ` · ${formatDotThousands(input.length)} no total`
+                    : ''}
+                </>
+              ) : (
+                <span>{formatDotThousands(input.length)} caracteres</span>
+              )}
+            </span>
+            <span className="text-[10px] text-emerald-300/85 shrink-0">
+              {input.length > LONG_PROMPT_THRESHOLD
+                ? 'Leitura completa por partes garantida'
+                : 'Sem limite'}
+            </span>
+          </div>
+        )}
       </form>
     </section>
   );

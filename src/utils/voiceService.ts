@@ -1025,10 +1025,10 @@ export function parseBuilderCommandGate(text: string): {
     .trim();
 
   const fixMatch = norm.match(
-    /^(?:por\s+favor[,\s]+)?sara[,\s]+(?:corrigir|corrige|corrija|consertar|conserta|reparar|repara|ajustar|ajusta|editar|edita)\b([\s\S]*)$/i
+    /^(?:por\s+favor[,\s]+)?sara[,\s]+(?:corrigir|corrige|corrija|consertar|conserta|reparar|repara|ajustar|ajusta|editar|edita|melhorar|melhora|melhore|aprimorar|aprimora)\b([\s\S]*)$/i
   );
   if (fixMatch) {
-    const tail = clean.replace(/^(?:por\s+favor[,\s]+)?sara[,\s]+(?:corrigir|corrige|corrija|consertar|conserta|reparar|repara|ajustar|ajusta|editar|edita)\b[\s,:\-]*/i, '').trim();
+    const tail = clean.replace(/^(?:por\s+favor[,\s]+)?sara[,\s]+(?:corrigir|corrige|corrija|consertar|conserta|reparar|repara|ajustar|ajusta|editar|edita|melhorar|melhora|melhore|aprimorar|aprimora)\b[\s,:\-]*/i, '').trim();
     return {
       isExplicitBuilderCommand: true,
       kind: 'fix',
@@ -1071,7 +1071,7 @@ export function detectAmbiguousOrDangerousPrompt(
     .replace(/[\u0300-\u036f]/g, '')
     .trim();
 
-  if (!lower) return null;
+  if (!lower || prompt.length > 2500) return null;
 
   if (/\b(confirmo|autorizo|pode\s+apagar|sim\s+apaga|tenho\s+certeza)\b/i.test(lower)) {
     return null;

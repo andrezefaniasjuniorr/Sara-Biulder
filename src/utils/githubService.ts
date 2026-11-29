@@ -1,4 +1,5 @@
 import type { ProjectFiles } from '../types/builder';
+import { generateBuildOutputArtifacts, type BuildOutputFolder } from './buildOutputManager';
 import { ensureDeployableIndexHtml } from './previewBuilder';
 import { buildStandaloneHtml } from './zipService';
 
@@ -25,10 +26,22 @@ export async function pushProjectToGitHub(params: {
   repoName?: string;
   isPrivate?: boolean;
   tokenOverride?: string;
-}): Promise<{ ok: boolean; repoUrl: string; owner: string; repo: string; fileCount: number }> {
+}): Promise<{
+  ok: boolean;
+  repoUrl: string;
+  owner: string;
+  repo: string;
+  fileCount: number;
+  buildFolder: BuildOutputFolder;
+}> {
   const token = (params.tokenOverride || getSavedGitHubToken()).trim();
   if (!token) {
     throw new Error('Nenhuma Chave do Cofre configurada.');
+  }
+
+  const buildCheck = generateBuildOutputArtifacts(params.files || {}, null, params.projectName);
+  if (!buildCheck.verified) {
+    throw new Error(`Build inválido: a pasta ${buildCheck.buildFolder} não foi gerada.`);
   }
 
   const headers = {
@@ -63,22 +76,22 @@ export async function pushProjectToGitHub(params: {
 
   const uploadMap: Record<string, string> = {};
   let hasIndexHtml = false;
-  for (const [key, content] of Object.entries(params.files || {})) {
+  for (const [key, content] of Object.entries(buildCheck.files || {})) {
     const cleanKey = key.replace(/^\/+/, '');
     if (cleanKey === 'index.html') {
       hasIndexHtml = true;
-      uploadMap[cleanKey] = ensureDeployableIndexHtml(params.files, params.projectName);
+      uploadMap[cleanKey] = ensureDeployableIndexHtml(buildCheck.files, params.projectName);
     } else {
       uploadMap[cleanKey] = content || '';
     }
   }
-  if (!hasIndexHtml) {
-    uploadMap['index.html'] = buildStandaloneHtml(params.files, params.projectName);
+  if (!hasIndexHtml && buildCheck.buildFolder !== '/app/build') {
+    uploadMap['index.html'] = buildStandaloneHtml(buildCheck.files, params.projectName);
   }
   if (!uploadMap['README.md']) {
     uploadMap['README.md'] = `# ${params.projectName}\nCriado no Estúdio SARA por Eletro-Jr.`;
   }
-  if (!uploadMap['_redirects']) {
+  if (!uploadMap['_redirects'] && buildCheck.buildFolder !== '/app/build') {
     uploadMap['_redirects'] = '/* /index.html 200\n';
   }
 
@@ -121,5 +134,6 @@ export async function pushProjectToGitHub(params: {
     owner,
     repo: cleanRepo,
     fileCount: fileEntries.length,
+    buildFolder: buildCheck.buildFolder,
   };
 }

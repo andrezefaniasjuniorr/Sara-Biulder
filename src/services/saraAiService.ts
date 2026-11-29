@@ -9,6 +9,7 @@ import type {
   ProjectType,
   SaraPlatformAction,
   ScreenContextInfo,
+  SmartIdeaItem,
 } from '../types/builder';
 import type { SaraProjectState } from '../utils/projectMemory';
 import type { SaraUserIdentityPayload } from '../types/auth';
@@ -199,6 +200,11 @@ export function isPureConversationIntent(
 
   if (pureChatCue) return true;
 
+  // Prompts extensos de especificação (>1200 caracteres) são pedidos de projeto e não devem ser desviados só por terem '?'
+  if (prompt.length > 1500 && !pureChatCue) {
+    return false;
+  }
+
   // Se parece uma pergunta ou desabafo natural do dia a dia sem termos de UI/código, vai para conversa normal
   if (
     /[?]$/.test(p) ||
@@ -233,6 +239,7 @@ export interface StreamMeta {
   nextStep?: string;
   missingFeatures?: string[];
   strategicImprovements?: string[];
+  smartIdeas?: SmartIdeaItem[];
   suggestion?: string;
 }
 
@@ -250,6 +257,7 @@ export interface SaraBuilderResult {
   nextStep?: string;
   missingFeatures?: string[];
   strategicImprovements?: string[];
+  smartIdeas?: SmartIdeaItem[];
   proactiveSuggestion?: string;
   assumedNotes?: string[];
   engineLabel: string;
@@ -571,6 +579,7 @@ function buildResultFromJsonFallback(
     nextStep: data?.nextStep,
     missingFeatures: meta.missingFeatures,
     strategicImprovements: meta.strategicImprovements,
+    smartIdeas: Array.isArray(data?.smartIdeas) ? data.smartIdeas : meta.smartIdeas,
     proactiveSuggestion: data?.proactiveSuggestion,
     assumedNotes: Array.isArray(data?.assumedNotes) ? data.assumedNotes : [],
     engineLabel: 'SARA BUILDER',
@@ -626,7 +635,13 @@ export async function runSaraStream(params: {
     prompt,
     files,
     consoleLogs: consoleLogs.slice(-15),
-    history: history.slice(-10).map((m) => ({ sender: m.sender, text: m.text })),
+    history: history.slice(-10).map((m) => ({
+      sender: m.sender,
+      text:
+        m.text && m.text.length > 3000
+          ? `${m.text.slice(0, 1500)}\n[...]\n${m.text.slice(-1000)}`
+          : m.text,
+    })),
     imageBase64: image?.data,
     imageMimeType: image?.mimeType,
     attachedFiles: textAttachments,
@@ -666,7 +681,13 @@ export async function runSaraStream(params: {
             prompt,
             files,
             consoleLogs: consoleLogs.slice(-6),
-            history: history.slice(-8).map((m) => ({ sender: m.sender, text: m.text })),
+            history: history.slice(-8).map((m) => ({
+              sender: m.sender,
+              text:
+                m.text && m.text.length > 3000
+                  ? `${m.text.slice(0, 1500)}\n[...]\n${m.text.slice(-1000)}`
+                  : m.text,
+            })),
             imageBase64: image?.data,
             mimeType: image?.mimeType,
             agentMode,
@@ -957,6 +978,7 @@ export async function runSaraStream(params: {
       nextStep: lastParsed.meta?.nextStep,
       missingFeatures: lastParsed.meta?.missingFeatures,
       strategicImprovements: lastParsed.meta?.strategicImprovements,
+      smartIdeas: lastParsed.meta?.smartIdeas,
       proactiveSuggestion: lastParsed.meta?.suggestion,
       engineLabel: 'SARA BUILDER',
       modelUsed,
@@ -1017,7 +1039,10 @@ export async function fetchSaraFastKickoff(params: {
       headers,
       body: JSON.stringify({
         kickoff: true,
-        prompt,
+        prompt:
+          prompt.length > 2400
+            ? `${prompt.slice(0, 1200)}\n...\n${prompt.slice(-800)}`
+            : prompt,
         files: Object.fromEntries(Object.keys(files || {}).slice(0, 15).map((k) => [k, ''])),
         agentMode,
         hasExistingCode,
@@ -1093,7 +1118,13 @@ export async function askSaraBuilderStep(params: {
       prompt,
       files,
       consoleLogs: consoleLogs.slice(-12),
-      history: history.slice(-8).map((m) => ({ sender: m.sender, text: m.text })),
+      history: history.slice(-8).map((m) => ({
+        sender: m.sender,
+        text:
+          m.text && m.text.length > 3000
+            ? `${m.text.slice(0, 1500)}\n[...]\n${m.text.slice(-1000)}`
+            : m.text,
+      })),
       imageBase64: image?.data,
       imageMimeType: image?.mimeType,
       agentMode,
@@ -1118,6 +1149,7 @@ export async function askSaraBuilderStep(params: {
       ? sanitizeNonOwnerAiReply(data.voiceSummary, isOwner)
       : undefined,
     strategicImprovements: Array.isArray(data.strategicImprovements) ? data.strategicImprovements : undefined,
+    smartIdeas: Array.isArray(data.smartIdeas) ? data.smartIdeas : undefined,
     assumedNotes: Array.isArray(data.assumedNotes) ? data.assumedNotes : [],
     engineLabel: 'ESTÚDIO SARA',
     modelUsed: data.modelUsed,

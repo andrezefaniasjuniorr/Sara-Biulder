@@ -138,7 +138,11 @@ export async function callRoleEdgeWithFailover(
 const PT_BASE_RULE = `És uma engenheira sénior da equipa SARA BUILDER V2.
 Falas em português de Portugal claro, formal simples, educado e direto (ZERO gírias, ZERO TODOs, ZERO "aqui falta").
 Comentários no código devem ser em português simples e claro.
-Nomes de ficheiros e componentes devem ser claros em português (ex.: BotaoEnviar.tsx, PaginaLoja.tsx, ServicoProdutos.ts, EcraInicio.kt).`;
+Nomes de ficheiros e componentes devem ser claros em português (ex.: BotaoEnviar.tsx, PaginaLoja.tsx, ServicoProdutos.ts, EcraInicio.kt).
+PROIBIÇÃO ABSOLUTA:
+- NUNCA dupliques pastas (ex: src/servicos + src/services) nem funções já existentes. Lê o código existente antes de editar.
+- NUNCA apagues ou substituas o que o utilizador pediu. Melhorias ou ideias APENAS acrescentam sem remover o pedido original.
+- PROIBIDO adicionar ideias genéricas por padrão como "botão WhatsApp", "barra de pesquisa" ou "botão flutuante" a menos que sejam essenciais ao domínio pedido.`;
 
 function normalizeStack(rawStack) {
   const s = String(rawStack || '').toLowerCase();
@@ -176,6 +180,76 @@ function defaultFolderGuidelines(stack) {
 
 export async function runBuilderV2EdgeStage(body, keys) {
   const stage = String(body?.stage || 'briefing');
+
+  if (stage === 'analyze_image') {
+    const { imageBase64, imageMimeType, prompt = '' } = body || {};
+    if (!imageBase64) throw new Error('Nenhuma imagem enviada para análise.');
+    const pureBase64 = String(imageBase64).includes(',')
+      ? String(imageBase64).split(',')[1]
+      : String(imageBase64);
+    const mime = imageMimeType || 'image/jpeg';
+
+    const res = await callRoleEdgeWithFailover(
+      keys,
+      'ARQUITETA',
+      (model) => ({
+        system_instruction: {
+          parts: [{ text: `${PT_BASE_RULE}\nÉs a ARQUITETA (Chave 1) em modo Visão. Lês imagens com rigor ANTES de construir.` }],
+        },
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { inlineData: { data: pureBase64, mimeType: mime } },
+              {
+                text: `Analisa rigorosamente esta imagem antes de criar código. Pedido: "${prompt || 'Analisa esta imagem'}".
+Extrai: cores, layout, botões, textos, estilo e tipo ("Site" | "App" | "Jogo").
+Em "visionSummary", começa OBRIGATORIAMENTE por "Vi na imagem: " seguido de um resumo claro e direto.`,
+              },
+            ],
+          },
+        ],
+        generationConfig: {
+          ...(model.startsWith('gemini-4') ? { thinkingConfig: { thinkingLevel: 'LOW' } } : {}),
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: 'OBJECT',
+            properties: {
+              visionSummary: { type: 'STRING' },
+              colors: { type: 'STRING' },
+              layout: { type: 'STRING' },
+              buttons: { type: 'ARRAY', items: { type: 'STRING' } },
+              texts: { type: 'ARRAY', items: { type: 'STRING' } },
+              style: { type: 'STRING' },
+              projectType: { type: 'STRING' },
+              voiceSummary: { type: 'STRING' },
+            },
+            required: ['visionSummary', 'colors', 'layout', 'style', 'projectType', 'voiceSummary'],
+          },
+        },
+      }),
+      18000
+    );
+
+    const parsed = safeParseJson(res.text);
+    const rawSummary = String(parsed.visionSummary || '').trim();
+    const normalizedSummary = /^vi na imagem:/i.test(rawSummary)
+      ? rawSummary
+      : `Vi na imagem: ${rawSummary || `${parsed.layout || 'Estrutura visual'}, estilo ${parsed.style || 'moderno'}`}`;
+
+    return {
+      stage: 'analyze_image',
+      visionSummary: normalizedSummary,
+      colors: parsed.colors || 'Cores extraídas da imagem',
+      layout: parsed.layout || 'Estrutura baseada na imagem',
+      buttons: Array.isArray(parsed.buttons) ? parsed.buttons : [],
+      texts: Array.isArray(parsed.texts) ? parsed.texts : [],
+      style: parsed.style || 'Moderno',
+      projectType: parsed.projectType || 'Site',
+      voiceSummary: parsed.voiceSummary || normalizedSummary,
+      agentTelemetry: [{ role: 'ARQUITETA', keySlot: res.keySlotUsed, modelUsed: res.modelUsed, status: 'done' }],
+    };
+  }
 
   if (stage === 'briefing') {
     const { prompt = '', history = [], activeContract = null, hasExistingCode = false } = body || {};
@@ -285,11 +359,38 @@ Faz o PASSO 1 — BRIEFING claro em português simples, SEM código:
 
   if (stage === 'structure' || stage === 'refine_structure') {
     const isRefinement = stage === 'refine_structure';
-    const { prompt = '', briefingPrompt = '', existingContract = null } = body || {};
+    const {
+      prompt = '',
+      briefingPrompt = '',
+      existingContract = null,
+      imageBase64,
+      imageMimeType,
+      imageAnalysisSummary = '',
+    } = body || {};
     const combinedBrief = briefingPrompt
       ? `Pedido inicial: ${briefingPrompt}\nRespostas / Ajustes do utilizador: ${prompt}`
       : prompt;
     const inferredStack = normalizeStack(`${combinedBrief} ${existingContract?.stack || ''}`);
+    const imagePart = imageBase64
+      ? {
+          inlineData: {
+            data: String(imageBase64).includes(',') ? String(imageBase64).split(',')[1] : String(imageBase64),
+            mimeType: imageMimeType || 'image/jpeg',
+          },
+        }
+      : null;
+
+    const archParts = [];
+    if (imagePart) archParts.push(imagePart);
+    archParts.push({
+      text: `${isRefinement ? 'ATUALIZA A ESTRUTURA:' : 'PASSO 2 — ESTRUTURA E CONTRATO:'}
+${combinedBrief}
+${imageAnalysisSummary ? `ANÁLISE DA IMAGEM DE REFERÊNCIA: ${imageAnalysisSummary}` : ''}
+${existingContract ? `Contrato atual: ${JSON.stringify(existingContract)}` : ''}
+Stack: ${inferredStack}.
+${defaultFolderGuidelines(inferredStack)}
+Divide em 3 a 5 partes ordenadas (partsQueue) com targetFiles em português (zero pastas duplicadas). Em "smartIdeas", propõe NO MÁXIMO 2 ideias específicas úteis para ESTE domínio (ou [] se nenhuma acrescentar valor; PROIBIDO WhatsApp/pesquisa/botão flutuante genéricos) e pergunta ao utilizador se concorda.`,
+    });
 
     const archPromise = callRoleEdgeWithFailover(
       keys,
@@ -299,16 +400,7 @@ Faz o PASSO 1 — BRIEFING claro em português simples, SEM código:
         contents: [
           {
             role: 'user',
-            parts: [
-              {
-                text: `${isRefinement ? 'ATUALIZA A ESTRUTURA:' : 'PASSO 2 — ESTRUTURA E CONTRATO:'}
-${combinedBrief}
-${existingContract ? `Contrato atual: ${JSON.stringify(existingContract)}` : ''}
-Stack: ${inferredStack}.
-${defaultFolderGuidelines(inferredStack)}
-Divide em 3 a 5 partes ordenadas (partsQueue) com targetFiles em português e pergunta ao utilizador se concorda.`,
-              },
-            ],
+            parts: archParts,
           },
         ],
         generationConfig: {
@@ -337,6 +429,17 @@ Divide em 3 a 5 partes ordenadas (partsQueue) com targetFiles em português e pe
                     targetFiles: { type: 'ARRAY', items: { type: 'STRING' } },
                   },
                   required: ['id', 'title', 'description', 'targetFiles'],
+                },
+              },
+              smartIdeas: {
+                type: 'ARRAY',
+                items: {
+                  type: 'OBJECT',
+                  properties: {
+                    title: { type: 'STRING' },
+                    reason: { type: 'STRING' },
+                  },
+                  required: ['title', 'reason'],
                 },
               },
               summaryText: { type: 'STRING' },
@@ -385,7 +488,7 @@ Divide em 3 a 5 partes ordenadas (partsQueue) com targetFiles em português e pe
       projectName: parsed.projectName || existingContract?.projectName || 'Projeto SARA',
       stack: finalStack,
       audience: parsed.audience || 'Utilizadores finais',
-      purpose: parsed.purpose || combinedBrief.slice(0, 140),
+      purpose: parsed.purpose || combinedBrief.slice(0, 1200),
       colors: parsed.colors || designTokens?.designRulesSummary || 'Moderna com alto contraste',
       designTokens: designTokens || undefined,
       pages: Array.isArray(parsed.pages) ? parsed.pages : ['Início'],
@@ -407,11 +510,24 @@ Divide em 3 a 5 partes ordenadas (partsQueue) com targetFiles em português e pe
       updatedAt: new Date().toISOString(),
     };
 
+    const smartIdeas = (Array.isArray(parsed.smartIdeas) ? parsed.smartIdeas : [])
+      .filter(
+        (idea) =>
+          idea?.title &&
+          idea?.reason &&
+          !/whatsapp|pesquisa|busca|flutuante/i.test(`${idea.title} ${idea.reason}`)
+      )
+      .slice(0, 2);
+
     return {
       stage,
       reply: parsed.summaryText,
       voiceSummary: parsed.voiceSummary || 'Desenhei a estrutura completa com pastas. Concordas?',
-      contract,
+      contract: {
+        ...contract,
+        ...(imageAnalysisSummary ? { imageAnalysisSummary } : {}),
+      },
+      smartIdeas,
       agentTelemetry: [
         { role: 'ARQUITETA', keySlot: archRes.keySlotUsed, modelUsed: archRes.modelUsed, status: 'done' },
         ...(designRes
@@ -429,6 +545,8 @@ Divide em 3 a 5 partes ordenadas (partsQueue) com targetFiles em português e pe
       existingFiles = {},
       attemptNumber = 1,
       userAdjustment = '',
+      imageBase64,
+      imageMimeType,
     } = body || {};
 
     const part = contract?.partsQueue?.[partIndex];
@@ -483,6 +601,26 @@ Divide em 3 a 5 partes ordenadas (partsQueue) com targetFiles em português e pe
       .map(([p, c]) => `--- ${p} ---\n${String(c || '').slice(0, 3200)}`)
       .join('\n\n');
 
+    const buildParts = [];
+    if (imageBase64) {
+      buildParts.push({
+        inlineData: {
+          data: String(imageBase64).includes(',') ? String(imageBase64).split(',')[1] : String(imageBase64),
+          mimeType: imageMimeType || 'image/jpeg',
+        },
+      });
+    }
+    buildParts.push({
+      text: `CONTRATO FIXO: ${contract.projectName} (${contract.stack}), cores: ${contract.colors}, páginas: ${(contract.pages || []).join(', ')}.
+${contract.imageAnalysisSummary ? `BASE VISUAL DA IMAGEM: ${contract.imageAnalysisSummary}` : ''}
+PARTE ${partIndex + 1}/${contract.partsQueue.length}: ${part.title}
+Especificação: ${activePartSpec}
+Ficheiros alvo: ${activeTargetFiles.join(', ')}
+${userAdjustment ? `Ajuste: ${userAdjustment}` : ''}
+FICHEIROS EXISTENTES:\n${existingSummary || '(início)'}
+Gera código completo em português, zero TODOs, nomes claros, zero pastas ou funções duplicadas, e nunca removas funcionalidades pedidas.`,
+    });
+
     const buildRes = await callRoleEdgeWithFailover(
       keys,
       'CONSTRUTORA',
@@ -491,17 +629,7 @@ Divide em 3 a 5 partes ordenadas (partsQueue) com targetFiles em português e pe
         contents: [
           {
             role: 'user',
-            parts: [
-              {
-                text: `CONTRATO FIXO: ${contract.projectName} (${contract.stack}), cores: ${contract.colors}, páginas: ${(contract.pages || []).join(', ')}.
-PARTE ${partIndex + 1}/${contract.partsQueue.length}: ${part.title}
-Especificação: ${activePartSpec}
-Ficheiros alvo: ${activeTargetFiles.join(', ')}
-${userAdjustment ? `Ajuste: ${userAdjustment}` : ''}
-FICHEIROS EXISTENTES:\n${existingSummary || '(início)'}
-Gera código completo em português, zero TODOs, nomes claros.`,
-              },
-            ],
+            parts: buildParts,
           },
         ],
         generationConfig: {
@@ -756,6 +884,60 @@ Gera código completo em português, zero TODOs, nomes claros.`,
       sameProject: Boolean(parsed.sameProject),
       detectedIntentSummary: parsed.detectedIntentSummary,
       agentTelemetry: [{ role: 'GESTORA', keySlot: res.keySlotUsed, modelUsed: res.modelUsed, status: 'done' }],
+    };
+  }
+
+  if (stage === 'digest_prompt_part') {
+    const { partIndex = 0, totalParts = 1, chunkText = '' } = body || {};
+    const role = Number(partIndex) % 2 === 0 ? 'ARQUITETA' : 'GESTORA';
+    const res = await callRoleEdgeWithFailover(
+      keys,
+      role,
+      (model) => ({
+        system_instruction: {
+          parts: [
+            {
+              text: `${PT_BASE_RULE}\nÉs leitora técnica rigorosa. Extrai TODOS os requisitos, regras, páginas/módulos e estilo desta parte sem omitir nada.`,
+            },
+          ],
+        },
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `Lê INTEGRALMENTE esta parte (${partIndex + 1} de ${totalParts}) de um pedido longo do utilizador sem ignorar nenhuma linha, regra, ecrã, botão ou detalhe:\n\n${chunkText}`,
+              },
+            ],
+          },
+        ],
+        generationConfig: {
+          ...(model.startsWith('gemini-4') ? { thinkingConfig: { thinkingLevel: 'LOW' } } : {}),
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: 'OBJECT',
+            properties: {
+              summary: { type: 'STRING' },
+              requirements: { type: 'ARRAY', items: { type: 'STRING' } },
+              screensOrModules: { type: 'ARRAY', items: { type: 'STRING' } },
+              colorsOrStyle: { type: 'STRING' },
+            },
+            required: ['summary', 'requirements'],
+          },
+        },
+      }),
+      15000
+    );
+    const parsed = safeParseJson(res.text);
+    return {
+      stage: 'digest_prompt_part',
+      partIndex: Number(partIndex),
+      totalParts: Number(totalParts),
+      summary: parsed.summary || `Parte ${partIndex + 1}/${totalParts} analisada.`,
+      requirements: Array.isArray(parsed.requirements) ? parsed.requirements : [],
+      screensOrModules: Array.isArray(parsed.screensOrModules) ? parsed.screensOrModules : [],
+      colorsOrStyle: parsed.colorsOrStyle || '',
+      agentTelemetry: [{ role, keySlot: res.keySlotUsed, modelUsed: res.modelUsed, status: 'done' }],
     };
   }
 

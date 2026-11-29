@@ -10,6 +10,7 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import type { ProjectFiles } from '../types/builder';
+import { generateBuildOutputArtifacts } from '../utils/buildOutputManager';
 import { buildStandaloneHtml, downloadProjectZip } from '../utils/zipService';
 import {
   formatRepoSlug,
@@ -50,10 +51,15 @@ export const DeployModal: React.FC<DeployModalProps> = ({
     }
   }, [projectName, isOpen]);
 
+  const buildCheck = React.useMemo(
+    () => generateBuildOutputArtifacts(files || {}, null, projectName),
+    [files, projectName]
+  );
+
   if (!isOpen) return null;
 
   const handleCopyAll = () => {
-    const html = buildStandaloneHtml(files, projectName);
+    const html = buildStandaloneHtml(buildCheck.files, projectName);
     navigator.clipboard?.writeText(html).catch(() => {});
     setCopied(true);
     onNotify('Código completo copiado para a área de transferência.');
@@ -61,12 +67,23 @@ export const DeployModal: React.FC<DeployModalProps> = ({
   };
 
   const handleZip = async () => {
-    await downloadProjectZip(files, projectName);
-    onNotify('ZIP do projeto descarregado.');
+    if (!buildCheck.verified) {
+      onNotify(buildCheck.statusMessage);
+      return;
+    }
+    await downloadProjectZip(buildCheck.files, projectName);
+    onNotify(`${buildCheck.statusMessage} • ZIP descarregado.`);
   };
 
   const handlePushGitHub = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!buildCheck.verified) {
+      setPushResult({
+        ok: false,
+        text: buildCheck.statusMessage,
+      });
+      return;
+    }
     const token = getSavedGitHubToken();
     if (!token) {
       setPushResult({
@@ -82,14 +99,14 @@ export const DeployModal: React.FC<DeployModalProps> = ({
     try {
       const result = await pushProjectToGitHub({
         projectName,
-        files,
+        files: buildCheck.files,
         repoName,
         isPrivate,
       });
 
       setPushResult({
         ok: true,
-        text: `Código enviado com sucesso para o Cofre de Projetos (${result.owner}/${result.repo} • ${result.fileCount} ficheiros)!`,
+        text: `Build verificado em ${result.buildFolder} e enviado para o Cofre de Projetos (${result.owner}/${result.repo} • ${result.fileCount} ficheiros)!`,
         url: result.repoUrl,
       });
       onNotify(`Cofre de Projetos atualizado: ${result.owner}/${result.repo}`);
@@ -124,6 +141,19 @@ export const DeployModal: React.FC<DeployModalProps> = ({
         </div>
 
         <div className="p-5 overflow-y-auto space-y-5 sara-scroll">
+          <div
+            className={`px-3.5 py-2.5 rounded-xl border text-xs font-mono flex items-center justify-between gap-2 ${
+              buildCheck.verified
+                ? 'bg-emerald-950/30 border-emerald-500/40 text-emerald-200'
+                : 'bg-amber-950/30 border-amber-500/40 text-amber-200'
+            }`}
+          >
+            <span>{buildCheck.statusMessage}</span>
+            <span className="px-2 py-0.5 rounded bg-black/30 text-[10px] font-bold">
+              {buildCheck.buildFolder}
+            </span>
+          </div>
+
           <div className="grid sm:grid-cols-2 gap-3">
             <button
               type="button"
@@ -241,7 +271,7 @@ export const DeployModal: React.FC<DeployModalProps> = ({
                   <strong>Publicação por Cofre:</strong> Liga o projeto enviado através de <em>Enviar ao Cofre</em> com pasta de saída <strong>/</strong>.
                 </li>
                 <li>
-                  <strong>Estúdio SARA:</strong> Compilação com <code>npm run build</code> e pasta de saída <strong>dist</strong>.
+                  <strong>Estúdio SARA:</strong> Compilação com <code>npm run build</code> e pasta de saída <strong>{buildCheck.buildFolder.replace(/^\//, '')}</strong>.
                 </li>
                 <li>
                   <strong>Upload direto via ZIP:</strong> Clica em <strong>Baixar ZIP Completo</strong> acima, extrai a pasta e publica no teu alojamento web.

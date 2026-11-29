@@ -132,7 +132,11 @@ export async function callRoleWithFailover(
 const PT_BASE_RULE = `És uma engenheira sénior da equipa SARA BUILDER V2.
 Falas em português de Portugal claro, formal simples, educado e direto (ZERO gírias, ZERO TODOs, ZERO "aqui falta").
 Comentários no código devem ser em português simples e claro.
-Nomes de ficheiros e componentes devem ser claros em português (ex.: BotaoEnviar.tsx, PaginaLoja.tsx, ServicoProdutos.ts, EcraInicio.kt).`;
+Nomes de ficheiros e componentes devem ser claros em português (ex.: BotaoEnviar.tsx, PaginaLoja.tsx, ServicoProdutos.ts, EcraInicio.kt).
+PROIBIÇÃO ABSOLUTA:
+- NUNCA dupliques pastas (ex: src/servicos + src/services) nem funções já existentes. Lê o código existente antes de editar.
+- NUNCA apagues ou substituas o que o utilizador pediu. Melhorias ou ideias APENAS acrescentam sem remover o pedido original.
+- PROIBIDO adicionar ideias genéricas por padrão como "botão WhatsApp", "barra de pesquisa" ou "botão flutuante" a menos que sejam essenciais ao domínio pedido.`;
 
 function normalizeStack(rawStack) {
   const s = String(rawStack || '').toLowerCase();
@@ -198,6 +202,83 @@ tailwind.config.js
 postcss.config.js
 .env.example
 README.md`;
+}
+
+// PASSO 0 (MULTIMODAL): ANALISAR IMAGEM ANEXADA ANTES DE CRIAR (Chave 1 ARQUITETA + Chave 3 DESIGNER)
+async function executeImageAnalyzeStage(keys, body) {
+  const { imageBase64, imageMimeType, prompt = '' } = body || {};
+  if (!imageBase64) {
+    throw new Error('Nenhuma imagem enviada para análise.');
+  }
+  const pureBase64 = String(imageBase64).includes(',')
+    ? String(imageBase64).split(',')[1]
+    : String(imageBase64);
+  const mime = imageMimeType || 'image/jpeg';
+
+  const res = await callRoleWithFailover(
+    keys,
+    'ARQUITETA',
+    (model) => ({
+      model,
+      contents: {
+        parts: [
+          { inlineData: { data: pureBase64, mimeType: mime } },
+          {
+            text: `Analisa rigorosamente esta imagem antes de criar qualquer código.
+Contexto / pedido do utilizador: "${prompt || 'Analisa esta imagem'}".
+
+EXTRAI COM PRECISÃO:
+1. Cores principais visíveis (fundo, primária, botões, texto).
+2. Layout e estrutura (menu em cima/lateral, hero, quantos cards/colunas, tabelas, rodapé).
+3. Botões e textos principais visíveis.
+4. Estilo visual (limpo, moderno, rascunho em papel, logotipo, painel, loja, app móvel, etc.).
+5. Tipo de projeto detetado ("Site" | "App" | "Jogo").
+
+Em "visionSummary", começa OBRIGATORIAMENTE com a frase exata: "Vi na imagem: " seguida de um resumo claro, curto e direto em português (ex: "Vi na imagem: Menu em cima, 3 cards azuis, botão verde de ação...").`,
+          },
+        ],
+      },
+      config: {
+        systemInstruction: `${PT_BASE_RULE}\nÉs a ARQUITETA (Chave 1) em modo Visão. Lês imagens com rigor absoluto ANTES de construir.`,
+        ...(model.startsWith('gemini-4') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            visionSummary: { type: Type.STRING },
+            colors: { type: Type.STRING },
+            layout: { type: Type.STRING },
+            buttons: { type: Type.ARRAY, items: { type: Type.STRING } },
+            texts: { type: Type.ARRAY, items: { type: Type.STRING } },
+            style: { type: Type.STRING },
+            projectType: { type: Type.STRING },
+            voiceSummary: { type: Type.STRING },
+          },
+          required: ['visionSummary', 'colors', 'layout', 'style', 'projectType', 'voiceSummary'],
+        },
+      },
+    }),
+    18000
+  );
+
+  const parsed = safeParseJson(res.text);
+  const rawSummary = String(parsed.visionSummary || '').trim();
+  const normalizedSummary = /^vi na imagem:/i.test(rawSummary)
+    ? rawSummary
+    : `Vi na imagem: ${rawSummary || `${parsed.layout || 'Estrutura visual'}, estilo ${parsed.style || 'moderno'}`}`;
+
+  return {
+    stage: 'analyze_image',
+    visionSummary: normalizedSummary,
+    colors: parsed.colors || 'Cores extraídas da imagem',
+    layout: parsed.layout || 'Estrutura baseada na imagem',
+    buttons: Array.isArray(parsed.buttons) ? parsed.buttons : [],
+    texts: Array.isArray(parsed.texts) ? parsed.texts : [],
+    style: parsed.style || 'Moderno',
+    projectType: parsed.projectType || 'Site',
+    voiceSummary: parsed.voiceSummary || normalizedSummary,
+    agentTelemetry: [{ role: 'ARQUITETA', keySlot: res.keySlotUsed, modelUsed: res.modelUsed, status: 'done' }],
+  };
 }
 
 // PASSO 1: BRIEFING (Chave 1 ARQUITETA + Chave 5 GESTORA em paralelo)
@@ -309,6 +390,9 @@ async function executeStructureStage(keys, body) {
     briefingPrompt = '',
     existingContract = null,
     isRefinement = false,
+    imageBase64,
+    imageMimeType,
+    imageAnalysisSummary = '',
   } = body;
 
   const combinedBrief = briefingPrompt
@@ -319,14 +403,19 @@ async function executeStructureStage(keys, body) {
     `${combinedBrief} ${existingContract?.stack || ''}`
   );
 
-  const archPromise = callRoleWithFailover(
-    keys,
-    'ARQUITETA',
-    (model) => ({
-      model,
-      contents: `${isRefinement ? 'ATUALIZAÇÃO DE ESTRUTURA (PASSO 3 — sem escrever código):' : 'PASSO 2 — DESENHO DE ESTRUTURA E CONTRATO:'}
+  const imagePart = imageBase64
+    ? {
+        inlineData: {
+          data: String(imageBase64).includes(',') ? String(imageBase64).split(',')[1] : String(imageBase64),
+          mimeType: imageMimeType || 'image/jpeg',
+        },
+      }
+    : null;
+
+  const archPromptText = `${isRefinement ? 'ATUALIZAÇÃO DE ESTRUTURA (PASSO 3 — sem escrever código):' : 'PASSO 2 — DESENHO DE ESTRUTURA E CONTRATO:'}
 Contexto completo do projeto:
 ${combinedBrief}
+${imageAnalysisSummary ? `ANÁLISE DA IMAGEM DE REFERÊNCIA (BASE OBRIGATÓRIA): ${imageAnalysisSummary}` : ''}
 ${existingContract ? `Contrato atual a atualizar/refinar: ${JSON.stringify(existingContract)}` : ''}
 
 Stack recomendada: ${inferredStack}.
@@ -334,9 +423,20 @@ ${defaultFolderGuidelines(inferredStack)}
 
 REGRAS ESTRITAS:
 1. NUNCA escrevas código nesta fase.
-2. Cria um Contrato Fixo com: projectName, stack ("nextjs-vite-tsx" | "android-kotlin" | "hybrid-web-android"), audience, purpose, colors, pages, functions, userFlow, folderTree (lista completa de caminhos de ficheiros em pastas especializadas, mínimo 10-16 ficheiros com nomes claros em português).
+2. Cria um Contrato Fixo com: projectName, stack ("nextjs-vite-tsx" | "android-kotlin" | "hybrid-web-android"), audience, purpose, colors, pages, functions, userFlow, folderTree (lista completa de caminhos de ficheiros em pastas especializadas, mínimo 10-16 ficheiros com nomes claros em português, sem pastas duplicadas).
 3. Divide a construção em 3 a 5 PARTES lógicas e ordenadas (partsQueue) onde cada parte tem: id, title, description, targetFiles (ficheiros exactos dessa parte).
-4. Em "summaryText", apresenta de forma clara e simples o resumo das páginas, funções, árvore de pastas e termina perguntando: "O projeto vai ter estas páginas e funções. Concordas? (Responde SIM para aprovar ou diz o que queres mudar.)"`,
+4. IDEIAS INTELIGENTES ESPECÍFICAS DO DOMÍNIO (MÁXIMO 2 em "smartIdeas", ou array vazio [] se nenhuma acrescentar valor real):
+   - Propõe apenas funcionalidades úteis para ESTE sistema específico (ex: "Alerta de validade" numa farmácia, "Reconciliação de caixa" em finanças).
+   - PROIBIDO ideias genéricas como "botão WhatsApp", "barra de pesquisa" ou "botão flutuante".
+   - Nunca removas o que o utilizador pediu; ideias apenas somam se aprovadas.
+5. Em "summaryText", apresenta de forma clara e simples o resumo das páginas, funções, árvore de pastas e termina perguntando: "O projeto vai ter estas páginas e funções. Concordas? (Responde SIM para aprovar ou diz o que queres mudar.)"`;
+
+  const archPromise = callRoleWithFailover(
+    keys,
+    'ARQUITETA',
+    (model) => ({
+      model,
+      contents: imagePart ? { parts: [imagePart, { text: archPromptText }] } : archPromptText,
       config: {
         systemInstruction: `${PT_BASE_RULE}\nÉs a ARQUITETA (Chave 1). Desenhas estrutura modular com pastas e contrato fixo. NUNCA escreves código.`,
         ...(model.startsWith('gemini-4') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
@@ -364,6 +464,17 @@ REGRAS ESTRITAS:
                   targetFiles: { type: Type.ARRAY, items: { type: Type.STRING } },
                 },
                 required: ['id', 'title', 'description', 'targetFiles'],
+              },
+            },
+            smartIdeas: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  reason: { type: Type.STRING },
+                },
+                required: ['title', 'reason'],
               },
             },
             summaryText: { type: Type.STRING },
@@ -426,7 +537,7 @@ ${combinedBrief}`,
     projectName: parsed.projectName || existingContract?.projectName || 'Projeto SARA',
     stack: finalStack,
     audience: parsed.audience || 'Utilizadores finais',
-    purpose: parsed.purpose || combinedBrief.slice(0, 140),
+    purpose: parsed.purpose || combinedBrief.slice(0, 1200),
     colors: parsed.colors || designTokens?.designRulesSummary || 'Moderna com alto contraste',
     designTokens: designTokens || undefined,
     pages: Array.isArray(parsed.pages) ? parsed.pages : ['Início'],
@@ -448,11 +559,24 @@ ${combinedBrief}`,
     updatedAt: new Date().toISOString(),
   };
 
+  const smartIdeas = (Array.isArray(parsed.smartIdeas) ? parsed.smartIdeas : [])
+    .filter(
+      (idea) =>
+        idea?.title &&
+        idea?.reason &&
+        !/whatsapp|pesquisa|busca|flutuante/i.test(`${idea.title} ${idea.reason}`)
+    )
+    .slice(0, 2);
+
   return {
     stage: isRefinement ? 'refine_structure' : 'structure',
     reply: parsed.summaryText,
     voiceSummary: parsed.voiceSummary || 'Desenhei a estrutura completa com pastas. Podes confirmar se concordas.',
-    contract,
+    contract: {
+      ...contract,
+      ...(imageAnalysisSummary ? { imageAnalysisSummary } : {}),
+    },
+    smartIdeas,
     agentTelemetry: [
       { role: 'ARQUITETA', keySlot: archRes.keySlotUsed, modelUsed: archRes.modelUsed, status: 'done' },
       ...(designRes
@@ -471,6 +595,8 @@ async function executeBuildPartStage(keys, body) {
     existingFiles = {},
     attemptNumber = 1,
     userAdjustment = '',
+    imageBase64,
+    imageMimeType,
   } = body;
 
   const part = contract?.partsQueue?.[partIndex];
@@ -530,18 +656,13 @@ Contrato do projeto: ${contract.projectName} (${contract.stack}).`,
       ? 'Separa rigorosamente o código Web em /web/src/... (.tsx/.ts) e o código Android em /android-app/app/src/main/kotlin/com/projeto/... (.kt), ZERO mistura.'
       : 'Usa Next.js + Vite + React + TypeScript (.tsx/.ts) + Tailwind CSS em /src/{components,pages,hooks,services,utils,styles,types} e index.html compatível com Preview.';
 
-  // 1) CONSTRUTORA (Chave 2) escreve o código desta parte seguindo estritamente o contrato
-  const buildRes = await callRoleWithFailover(
-    keys,
-    'CONSTRUTORA',
-    (model) => ({
-      model,
-      contents: `CONTRATO FIXO DO PROJETO (PROIBIDO DESVIAR OU MISTURAR OUTRO PROJETO):
+  const buildPromptText = `CONTRATO FIXO DO PROJETO (PROIBIDO DESVIAR OU MISTURAR OUTRO PROJETO):
 - Nome: ${contract.projectName}
 - Stack: ${contract.stack} (${stackHint})
 - Público: ${contract.audience}
 - Objetivo: ${contract.purpose}
 - Cores / Design: ${contract.colors} ${contract.designTokens ? JSON.stringify(contract.designTokens) : ''}
+${contract.imageAnalysisSummary ? `- BASE VISUAL DA IMAGEM: ${contract.imageAnalysisSummary}` : ''}
 - Páginas: ${(contract.pages || []).join(', ')}
 - Funções: ${(contract.functions || []).join(', ')}
 - Árvore prevista: ${(contract.folderTree || []).join(', ')}
@@ -558,9 +679,26 @@ ${existingSummary || '(projeto novo — primeira parte)'}
 REGRAS DA CONSTRUTORA (CHAVE 2):
 1. Escreve código 100% completo e real, comentado em português simples.
 2. NUNCA uses "TODO", "FIXME", "aqui falta" ou stubs vazios.
-3. Nomes de ficheiros e identificadores claros em português (ex.: BotaoEnviar.tsx, PaginaLoja.tsx, EcraInicio.kt).
+3. Nomes de ficheiros e identificadores claros em português (ex.: BotaoEnviar.tsx, PaginaLoja.tsx, EcraInicio.kt). NUNCA cries pastas nem ficheiros duplicados.
 4. Se for Web/Híbrido e ainda não existir ponto de entrada visível no Preview, garante ligação limpa em index.html + src/App.tsx / src/pages/ para funcionar imediatamente no Preview.
-5. Mantém todos os ficheiros anteriores intactos e compatíveis.`,
+5. Mantém todos os ficheiros anteriores intactos e compatíveis. Nunca apagues funcionalidades pedidas.`;
+
+  const buildImagePart = imageBase64
+    ? {
+        inlineData: {
+          data: String(imageBase64).includes(',') ? String(imageBase64).split(',')[1] : String(imageBase64),
+          mimeType: imageMimeType || 'image/jpeg',
+        },
+      }
+    : null;
+
+  // 1) CONSTRUTORA (Chave 2) escreve o código desta parte seguindo estritamente o contrato
+  const buildRes = await callRoleWithFailover(
+    keys,
+    'CONSTRUTORA',
+    (model) => ({
+      model,
+      contents: buildImagePart ? { parts: [buildImagePart, { text: buildPromptText }] } : buildPromptText,
       config: {
         systemInstruction: `${PT_BASE_RULE}\nÉs a CONSTRUTORA (Chave 2). Segues rigorosamente o desenho da Arquiteta e nunca inventas outro projeto.`,
         ...(model.startsWith('gemini-4') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
@@ -829,10 +967,59 @@ Decide:
   };
 }
 
+// Leitura integral por partes de prompts extensos (início, meio e fim, sem perder requisitos)
+async function executeDigestPromptPartStage(keys, body) {
+  const { partIndex = 0, totalParts = 1, chunkText = '' } = body || {};
+  const role = Number(partIndex) % 2 === 0 ? 'ARQUITETA' : 'GESTORA';
+
+  const res = await callRoleWithFailover(
+    keys,
+    role,
+    (model) => ({
+      model,
+      contents: `Lê INTEGRALMENTE esta parte (${partIndex + 1} de ${totalParts}) de um pedido longo do utilizador sem ignorar nenhuma linha, regra, ecrã, botão ou detalhe:\n\n${chunkText}`,
+      config: {
+        systemInstruction: `${PT_BASE_RULE}\nÉs leitora técnica rigorosa. Extrai TODOS os requisitos, regras, páginas/módulos e preferências visuais desta parte do pedido, sem omitir nada.`,
+        ...(model.startsWith('gemini-4') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            summary: { type: Type.STRING },
+            requirements: { type: Type.ARRAY, items: { type: Type.STRING } },
+            screensOrModules: { type: Type.ARRAY, items: { type: Type.STRING } },
+            colorsOrStyle: { type: Type.STRING },
+          },
+          required: ['summary', 'requirements'],
+        },
+      },
+    }),
+    15000
+  );
+
+  const parsed = safeParseJson(res.text);
+  return {
+    stage: 'digest_prompt_part',
+    partIndex: Number(partIndex),
+    totalParts: Number(totalParts),
+    summary: parsed.summary || `Parte ${partIndex + 1}/${totalParts} analisada.`,
+    requirements: Array.isArray(parsed.requirements) ? parsed.requirements : [],
+    screensOrModules: Array.isArray(parsed.screensOrModules) ? parsed.screensOrModules : [],
+    colorsOrStyle: parsed.colorsOrStyle || '',
+    agentTelemetry: [{ role, keySlot: res.keySlotUsed, modelUsed: res.modelUsed, status: 'done' }],
+  };
+}
+
 export async function runBuilderV2Stage(body, overrideHeader) {
   const keys = resolveBuilderV2Keys(overrideHeader);
   const stage = String(body?.stage || 'briefing');
 
+  if (stage === 'analyze_image') {
+    return executeImageAnalyzeStage(keys, body);
+  }
+  if (stage === 'digest_prompt_part') {
+    return executeDigestPromptPartStage(keys, body);
+  }
   if (stage === 'briefing') {
     return executeBriefingStage(keys, body);
   }

@@ -82,7 +82,7 @@ ${recentErrors || 'Nenhum erro no console.'}
 ${forceBuilderMode !== false ? 'MODO ETAPA COMPLETA: Lê todos os ficheiros existentes, preserva o que já funciona e executa este pedido criando ficheiros organizados por pastas especializadas com código 100% completo, real e sem stubs. PROIBIDO criar só index.html + src/app.js.' : ''}
 
 PEDIDO ATUAL DE ${callerLabel}:
-${prompt || 'Constrói o sistema pedido.'}`;
+${String(prompt || '').length > 10000 ? `[AVISO: PEDIDO LONGO DE ${String(prompt).length} CARACTERES — LÊ 100% DO INÍCIO AO FIM, INCLUINDO MEIO E FINAL, SEM IGNORAR NENHUMA PARTE]\n` : ''}${prompt || 'Constrói o sistema pedido.'}`;
 
     const parts = [];
     if (imageBase64) {
@@ -108,6 +108,17 @@ ${prompt || 'Constrói o sistema pedido.'}`;
         voiceSummary: { type: 'STRING' },
         nextStep: { type: 'STRING' },
         strategicImprovements: { type: 'ARRAY', items: { type: 'STRING' } },
+        smartIdeas: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              title: { type: 'STRING' },
+              reason: { type: 'STRING' },
+            },
+            required: ['title', 'reason'],
+          },
+        },
         missingFeatures: { type: 'ARRAY', items: { type: 'STRING' } },
         proactiveSuggestion: { type: 'STRING' },
         steps: { type: 'ARRAY', items: { type: 'STRING' } },
