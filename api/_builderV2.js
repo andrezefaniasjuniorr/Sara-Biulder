@@ -1010,7 +1010,7 @@ async function executeDigestPromptPartStage(keys, body) {
   };
 }
 
-// Planeamento inteligente de Documentos, PDF, Slides e Excel (estrutura nunca fixa, adaptada ao conteúdo e tema)
+// Planeamento inteligente SARA v4.0 de Documentos, PDF, Slides e Excel
 function buildDocumentPlanningInstruction(params) {
   const {
     format = 'pdf',
@@ -1021,6 +1021,9 @@ function buildDocumentPlanningInstruction(params) {
     requestedCount = null,
     complexityHint = '',
     themeHint = '',
+    editorialStyleHint = '',
+    explicitIncludeSlideIndex = false,
+    colorOverrideHex = '',
     userName = 'Utilizador',
   } = params || {};
 
@@ -1036,17 +1039,23 @@ function buildDocumentPlanningInstruction(params) {
         : `QUANTIDADE OBRIGATÓRIA PEDIDA PELO UTILIZADOR: Calibra a densidade de conteúdo para gerar EXATAMENTE ${Number(requestedCount)} páginas (estimatedPages: ${Number(requestedCount)}).`
       : format === 'slides'
       ? `QUANTIDADE INTELIGENTE DE SLIDES (NUNCA FIXA):
-   - Se o pedido for simples / resumo rápido -> 3 a 4 slides objetivos (sem encher).
+   - Se for tema simples / resumo rápido -> 4 a 5 slides objetivos.
    - Se for tema médio -> 6 a 8 slides variados.
-   - Se for tema complexo / apresentação completa -> 10 a 16 slides bem divididos por subtemas.`
+   - Se for tema complexo / apresentação completa -> 10 a 16 slides bem divididos.`
       : format === 'excel'
       ? `QUANTIDADE INTELIGENTE DE FOLHAS (SHEETS):
    - Simples -> 1 folha limpa com colunas exatas do tema.
-   - Complexo -> 2 a 4 folhas temáticas (ex: Resumo Executivo, Registos Detalhados, Projeções/Totais).`
-      : `QUANTIDADE INTELIGENTE DE PÁGINAS/SECÇÕES (NUNCA FIXA):
-   - Se for simples / resumo rápido -> 1 página curta (includeCover: false, includeToc: false, 3-5 blocos densos).
-   - Se for médio -> 3 a 5 páginas equilibradas.
-   - Se for complexo / relatório completo -> 8 a 15 páginas (includeCover: true, includeToc: true, Introdução, múltiplos capítulos com tabelas e gráficos, Conclusão).`;
+   - Complexo -> 2 a 4 folhas temáticas.`
+      : `QUANTIDADE INTELIGENTE DE PÁGINAS/SECÇÕES PARA PDF/WORD:
+   - Se o utilizador pediu explicitamente "resumo rápido" ou "1 página" -> 1-2 páginas diretas.
+   - Caso contrário -> PDF COMPLETO e PROFISSIONAL (6 a 12 páginas, includeCover: true, includeToc: true) com Introdução real, múltiplos Capítulos numerados densos, tabelas, figuras/diagramas numerados, Conclusão prática e Referências.`;
+
+  const slideIndexRule =
+    format === 'slides'
+      ? explicitIncludeSlideIndex
+        ? '- O utilizador PEDIU índice nos slides: inclui 1 único slide de Índice visual com ícones ("agenda_grid"), nunca lista seca.'
+        : '- PROIBIDO colocar slide de Índice/Sumário a menos que a apresentação tenha MAIS de 12 slides (> 12). Se tiver <= 12 slides, vai direto ao conteúdo!'
+      : '';
 
   const siteRule = siteContextText
     ? `\nCONTEÚDO REAL LIDO DO ECRÃ / SITE ATUAL (USA ESTES DADOS REAIS COMO BASE PRINCIPAL):\n${siteContextText.slice(0, 14000)}\n${
@@ -1054,41 +1063,61 @@ function buildDocumentPlanningInstruction(params) {
       }`
     : '';
 
-  return `Analisa primeiro este pedido e decide a estrutura MAIS ADEQUADA — é ESTRITAMENTE PROIBIDO usar um modelo fixo!
+  return `És a SARA v4.0 — Assistente Profissional de Documentos e Apresentações. Analisa o pedido e cria conteúdo com QUALIDADE PROFISSIONAL REAL.
 Utilizador: ${userName}
 Formato pedido: ${format.toUpperCase()}
 Pedido: "${prompt}"
 ${complexityHint ? `Pista de complexidade: ${complexityHint}` : ''}
 ${themeHint ? `Pista de tema: ${themeHint}` : ''}
+${editorialStyleHint ? `Estilo editorial pedido: ${editorialStyleHint}` : 'Escolhe livremente 1 dos 4 estilos anti-padronização: tecnico_profissional | executivo_moderno | academico_formal | criativo_visual'}
+${colorOverrideHex ? `COR PRINCIPAL OBRIGATÓRIA PEDIDA PELO UTILIZADOR: ${colorOverrideHex}` : ''}
 ${countRule}
+${slideIndexRule}
 ${prevSigText}
 ${siteRule}
 
-REGRAS DE PENSAMENTO ANTES DE CRIAR:
-1. O que é este conteúdo? (Currículo, Relatório de Empresa, Apresentação Escolar, Proposta de Negócio, Resumo Rápido, Marketing, Planilha Financeira, Captura do Site Atual, Manual Técnico, etc.)
-2. É simples ou complexo? Se for simples, sê conciso e NÃO enchas páginas. Se for complexo, aprofunda com capítulos, subtemas, tabelas, KPIs e gráficos com números realistas.
-3. Adapta o DESIGN e a PALETA DE CORES ao tema (6 dígitos hex válidos, ex: "#1E3A8A"):
-   - Currículo ("resume"): limpo, profissional, tons sóbrios (ex: ardósia/azul-marinho ou grafite), sem capa nem enchimento, focado em experiência/competências/formação.
-   - Relatório de empresa ("company_report"): corporativo, cores da empresa/site, Capa + Índice (se longo), KPIs, tabelas comparativas e pelo menos 1 gráfico ("bar" ou "line").
-   - Apresentação de escola ("school_presentation"): cores vivas educativas (azul-turquesa, âmbar, coral, índigo), blocos visuais/diagramas, tópicos didáticos claros.
-   - Proposta de negócio ("business_proposal"): elegante e persuasiva, vantagens, tabela de preços ("pricing_cards" ou "table"), cronograma ("timeline") e bloco de contrato/assinatura ("contract_signature").
-   - Resumo rápido ("quick_summary"): 1 única página direta, zero capa, zero índice, pontos-chave imediatos.
-4. VARIAÇÃO OBRIGATÓRIA: Alterna a ordem dos blocos e layouts de slides para que este ${format.toUpperCase()} seja estruturalmente DIFERENTE dos anteriores.
+REGRAS OBRIGATÓRIAS DE QUALIDADE (SARA v4.0):
+1. ANTI-PADRONIZAÇÃO:
+   - Escolhe "editorialStyle" (tecnico_profissional|executivo_moderno|academico_formal|criativo_visual), "coverVariant" (band_top|split_left|centered_formal|full_dark_accent) e "conclusionVariant" (checklist|perguntas_chave|plano_acao|resumo_visual) diferentes dos documentos anteriores!
+   - PROIBIDO começar a Introdução com "Neste documento vamos abordar..." ou frases genéricas iguais. Começa com um PROBLEMA REAL, um DADO CONCRETO, uma PERGUNTA PERTINENTE ou um CASO PRÁTICO!
 
-DEVOLVE APENAS JSON VÁLIDO (sem texto fora do JSON) com exatamente esta estrutura:
+2. PARA PDF / WORD (qualidade editorial real, nunca resumo pobre salvo se pedido "resumo rápido"):
+   - Estrutura: Capa -> Sumário -> Introdução com Contexto Real -> Capítulos Numerados (1., 2., 3., ...) densos com explicações completas, casos práticos, exemplos reais, vantagens/desvantagens -> Conclusão prática (checklist / perguntas / plano de ação) -> "references" (3 a 6 referências técnicas/bibliográficas reais).
+   - FIGURAS & TABELAS OBRIGATÓRIAS: Inclui PELO MENOS 3 elementos visuais distribuídos pelos capítulos (blocos "table", "chart" e/ou "diagram").
+   - Todo "chart" e "diagram" DEVE ter "caption": "Figura N - Descrição clara" (ex: "Figura 1 - Esquema de Aterramento e Proteção") e ser citado explicitamente no texto do capítulo (ex: "Conforme ilustrado na Figura 1...").
+   - Para temas técnicos/elétricos/engenharia/sistemas, usa blocos "diagram" com "kind": "electrical_panel"|"grounding_schema"|"overload_curve"|"flowchart"|"architecture"|"cycle" e 3 a 5 nós claros.
+
+3. PARA SLIDES (PowerPoint 16:9 — Slide NÃO é documento!):
+   - REGRA 1 IDEIA POR SLIDE:
+     * "title": MÁXIMO 6 PALAVRAS! Curto e direto.
+     * "bullets": MÁXIMO 3 BULLETS CURTOS por slide (<= 10 palavras cada)! PROIBIDO parágrafos longos nos slides!
+     * 1 ELEMENTO VISUAL GRANDE POR SLIDE: alterna entre os 6 layouts profissionais:
+       L1: "hero_cover" (Capa Full Imagem)
+       L2: "split_visual" (1 imagem/visual grande à direita + max 3 bullets curtos à esquerda)
+       L3: "two_column" ou "comparison_table" (2 colunas de comparação visuais)
+       L4: "diagram_flow" (Diagrama / Fluxograma central com "diagram")
+       L5: "big_number" (Número grande de impacto em "bigNumber": { "value": "85%", "label": "...", "impactPhrase": "..." })
+       L6: "full_image_quote" ou "chart_focus" (Visual/Gráfico grande + frase curta de impacto)
+     * Nunca uses o mesmo layout em slides consecutivos!
+   - "speakerNotes" OBRIGATÓRIO EM CADA SLIDE: escreve 3 a 4 frases completas e naturais para o orador falar durante a apresentação!
+
+DEVOLVE APENAS JSON VÁLIDO com exatamente esta estrutura:
 {
   "title": "Título principal do documento",
   "subtitle": "Subtítulo contextual",
-  "authorOrOrg": "Nome do autor, equipa ou empresa relevante",
+  "authorOrOrg": "Autor ou organização",
   "themeCategory": "resume|company_report|school_presentation|business_proposal|quick_summary|marketing_pitch|site_capture|financial_ledger|technical_manual|custom",
+  "editorialStyle": "tecnico_profissional|executivo_moderno|academico_formal|criativo_visual",
+  "coverVariant": "band_top|split_left|centered_formal|full_dark_accent",
+  "conclusionVariant": "checklist|perguntas_chave|plano_acao|resumo_visual",
   "complexity": "simple|moderate|complex",
-  "thinkingSummary": "Explicação curta em pt-PT (1-2 frases) de como pensaste esta estrutura: o que é o conteúdo, se é simples/complexo e porquê este número de páginas/slides e elementos.",
-  "structureSignature": "assinatura-curta-da-sequencia-de-blocos-ex-capa-kpi-grafico-tabela-conclusao",
-  "estimatedPages": 4,
+  "thinkingSummary": "Explicação curta em pt-PT (1-2 frases) da arquitetura pensada para este tema.",
+  "structureSignature": "assinatura-curta-unica",
+  "estimatedPages": 6,
   "includeCover": true,
-  "includeToc": false,
+  "includeToc": true,
   "palette": {
-    "primary": "#1D4ED8",
+    "primary": "${colorOverrideHex || '#1D4ED8'}",
     "secondary": "#0F172A",
     "accent": "#0EA5E9",
     "background": "#FFFFFF",
@@ -1098,16 +1127,18 @@ DEVOLVE APENAS JSON VÁLIDO (sem texto fora do JSON) com exatamente esta estrutu
   },
   "blocks": [
     {
-      "type": "heading|subheading|paragraph|bullets|numbered_list|callout|kpi_row|table|chart|two_column|timeline|pricing_cards|contract_signature|visual_banner|page_break",
+      "type": "heading|subheading|paragraph|bullets|numbered_list|callout|kpi_row|table|chart|diagram|two_column|timeline|pricing_cards|contract_signature|visual_banner|page_break",
       "title": "Opcional",
-      "text": "Texto completo e rico em pt-PT quando aplicável",
-      "accentLabel": "Etiqueta opcional",
+      "text": "Texto rico, explicativo e bem desenvolvido em pt-PT",
+      "caption": "Figura 1 - Descrição (obrigatório em chart/diagram/visual_banner)",
+      "figureNumber": 1,
       "items": ["item 1", "item 2"],
       "kpis": [{"label": "Métrica", "value": "120k", "note": "+18%"}],
-      "table": {"title": "Título da tabela", "columns": ["Col A", "Col B"], "rows": [["Dado 1", 100]], "summaryRow": ["Total", 100]},
-      "chart": {"type": "bar|line|pie", "title": "Título do gráfico", "labels": ["Jan", "Fev", "Mar"], "series": [{"name": "Série", "values": [10, 25, 40]}], "unit": "MZN"},
-      "leftColumn": {"title": "Coluna Esquerda", "items": ["..."]},
-      "rightColumn": {"title": "Coluna Direita", "items": ["..."]},
+      "table": {"title": "Título da tabela", "columns": ["Col A", "Col B", "Col C"], "rows": [["Dado 1", "Valor", "Nota"]], "summaryRow": ["Total", "100%", "-"]},
+      "chart": {"type": "bar|line|pie", "title": "Título do gráfico", "labels": ["Jan", "Fev", "Mar"], "series": [{"name": "Série", "values": [10, 25, 40]}], "unit": "%"},
+      "diagram": {"kind": "flowchart|electrical_panel|grounding_schema|overload_curve|architecture|cycle", "title": "Título do Diagrama", "caption": "Figura 1 - ...", "nodes": [{"badge": "01", "title": "Etapa/Componente", "detail": "Descrição técnica curta"}]},
+      "leftColumn": {"title": "Vantagens / Coluna A", "items": ["..."]},
+      "rightColumn": {"title": "Desvantagens / Coluna B", "items": ["..."]},
       "timelineSteps": [{"step": "Fase 1", "title": "...", "detail": "..."}],
       "pricingTiers": [{"name": "Plano Base", "price": "15.000 MZN", "highlight": false, "features": ["..."]}],
       "contractParties": {"provider": "...", "client": "...", "termsSummary": "...", "validity": "30 dias"}
@@ -1116,41 +1147,38 @@ DEVOLVE APENAS JSON VÁLIDO (sem texto fora do JSON) com exatamente esta estrutu
   "slides": [
     {
       "slideNumber": 1,
-      "layout": "hero_cover|agenda_grid|split_visual|kpi_metrics|comparison_table|chart_focus|timeline_steps|quote_highlight|two_column|pricing_cards|closing_cta",
-      "title": "Título do slide",
-      "subtitle": "Subtítulo",
-      "accentTag": "Etiqueta curta",
-      "bodyText": "Texto explicativo",
-      "bullets": ["Ponto 1", "Ponto 2"],
-      "kpis": [{"label": "...", "value": "...", "note": "..."}],
-      "table": {"title": "...", "columns": ["..."], "rows": [["..."]]},
-      "chart": {"type": "bar|line|pie", "title": "...", "labels": ["A", "B"], "series": [{"name": "Série", "values": [10, 20]}], "unit": ""},
-      "leftColumn": {"title": "...", "items": ["..."]},
-      "rightColumn": {"title": "...", "items": ["..."]},
-      "timelineSteps": [{"step": "1", "title": "...", "detail": "..."}],
-      "pricingTiers": [{"name": "...", "price": "...", "highlight": true, "features": ["..."]}],
-      "callout": "Destaque opcional",
-      "visualCaption": "Descrição visual para banner/ilustração",
-      "speakerNotes": "Notas breves de apresentação"
+      "layout": "hero_cover|split_visual|two_column|comparison_table|diagram_flow|big_number|full_image_quote|chart_focus|closing_cta|agenda_grid",
+      "title": "Máximo 6 Palavras Aqui",
+      "subtitle": "Frase curta de apoio",
+      "accentTag": "Etiqueta",
+      "bodyText": "Frase curta de impacto",
+      "bullets": ["Bullet curto 1", "Bullet curto 2", "Bullet curto 3"],
+      "bigNumber": {"value": "94%", "label": "Eficiência", "impactPhrase": "Redução direta de falhas operacionais."},
+      "table": {"title": "...", "columns": ["Critério", "Opção A", "Opção B"], "rows": [["..."]]},
+      "chart": {"type": "bar|line|pie", "title": "...", "labels": ["A", "B", "C"], "series": [{"name": "Série", "values": [20, 45, 75]}], "unit": "%"},
+      "diagram": {"kind": "flowchart|electrical_panel|grounding_schema|overload_curve|architecture|cycle", "title": "Fluxo Principal", "nodes": [{"badge": "1", "title": "Entrada", "detail": "..."}]},
+      "leftColumn": {"title": "Antes", "items": ["Ponto 1", "Ponto 2", "Ponto 3"]},
+      "rightColumn": {"title": "Depois", "items": ["Ponto 1", "Ponto 2", "Ponto 3"]},
+      "callout": "Mensagem chave",
+      "visualCaption": "Descrição visual para a ilustração do slide",
+      "speakerNotes": "Frase 1 completa para o orador falar. Frase 2 com exemplo prático. Frase 3 ligando ao próximo slide."
     }
   ],
   "sheets": [
     {
-      "name": "Nome curto da folha",
+      "name": "Folha Principal",
       "subtitle": "Descrição da folha",
       "columns": ["Coluna Real 1", "Coluna Real 2", "Coluna Real 3"],
       "rows": [["Texto", 1200, "Estado"]],
       "summaryNote": "Nota de resumo",
       "highlightTotals": true
     }
+  ],
+  "references": [
+    "Referência técnica ou bibliográfica 1 (Norma/Autor, Ano)",
+    "Referência técnica ou bibliográfica 2 (Organização/Fonte, Ano)"
   ]
-}
-
-IMPORTANTE:
-- Preenche SEMPRE o array principal do formato pedido ("slides" completo para slides, "blocks" completo para pdf/word, "sheets" completo para excel).
-- Para "slides": varia o campo "layout" entre slides consecutivos (nunca uses o mesmo layout em todos os slides)!
-- Para "pdf"/"word": cria conteúdo substancial, bem escrito em português de Portugal claro e formal simples, sem placeholders nem "..." genéricos.
-- Para "excel": cria colunas 100% específicas para o tema pedido (min. 5 a 12 linhas realistas por folha) com números numéricos reais nas colunas de valores/quantidades.`;
+}`;
 }
 
 async function executePlanDocumentStage(keys, body) {

@@ -101,9 +101,18 @@ import {
   runBuilderV2Structure,
 } from './services/builderV2Service';
 import { LONG_PROMPT_THRESHOLD, formatDotThousands } from './utils/longPromptProcessor';
-import { parseDocumentRequest } from './utils/documentIntent';
+import { parseDocumentRequest, parseStorageVoiceIntent } from './utils/documentIntent';
 import { extractCurrentSiteContent } from './utils/siteContentExtractor';
 import { planAdaptiveDocument } from './services/documentPlannerService';
+import { generateDocumentBinaryArtifact } from './services/documentExporter';
+import {
+  checkDocumentDependencies,
+  deleteStorageDocument,
+  findStorageDocument,
+  listStorageDocuments,
+  saveGeneratedDocumentToStorage,
+  saveUserUploadToStorage,
+} from './services/documentStorageService';
 import {
   apagarProjetoNoFirebase,
   buscarEstadosProjetosFirebase,
@@ -196,6 +205,7 @@ import { getSavedGitHubToken, pushProjectToGitHub } from './utils/githubService'
 import {
   acquireVoiceMicPermissionStream,
   adjustVoiceSpeed,
+  createStreamingSpeechSession,
   detectAmbiguousOrDangerousPrompt,
   detectBargeInCommand,
   getBackgroundBuildDoneSpeech,
@@ -276,6 +286,7 @@ import { EditorConsolePanel } from './components/EditorConsolePanel';
 import { ProjectsModal } from './components/ProjectsModal';
 import { SettingsModal } from './components/SettingsModal';
 import { DeployModal } from './components/DeployModal';
+import { StorageDocumentsDrawer } from './components/StorageDocumentsDrawer';
 import { PwaInstallBar } from './components/PwaInstallBar';
 import { JarvisWorkspace } from './components/jarvis/JarvisWorkspace';
 import { LoginGateScreen } from './components/auth/LoginGateScreen';
@@ -810,6 +821,8 @@ export default function App() {
     useState<GeneratedPreviewImageState | null>(null);
   const [previewGeneratedDocument, setPreviewGeneratedDocument] =
     useState<AdaptiveDocumentBlueprint | null>(null);
+  const previewGeneratedDocumentRef = useRef<AdaptiveDocumentBlueprint | null>(null);
+  previewGeneratedDocumentRef.current = previewGeneratedDocument;
   const lastBuilderImageRef = useRef<GeneratedPreviewImageState | null>(null);
 
   const [errorsFixedCount, setErrorsFixedCount] = useState<number>(() =>
@@ -875,6 +888,9 @@ export default function App() {
   const [showProjectsModal, setShowProjectsModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showDeployModal, setShowDeployModal] = useState(false);
+  const [showStorageDocsDrawer, setShowStorageDocsDrawer] = useState(false);
+  const showStorageDocsDrawerRef = useRef(false);
+  showStorageDocsDrawerRef.current = showStorageDocsDrawer;
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const [mission, setMission] = useState<MissionState>(EMPTY_MISSION);
@@ -7141,6 +7157,54 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
     [persistContractForProject, executeBuilderV2Part]
   );
 
+  const openPanel = useCallback(
+    async (
+      target: AdaptiveDocumentBlueprint | 'storage://list'
+    ): Promise<{ ok: boolean; error?: string }> => {
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          if (workspaceModeRef.current === 'jarvis') {
+            setWorkspaceMode('builder');
+            workspaceModeRef.current = 'builder';
+          }
+          if (target === 'storage://list') {
+            setShowStorageDocsDrawer(true);
+            showStorageDocsDrawerRef.current = true;
+            await new Promise((r) => setTimeout(r, 45));
+            if (showStorageDocsDrawerRef.current) {
+              return { ok: true };
+            }
+          } else {
+            setShowStorageDocsDrawer(false);
+            showStorageDocsDrawerRef.current = false;
+            setPreviewGeneratedImage(null);
+            setPreviewGeneratedDocument(target);
+            previewGeneratedDocumentRef.current = target;
+            if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+              setMobileTab('preview');
+            }
+            await new Promise((r) => setTimeout(r, 55));
+            if (previewGeneratedDocumentRef.current?.id === target.id) {
+              return { ok: true };
+            }
+          }
+        } catch (err) {
+          if (attempt === 3) {
+            return {
+              ok: false,
+              error: err instanceof Error ? err.message : 'Falha ao abrir o painel de visualização.',
+            };
+          }
+        }
+      }
+      return {
+        ok: false,
+        error: 'O painel de visualização não respondeu após 2 tentativas.',
+      };
+    },
+    []
+  );
+
   const handleSendMessage = useCallback(
     async (
       text: string,
@@ -7222,6 +7286,23 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
         pushRecentUtterance(trimmed.length > 400 ? trimmed.slice(0, 400) : trimmed);
       }
 
+      // Guardar automaticamente uploads/imagens do utilizador em storage/uploads/
+      if (image?.previewUrl) {
+        void saveUserUploadToStorage({
+          fileName: `imagem_${Date.now()}.png`,
+          base64OrDataUrl: image.previewUrl,
+          mimeType: image.mimeType || 'image/png',
+        });
+      }
+      if (attachments && attachments.length > 0) {
+        for (const att of attachments) {
+          void saveUserUploadToStorage({
+            fileName: att.name || `anexo_${Date.now()}.txt`,
+            textContent: typeof att.content === 'string' ? att.content : undefined,
+          });
+        }
+      }
+
       if (!image && (!attachments || attachments.length === 0)) {
         const imgVoiceAction = parseImageVoiceCommand(trimmed);
         if (imgVoiceAction) {
@@ -7260,6 +7341,163 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
         return;
       }
 
+      // Comandos de voz/chat obrigatórios para Storage e Documentos (SARA v4.0)
+      const storageCmd = !image && (!attachments || attachments.length === 0)
+        ? parseStorageVoiceIntent(trimmed)
+        : null;
+      if (storageCmd) {
+        const stNowTime = new Date().toLocaleTimeString('pt-PT', {
+          hour: '2-digit',
+          minute: '2-digit',
+        });
+        if (!isVoice) {
+          const stUsrMsg: ChatMessage = {
+            id: `usr_st_${Date.now()}`,
+            sender: 'user',
+            text: trimmed,
+            timestamp: stNowTime,
+          };
+          setMessages((prev) => [...prev, stUsrMsg]);
+          if (effectiveStorageUid) {
+            salvarMensagemChatFirebase(stUsrMsg, currentProject.id, effectiveStorageUid);
+          }
+        }
+
+        let replyText = '';
+        let speechText = '';
+
+        if (storageCmd.type === 'check_dependencies') {
+          const dep = await checkDocumentDependencies(true);
+          const missingPy = dep.python?.missing || [];
+          replyText =
+            `Motor ativo: **${dep.activeEngine}**.\n\n` +
+            `Dependências JS/Browser: jsPDF ✅ · PptxGenJS ✅ · docx ✅ · xlsx ✅ · file-saver ✅\n` +
+            (missingPy.length === 0
+              ? 'Motor Python (ReportLab, WeasyPrint, python-pptx, Matplotlib): **100% instalado**.'
+              : `Pacotes Python em falta neste servidor: \`${missingPy.join(', ')}\`.\nPara ativar também o motor Python local, corre:\n\`\`\`bash\n${dep.python.installCommand}\n\`\`\``);
+          speechText =
+            missingPy.length === 0
+              ? 'Todas as dependências de documentos estão instaladas.'
+              : `O motor principal de documentos está pronto, mas faltam ${missingPy.length} pacotes Python opcionais neste servidor.`;
+        } else if (storageCmd.type === 'list_documents') {
+          const docs = await listStorageDocuments();
+          const openRes = await openPanel('storage://list');
+          if (!openRes.ok) {
+            replyText = `Não foi possível abrir o painel de documentos: ${openRes.error}`;
+            speechText = 'Ocorreu um erro ao abrir os teus documentos.';
+          } else if (docs.length === 0) {
+            replyText = 'O teu Storage está pronto (`storage/docs`, `storage/slides`, `storage/images`, `storage/uploads`), mas ainda não tem ficheiros guardados.';
+            speechText = 'Abri o teu painel de documentos. Ainda não tens nenhum documento guardado.';
+          } else {
+            const topLines = docs
+              .slice(0, 6)
+              .map((d, idx) => `${idx + 1}. **${d.nome}** (${d.tipo.toUpperCase()} · ${d.data}) — \`${d.caminho}\``)
+              .join('\n');
+            replyText = `Pronto, já abri o teu Storage com **${docs.length} ficheiro(s)** registado(s) em \`storage/index.json\`:\n\n${topLines}`;
+            speechText = `Pronto, já abri no painel os teus ${docs.length} documentos guardados.`;
+          }
+        } else if (storageCmd.type === 'save_current_document') {
+          const latestMsgDoc = [...messagesRef.current]
+            .reverse()
+            .find((m) => m.generatedDocument)?.generatedDocument;
+          const docToSave = previewGeneratedDocumentRef.current || latestMsgDoc || null;
+          if (!docToSave) {
+            replyText = 'Não há nenhum documento ou apresentação ativa para guardar neste momento. Pede-me primeiro para criar um PDF, Slide, Word ou Excel.';
+            speechText = 'Não há nenhum documento ativo para guardar agora.';
+          } else {
+            try {
+              const artifact = await generateDocumentBinaryArtifact(docToSave);
+              const savedEntry = await saveGeneratedDocumentToStorage({
+                blueprint: docToSave,
+                binaryBlob: artifact.blob,
+                extraImages: artifact.generatedImages,
+              });
+              const updatedDoc: AdaptiveDocumentBlueprint = {
+                ...docToSave,
+                savedStoragePath: savedEntry.caminho,
+                savedFileName: savedEntry.nome,
+              };
+              setPreviewGeneratedDocument(updatedDoc);
+              previewGeneratedDocumentRef.current = updatedDoc;
+              replyText = `Documento guardado com sucesso em **\`${savedEntry.caminho}\`** e registado em \`storage/index.json\`.`;
+              speechText = `Pronto, guardei ${docToSave.title} no Storage.`;
+              showToast(`Guardado: ${savedEntry.nome}`);
+            } catch (err) {
+              const errMsg = err instanceof Error ? err.message : 'Erro desconhecido';
+              replyText = `Não consegui guardar o documento no Storage: ${errMsg}`;
+              speechText = 'Ocorreu um erro ao guardar o documento.';
+            }
+          }
+        } else if (storageCmd.type === 'delete_last_document') {
+          const res = await deleteStorageDocument({ deleteLast: true });
+          if (!res.deleted) {
+            replyText = 'Não encontrei nenhum documento guardado no Storage para apagar.';
+            speechText = 'Não encontrei nenhum documento guardado para apagar.';
+          } else {
+            if (
+              previewGeneratedDocumentRef.current?.id === res.deleted.id ||
+              previewGeneratedDocumentRef.current?.savedStoragePath === res.deleted.caminho
+            ) {
+              setPreviewGeneratedDocument(null);
+            }
+            replyText = `Apaguei o último ficheiro guardado: **${res.deleted.nome}** (\`${res.deleted.caminho}\`). Restam ${res.remaining.length} item(ns) no índice.`;
+            speechText = `Apaguei o último documento: ${res.deleted.titulo}.`;
+            showToast(`Apagado: ${res.deleted.nome}`);
+          }
+        } else if (storageCmd.type === 'open_document') {
+          const entry = await findStorageDocument({
+            recent: storageCmd.recent,
+            dateFilter: storageCmd.dateFilter,
+            format: storageCmd.format,
+            query: storageCmd.query,
+          });
+          if (!entry) {
+            await openPanel('storage://list');
+            replyText =
+              storageCmd.dateFilter === 'yesterday'
+                ? 'Não encontrei nenhum documento de ontem no Storage. Abri a lista completa no painel.'
+                : storageCmd.format === 'slides'
+                ? 'Não encontrei nenhuma apresentação em Slides guardada no Storage.'
+                : 'Não encontrei nenhum documento guardado no Storage ainda.';
+            speechText = replyText;
+          } else if (entry.blueprint) {
+            const enrichedDoc: AdaptiveDocumentBlueprint = {
+              ...entry.blueprint,
+              savedStoragePath: entry.caminho,
+              savedFileName: entry.nome,
+            };
+            const openRes = await openPanel(enrichedDoc);
+            if (openRes.ok) {
+              replyText = `Pronto, já abri no painel **${entry.titulo}** (\`${entry.caminho}\`).`;
+              speechText = `Pronto, já abri no painel ${entry.titulo}.`;
+            } else {
+              replyText = `Encontrei **${entry.nome}**, mas o painel falhou ao abrir: ${openRes.error}`;
+              speechText = 'Encontrei o documento, mas falhou ao abrir no painel.';
+            }
+          } else {
+            await openPanel('storage://list');
+            replyText = `Encontrei **${entry.nome}** (\`${entry.caminho}\`). Abri a pasta no painel para descarregar.`;
+            speechText = `Encontrei ${entry.titulo} e abri o Storage no painel.`;
+          }
+        }
+
+        const stSaraMsg: ChatMessage = {
+          id: `sara_st_${Date.now()}`,
+          sender: 'sara',
+          text: replyText,
+          timestamp: stNowTime,
+          mode: 'document',
+          engineLabel: 'ESTÚDIO SARA · Storage v4.0',
+          voiceDelivered: true,
+        };
+        setMessages((prev) => [...prev, stSaraMsg]);
+        if (effectiveStorageUid) {
+          salvarMensagemChatFirebase(stSaraMsg, currentProject.id, effectiveStorageUid);
+        }
+        speakAsSara(speechText, voiceEnabledRef.current, { level: 'short', forceSpeak: true });
+        return;
+      }
+
       const docReq = !image ? parseDocumentRequest(trimmed) : null;
       if (docReq) {
         const docNowTime = new Date().toLocaleTimeString('pt-PT', {
@@ -7295,7 +7533,7 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
         setLiveBuild({
           isBuilding: true,
           phase: 'thinking',
-          currentStepLabel: `A analisar conteúdo e desenhar ${formatNamePt} adaptativo...`,
+          currentStepLabel: `A verificar motores e desenhar ${formatNamePt} SARA v4.0...`,
           elapsedSeconds: 0,
           steps: [],
           createdFiles: [],
@@ -7303,6 +7541,12 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
         });
 
         try {
+          const depStatus = await checkDocumentDependencies();
+          if (!depStatus.ok) {
+            throw new Error('Motores de geração indisponíveis.');
+          }
+          addConsoleLog('info', `Motor de documentos ativo: ${depStatus.activeEngine}`);
+
           let siteContext = docReq.fromCurrentSite
             ? extractCurrentSiteContent(iframeRef, currentProject.files, currentProject.name)
             : null;
@@ -7327,32 +7571,63 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
             userName: session?.callName || session?.fullName || 'Utilizador',
           });
 
-          setPreviewGeneratedImage(null);
-          setPreviewGeneratedDocument(blueprint);
+          const enrichedBlueprint: AdaptiveDocumentBlueprint = {
+            ...blueprint,
+            engineUsed: depStatus.activeEngine,
+          };
+
+          // Fluxo obrigatório SARA v4.0: 1) Gerar binário -> 2) Guardar em storage/ + index.json -> 3) openPanel()
+          const artifact = await generateDocumentBinaryArtifact(enrichedBlueprint);
+          if (!artifact?.blob || artifact.blob.size <= 0) {
+            throw new Error('O ficheiro gerado ficou vazio.');
+          }
+
+          const savedEntry = await saveGeneratedDocumentToStorage({
+            blueprint: enrichedBlueprint,
+            binaryBlob: artifact.blob,
+            extraImages: artifact.generatedImages,
+          });
+
+          const finalBlueprint: AdaptiveDocumentBlueprint = {
+            ...enrichedBlueprint,
+            savedStoragePath: savedEntry.caminho,
+            savedFileName: savedEntry.nome,
+          };
+
+          const panelOutcome = await openPanel(finalBlueprint);
+          if (!panelOutcome.ok) {
+            throw new Error(panelOutcome.error || 'Falha ao abrir o documento no painel.');
+          }
 
           const countDetail =
-            blueprint.format === 'slides'
-              ? `${blueprint.slides.length} slide(s)`
-              : blueprint.format === 'excel'
-              ? `${blueprint.sheets.length} folha(s)`
-              : `${blueprint.estimatedPages || 1} página(s)`;
+            finalBlueprint.format === 'slides'
+              ? `${finalBlueprint.slides.length} slide(s)`
+              : finalBlueprint.format === 'excel'
+              ? `${finalBlueprint.sheets.length} folha(s)`
+              : `${artifact.pageCount || finalBlueprint.estimatedPages || 1} página(s)`;
+
+          const passedChecks = finalBlueprint.qualityAudit?.checks?.filter((c) => c.ok).length || 0;
+          const totalChecks = finalBlueprint.qualityAudit?.checks?.length || 0;
 
           const saraDocMsg: ChatMessage = {
             id: `sara_doc_${Date.now()}`,
             sender: 'sara',
-            text: `Criei ${
-              blueprint.format === 'slides'
-                ? 'a tua apresentação'
-                : blueprint.format === 'excel'
-                ? 'a tua planilha Excel'
-                : blueprint.format === 'word'
-                ? 'o teu documento Word'
-                : 'o teu PDF'
-            } **"${blueprint.title}"** (${countDetail}).\n\n${blueprint.thinkingSummary}`,
+            text:
+              `Pronto, já abri no painel ${
+                finalBlueprint.format === 'slides'
+                  ? 'a tua apresentação'
+                  : finalBlueprint.format === 'excel'
+                  ? 'a tua planilha Excel'
+                  : finalBlueprint.format === 'word'
+                  ? 'o teu documento Word'
+                  : 'o teu PDF profissional'
+              } **"${finalBlueprint.title}"** (${countDetail}).\n\n` +
+              `${finalBlueprint.thinkingSummary}\n` +
+              `Guardado em: \`${savedEntry.caminho}\` · Auditoria de Qualidade: **${passedChecks}/${totalChecks}**`,
             timestamp: docNowTime,
             mode: 'document',
-            generatedDocument: blueprint,
-            engineLabel: 'ESTÚDIO SARA · Documentos',
+            generatedDocument: finalBlueprint,
+            engineLabel: 'ESTÚDIO SARA v4.0 · Documentos',
             voiceDelivered: true,
           };
 
@@ -7362,10 +7637,28 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
           }
           addConsoleLog(
             'success',
-            `Documento ${blueprint.format.toUpperCase()} gerado (${countDetail}): ${blueprint.title}`
+            `Documento ${finalBlueprint.format.toUpperCase()} guardado em ${savedEntry.caminho} (${countDetail}) e aberto no painel.`
           );
           speakAsSara(
-            `Preparei ${formatNamePt} com ${countDetail} adaptado ao teu tema. Já está pronto para ver no Preview e descarregar.`,
+            `Pronto, já abri no painel ${formatNamePt} com ${countDetail} e guardei no Storage.`,
+            voiceEnabledRef.current,
+            { level: 'short', forceSpeak: true }
+          );
+        } catch (err) {
+          const realErr = err instanceof Error ? err.message : 'Erro desconhecido ao gerar documento.';
+          addConsoleLog('error', `Erro ao criar/abrir documento: ${realErr}`);
+          const errDocMsg: ChatMessage = {
+            id: `sara_doc_err_${Date.now()}`,
+            sender: 'sara',
+            text: `Ocorreu um erro real ao criar ou abrir ${formatNamePt}: **${realErr}**. Não abri um ficheiro incompleto no painel.`,
+            timestamp: docNowTime,
+            mode: 'document',
+            engineLabel: 'ESTÚDIO SARA v4.0 · Erro',
+            voiceDelivered: true,
+          };
+          setMessages((prev) => [...prev, errDocMsg]);
+          speakAsSara(
+            `Ocorreu um erro ao preparar o documento: ${realErr}`,
             voiceEnabledRef.current,
             { level: 'short', forceSpeak: true }
           );
@@ -8588,6 +8881,19 @@ Pedido do utilizador: ${activePrompt}`
         });
       }
 
+      const studioSpeechSession =
+        isPureChatRequest &&
+        !isPlatformOnly &&
+        voiceEnabledRef.current &&
+        !isSaraSilencedRef.current &&
+        !isCallModeRef.current
+          ? createStreamingSpeechSession(true, {
+              isQuestionReply: true,
+              enableThinkingFiller: true,
+            })
+          : null;
+      let studioStreamedSentences = 0;
+
       try {
         const result = await runSaraStream({
           prompt: streamPrompt,
@@ -8602,6 +8908,12 @@ Pedido do utilizador: ${activePrompt}`
           screenContext,
           userIdentity,
           callbacks: {
+            onSpeakSentence: (sentence) => {
+              if (studioSpeechSession && sentence) {
+                studioStreamedSentences += 1;
+                studioSpeechSession.pushSentence(sentence);
+              }
+            },
             onMeta: (meta, modelUsed) => {
               if (meta.mode === 'conversation') {
                 setLiveBuild((prev) => ({
@@ -8774,11 +9086,15 @@ Pedido do utilizador: ${activePrompt}`
         // REGRA: O que a Sara responde em voz (conversa pura sem código) fala PRIMEIRO e só depois executa ações da plataforma!
         if (isPlatformOnly || isPureChatRequest || (!result.updateFiles && (isVoice || result.mode === 'conversation'))) {
           const spokenOnly = result.voiceSummary || result.reply || `Pronto${callerVoc}.`;
-          speakAsSara(spokenOnly, voiceEnabledRef.current, {
-            level: 'medium',
-            isQuestionReply: true,
-            forceSpeak: true,
-          });
+          if (studioSpeechSession) {
+            studioSpeechSession.finish(studioStreamedSentences === 0 ? spokenOnly : undefined);
+          } else {
+            speakAsSara(spokenOnly, voiceEnabledRef.current, {
+              level: 'medium',
+              isQuestionReply: true,
+              forceSpeak: true,
+            });
+          }
           if (result.actions && result.actions.length > 0) {
             await executeSaraActions(result.actions);
           }
@@ -8853,6 +9169,7 @@ Pedido do utilizador: ${activePrompt}`
           allowInfraMention: isOwner && /\b(firebase|pastas|estrutura)\b/i.test(trimmed),
         });
       } catch (err: any) {
+        studioSpeechSession?.abort();
         setIsThinking(false);
         setLiveBuild({
           isBuilding: false,
@@ -8925,6 +9242,7 @@ Pedido do utilizador: ${activePrompt}`
       commitFilesCalmly,
       executeConfirmedAction,
       cancelConfirmedAction,
+      openPanel,
     ]
   );
 
@@ -8987,6 +9305,22 @@ Pedido do utilizador: ${activePrompt}`
 
       if (!voiceRecon.unintelligible) {
         pushRecentUtterance(cleanTranscript);
+      }
+
+      if (
+        parseStorageVoiceIntent(cleanTranscript) ||
+        parseDocumentRequest(cleanTranscript)
+      ) {
+        lastVoiceDispatchRef.current = { norm: normVoice, ts: nowTs };
+        voiceDispatchInFlightRef.current = true;
+        setIsVoiceProcessing(true);
+        Promise.resolve(
+          handleSendMessageRef.current?.(cleanTranscript, undefined, undefined, 'voice')
+        ).finally(() => {
+          voiceDispatchInFlightRef.current = false;
+          setIsVoiceProcessing(false);
+        });
+        return;
       }
 
       const cmd = parseVoiceCommand(cleanTranscript, voiceContextRef.current);
@@ -9746,12 +10080,9 @@ Pedido do utilizador: ${activePrompt}`
               showToast('Foto de perfil atualizada!');
             }}
             onOpenGeneratedDocumentPreview={(doc) => {
-              setPreviewGeneratedImage(null);
-              setPreviewGeneratedDocument(doc);
-              if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-                setMobileTab('preview');
-              }
+              void openPanel(doc);
             }}
+            onOpenStorageList={() => setShowStorageDocsDrawer(true)}
             activeContract={activeContract}
             activeAgentsTelemetry={activeAgentsTelemetry}
             onApproveContractV2={(autoAll) => void handleApproveContractV2(autoAll)}
@@ -9793,6 +10124,7 @@ Pedido do utilizador: ${activePrompt}`
             onCloseGeneratedImage={() => setPreviewGeneratedImage(null)}
             generatedDocument={previewGeneratedDocument}
             onCloseGeneratedDocument={() => setPreviewGeneratedDocument(null)}
+            onOpenStorageList={() => setShowStorageDocsDrawer(true)}
             onSelectGeneratedImageStyle={(msgId, prompt, style) => {
               void runBuilderImageGeneration(prompt, {
                 targetMessageId: msgId,
@@ -9915,6 +10247,14 @@ Pedido do utilizador: ${activePrompt}`
         onNotify={(msg) => {
           addConsoleLog('success', msg);
           showToast(msg);
+        }}
+      />
+
+      <StorageDocumentsDrawer
+        open={showStorageDocsDrawer}
+        onClose={() => setShowStorageDocsDrawer(false)}
+        onOpenDocumentInPanel={(doc) => {
+          void openPanel(doc);
         }}
       />
 

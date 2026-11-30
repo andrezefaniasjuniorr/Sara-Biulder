@@ -4537,6 +4537,444 @@ export function speakAsSaraAndWait(
   });
 }
 
+const STREAM_ABBREVIATIONS = new Set([
+  'sr',
+  'sra',
+  'dr',
+  'dra',
+  'prof',
+  'eng',
+  'ex',
+  'obs',
+  'etc',
+  'art',
+  'fig',
+  'cap',
+  'vol',
+  'pag',
+  'pág',
+  'tel',
+  'approx',
+  'aprox',
+]);
+
+/**
+ * Extrai apenas frases completas terminadas em . ! ? (nunca palavra a palavra)
+ * para manter entonação fluida e natural durante streaming da IA.
+ */
+export function extractReadySentences(
+  fullText: string,
+  startIndex = 0,
+  flushRemainder = false
+): { sentences: string[]; nextIndex: number } {
+  const source = String(fullText || '');
+  if (!source || startIndex >= source.length) {
+    return { sentences: [], nextIndex: startIndex };
+  }
+
+  const sentences: string[] = [];
+  let cursor = startIndex;
+
+  for (let i = startIndex; i < source.length; i++) {
+    const ch = source[i];
+    const nextCh = source[i + 1] ?? '';
+    const prevCh = source[i - 1] ?? '';
+
+    const isEndPunc = ch === '.' || ch === '!' || ch === '?';
+    if (!isEndPunc) {
+      // Só divide numa vírgula/ponto-e-vírgula se uma única frase passar 240 caracteres sem ponto final
+      if ((ch === ';' || ch === ',') && i - cursor > 235 && /\s/.test(nextCh)) {
+        const longSeg = source.slice(cursor, i + 1).trim();
+        if (longSeg.length >= 16) {
+          sentences.push(longSeg);
+          cursor = i + 1;
+        }
+      }
+      continue;
+    }
+
+    // Evita quebrar decimais (ex: 3.5, v4.0) ou reticências incompletas ("..")
+    if (ch === '.' && (/\d/.test(prevCh) && /\d/.test(nextCh))) {
+      continue;
+    }
+    if (ch === '.' && nextCh === '.') {
+      continue;
+    }
+
+    const followedByBoundary = !nextCh || /[\s\n\r"'”’)\]]/.test(nextCh);
+    if (!followedByBoundary) continue;
+
+    // Para '.', aguarda próximo caractere se estiver no fim do buffer (evita cortar 3.5 ou ... a meio do chunk); '!' e '?' são imediatos
+    if (!nextCh && !flushRemainder && ch === '.') {
+      continue;
+    }
+
+    // Evita quebrar abreviaturas comuns (Sr., Dr., Ex., etc.)
+    if (ch === '.') {
+      const beforeDot = source.slice(cursor, i);
+      const wordMatch = beforeDot.match(/([a-zA-ZÀ-ÿ0-9]+)$/);
+      const lastWord = wordMatch?.[1]?.toLowerCase() || '';
+      if (lastWord && (STREAM_ABBREVIATIONS.has(lastWord) || (lastWord.length === 1 && /[a-z]/i.test(lastWord)))) {
+        continue;
+      }
+    }
+
+    const candidate = source.slice(cursor, i + 1).trim();
+    if (candidate.length >= 4 && /[a-zA-ZÀ-ÿ0-9]/.test(candidate)) {
+      sentences.push(candidate);
+      cursor = i + 1;
+    }
+  }
+
+  if (flushRemainder && cursor < source.length) {
+    const tail = source.slice(cursor).trim();
+    if (tail && /[a-zA-ZÀ-ÿ0-9]/.test(tail)) {
+      sentences.push(/[.!?]$/.test(tail) ? tail : `${tail}.`);
+      cursor = source.length;
+    }
+  }
+
+  return { sentences, nextIndex: cursor };
+}
+
+export interface StreamingSpeechOptions {
+  allowInfraMention?: boolean;
+  isQuestionReply?: boolean;
+  enableThinkingFiller?: boolean;
+  firstSoundDelayMs?: number;
+  gapFillerDelayMs?: number;
+  onFinished?: () => void;
+}
+
+export interface StreamingSpeechSession {
+  pushSentence: (sentence: string) => void;
+  finish: (fallbackRemainingText?: string) => void;
+  abort: () => void;
+  hasStartedRealSpeech: () => boolean;
+}
+
+const NATURAL_THINKING_FILLERS = ['Hmm...', 'Vejamos...', 'Ora bem...', 'Pois bem...'];
+const NATURAL_GAP_CONNECTORS = ['Hmm...', 'Continuando...', 'Ora veja...', 'Além disso...'];
+
+/**
+ * Sessão de fala contínua por fila de frases (Frase 1 a falar, Frase 2 a preparar, Frase 3 a gerar).
+ * Começa a falar na primeira frase completa sem esperar o fim da IA e sem pausas robóticas.
+ */
+export function createStreamingSpeechSession(
+  enabled: boolean,
+  options?: StreamingSpeechOptions
+): StreamingSpeechSession {
+  const opts = options || {};
+
+  if (
+    !enabled ||
+    saraSilenciada ||
+    saraModoChamada ||
+    typeof window === 'undefined' ||
+    !('speechSynthesis' in window)
+  ) {
+    return {
+      pushSentence: () => {},
+      finish: () => {
+        opts.onFinished?.();
+      },
+      abort: () => {},
+      hasStartedRealSpeech: () => false,
+    };
+  }
+
+  if (restartAfterSpeechTimer) {
+    clearTimeout(restartAfterSpeechTimer);
+    restartAfterSpeechTimer = null;
+  }
+
+  const mySeq = ++currentSpeechSeq;
+  queuedSpeeches.length = 0;
+
+  let aborted = false;
+  let streamEnded = false;
+  let finalized = false;
+  let realSentenceCount = 0;
+  let synthStarted = false;
+  let activeInSynth = 0;
+  let fillersSpoken = 0;
+  let lastSentenceNorm = '';
+
+  const preparedQueue: Array<{ text: string; utterance: SpeechSynthesisUtterance; isFiller: boolean }> = [];
+  let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
+  let firstSoundTimer: ReturnType<typeof setTimeout> | null = null;
+  let gapFillerTimer: ReturnType<typeof setTimeout> | null = null;
+  const activeTimers = new Set<ReturnType<typeof setTimeout>>();
+
+  const clearGapTimers = () => {
+    if (firstSoundTimer) {
+      clearTimeout(firstSoundTimer);
+      firstSoundTimer = null;
+    }
+    if (gapFillerTimer) {
+      clearTimeout(gapFillerTimer);
+      gapFillerTimer = null;
+    }
+  };
+
+  const ensureSpeechModeLocked = () => {
+    if (!synthStarted) {
+      synthStarted = true;
+      pauseRecognitionForTtsFn?.();
+      clearActiveVoiceBufferFn?.();
+      saraEstaAFalar = true;
+      bargeInAckActive = false;
+      bargeInAckNormalized = '';
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+      keepAliveTimer = setInterval(() => {
+        if (mySeq !== currentSpeechSeq || aborted || finalized) {
+          if (keepAliveTimer) {
+            clearInterval(keepAliveTimer);
+            keepAliveTimer = null;
+          }
+          return;
+        }
+        try {
+          if (window.speechSynthesis.paused) {
+            window.speechSynthesis.resume();
+          }
+        } catch {
+          // ignore
+        }
+      }, 1500);
+    }
+  };
+
+  const finalizeSession = () => {
+    if (finalized) return;
+    finalized = true;
+    clearGapTimers();
+    if (keepAliveTimer) {
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = null;
+    }
+    activeTimers.forEach((t) => clearTimeout(t));
+    activeTimers.clear();
+    preparedQueue.length = 0;
+    clearActiveVoiceBufferFn?.();
+
+    if (mySeq === currentSpeechSeq && !aborted) {
+      speakingStateListener?.(false);
+      lastSaraSpeechEndedAt = Date.now();
+      saraEstaAFalar = false;
+      currentUtteranceNormalized = '';
+      if (synthStarted) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // ignore
+        }
+        if (micShouldBeActive && resumeMicFn) {
+          if (restartAfterSpeechTimer) clearTimeout(restartAfterSpeechTimer);
+          restartAfterSpeechTimer = setTimeout(() => {
+            restartAfterSpeechTimer = null;
+            if (micShouldBeActive && !saraEstaAFalar) {
+              resumeMicFn?.();
+            }
+          }, POST_TTS_SILENCE_COOLDOWN_MS);
+        }
+      }
+    }
+    opts.onFinished?.();
+  };
+
+  const buildUtterance = (cleanText: string): SpeechSynthesisUtterance => {
+    const period = getTimePeriod();
+    const voice = pickBestFemalePortugueseVoice();
+    const hasExcitement = cleanText.includes('!');
+    const hasQuestion = cleanText.includes('?');
+    const utterance = new SpeechSynthesisUtterance(cleanText);
+    utterance.lang = 'pt-PT';
+    utterance.rate =
+      period === 'night'
+        ? Math.max(0.85, customBaseRate - 0.03)
+        : hasExcitement
+        ? Math.min(1.38, customBaseRate + 0.03)
+        : customBaseRate;
+    utterance.pitch =
+      (period === 'night' ? 1.0 : period === 'morning' ? 1.06 : 1.04) +
+      (hasExcitement ? 0.04 : hasQuestion ? 0.03 : 0);
+    utterance.volume = period === 'night' ? 0.88 : 1.0;
+    if (voice) {
+      utterance.voice = voice;
+      utterance.lang = voice.lang;
+    }
+    return utterance;
+  };
+
+  const scheduleGapFillerIfNeeded = () => {
+    if (
+      aborted ||
+      finalized ||
+      streamEnded ||
+      mySeq !== currentSpeechSeq ||
+      opts.enableThinkingFiller === false ||
+      fillersSpoken >= 2 ||
+      activeInSynth > 0 ||
+      preparedQueue.length > 0
+    ) {
+      return;
+    }
+    if (gapFillerTimer) clearTimeout(gapFillerTimer);
+    gapFillerTimer = setTimeout(() => {
+      gapFillerTimer = null;
+      if (
+        aborted ||
+        finalized ||
+        streamEnded ||
+        mySeq !== currentSpeechSeq ||
+        activeInSynth > 0 ||
+        preparedQueue.length > 0 ||
+        fillersSpoken >= 2
+      ) {
+        return;
+      }
+      const phrase = NATURAL_GAP_CONNECTORS[fillersSpoken % NATURAL_GAP_CONNECTORS.length];
+      fillersSpoken += 1;
+      enqueuePrepared(phrase, true);
+    }, opts.gapFillerDelayMs ?? 650);
+  };
+
+  const pumpQueue = () => {
+    if (aborted || finalized || mySeq !== currentSpeechSeq) return;
+
+    // Mantém até 2 frases no pipeline nativo (Frase 1 a falar + Frase 2 já preparada sem pausa)
+    while (activeInSynth < 2 && preparedQueue.length > 0) {
+      const item = preparedQueue.shift()!;
+      ensureSpeechModeLocked();
+      activeInSynth += 1;
+      let itemDone = false;
+
+      const safetyMs = Math.min(26000, Math.max(3200, item.text.length * 105));
+      let safetyTimer: ReturnType<typeof setTimeout>;
+
+      const finishItem = () => {
+        if (itemDone) return;
+        itemDone = true;
+        clearTimeout(safetyTimer);
+        activeTimers.delete(safetyTimer);
+        activeInSynth = Math.max(0, activeInSynth - 1);
+
+        if (aborted || finalized || mySeq !== currentSpeechSeq) return;
+
+        if (preparedQueue.length > 0) {
+          pumpQueue();
+        } else if (activeInSynth === 0) {
+          if (streamEnded) {
+            finalizeSession();
+          } else {
+            scheduleGapFillerIfNeeded();
+          }
+        }
+      };
+
+      safetyTimer = setTimeout(finishItem, safetyMs);
+      activeTimers.add(safetyTimer);
+
+      item.utterance.onstart = () => {
+        if (aborted || finalized || mySeq !== currentSpeechSeq) return;
+        saraEstaAFalar = true;
+        currentUtteranceNormalized = normalizeForRepeatCheck(item.text);
+        recordSpokenEcho(item.text);
+        speakingStateListener?.(true);
+      };
+      item.utterance.onend = finishItem;
+      item.utterance.onerror = finishItem;
+
+      try {
+        window.speechSynthesis.speak(item.utterance);
+      } catch {
+        finishItem();
+      }
+    }
+  };
+
+  const enqueuePrepared = (cleanText: string, isFiller: boolean) => {
+    if (aborted || finalized || mySeq !== currentSpeechSeq || !cleanText) return;
+    const utterance = buildUtterance(cleanText);
+    preparedQueue.push({ text: cleanText, utterance, isFiller });
+    pumpQueue();
+  };
+
+  // Regra 5: o primeiro som deve sair em < 1.5s mesmo se a IA estiver a demorar no primeiro chunk
+  if (opts.enableThinkingFiller !== false) {
+    firstSoundTimer = setTimeout(() => {
+      firstSoundTimer = null;
+      if (aborted || finalized || streamEnded || mySeq !== currentSpeechSeq || realSentenceCount > 0) {
+        return;
+      }
+      const filler = NATURAL_THINKING_FILLERS[0];
+      fillersSpoken += 1;
+      enqueuePrepared(filler, true);
+    }, opts.firstSoundDelayMs ?? 1050);
+  }
+
+  return {
+    pushSentence: (rawSentence: string) => {
+      if (aborted || finalized || mySeq !== currentSpeechSeq) return;
+      const clean = resumirParaVoz(rawSentence, 'full', {
+        allowInfraMention: opts.allowInfraMention,
+      });
+      if (!clean) return;
+      const norm = normalizeForRepeatCheck(clean);
+      if (norm && norm === lastSentenceNorm) return;
+      lastSentenceNorm = norm;
+
+      realSentenceCount += 1;
+      clearGapTimers();
+      enqueuePrepared(clean, false);
+    },
+
+    finish: (fallbackRemainingText?: string) => {
+      if (aborted || finalized || mySeq !== currentSpeechSeq) return;
+      clearGapTimers();
+      if (realSentenceCount === 0 && fallbackRemainingText) {
+        const extracted = extractReadySentences(fallbackRemainingText, 0, true);
+        for (const s of extracted.sentences) {
+          const clean = resumirParaVoz(s, 'full', {
+            allowInfraMention: opts.allowInfraMention,
+          });
+          if (clean) {
+            realSentenceCount += 1;
+            enqueuePrepared(clean, false);
+          }
+        }
+      }
+      streamEnded = true;
+      if (activeInSynth === 0 && preparedQueue.length === 0) {
+        finalizeSession();
+      }
+    },
+
+    abort: () => {
+      if (aborted || finalized) return;
+      aborted = true;
+      clearGapTimers();
+      if (keepAliveTimer) {
+        clearInterval(keepAliveTimer);
+        keepAliveTimer = null;
+      }
+      activeTimers.forEach((t) => clearTimeout(t));
+      activeTimers.clear();
+      preparedQueue.length = 0;
+      if (mySeq === currentSpeechSeq && synthStarted) {
+        stopSaraSpeech();
+      }
+    },
+
+    hasStartedRealSpeech: () => realSentenceCount > 0,
+  };
+}
+
 export function getSpokenBuildRecap(
   projectName?: string,
   filesCount = 0,

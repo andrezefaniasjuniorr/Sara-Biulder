@@ -26,6 +26,7 @@ import {
   Code2,
   Volume2,
   VolumeX,
+  FolderOpen,
 } from 'lucide-react';
 import type {
   AdaptiveDocumentBlueprint,
@@ -104,6 +105,7 @@ interface SaraChatPanelProps {
   ) => void;
   onUseGeneratedImageAsProfile?: (imageUrl: string) => Promise<void> | void;
   onOpenGeneratedDocumentPreview?: (doc: AdaptiveDocumentBlueprint) => void;
+  onOpenStorageList?: () => void;
   activeContract?: BuilderProjectContract | null;
   activeAgentsTelemetry?: BuilderAgentTelemetry[];
   onApproveContractV2?: (autoAllParts: boolean) => void;
@@ -245,6 +247,7 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
   onTopQualityGeneratedImage,
   onUseGeneratedImageAsProfile,
   onOpenGeneratedDocumentPreview,
+  onOpenStorageList,
   activeContract = null,
   activeAgentsTelemetry = [],
   onApproveContractV2,
@@ -542,6 +545,18 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
             {copiedCode ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
             <span className="hidden sm:inline">{copiedCode ? 'Copiado' : 'Copiar'}</span>
           </button>
+
+          {onOpenStorageList && (
+            <button
+              type="button"
+              onClick={onOpenStorageList}
+              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#0A0A0F] border border-cyan-500/35 text-cyan-200 hover:bg-cyan-500/15 hover:text-white transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              title="Abrir Storage de Documentos e Slides"
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-cyan-300" />
+              <span className="hidden xl:inline">Documentos</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -1023,6 +1038,7 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
                       <GeneratedDocumentCard
                         doc={msg.generatedDocument}
                         onOpenPreview={onOpenGeneratedDocumentPreview}
+                        onOpenStorageList={onOpenStorageList}
                       />
                     )}
                   </div>

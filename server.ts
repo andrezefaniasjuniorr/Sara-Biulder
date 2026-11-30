@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { ThinkingLevel } from '@google/genai';
 import {
+  FAST_VOICE_MODEL_CHAIN,
   MODEL_PRIORITY_CHAIN,
   SARA_JARVIS_STREAM_PROTOCOL,
   SARA_STREAM_PROTOCOL,
@@ -24,6 +25,7 @@ import {
   runMissionPlan,
   runSaraConversation,
   searchYouTubeTrackNode,
+  streamSaraConversation,
   withTimeout,
 } from './api/_saraCore.js';
 import { runBuilderV2Stage } from './api/_builderV2.js';
@@ -45,6 +47,14 @@ import {
   reverseGeocodeMozambique,
   searchPlacesMozambique,
 } from './api/_openMapMz.js';
+import {
+  deleteFromDiskStorage,
+  ensureStorageStructure,
+  inspectDocumentDependencies,
+  readStorageIndex,
+  resolveSafeStorageFile,
+  saveToDiskStorage,
+} from './api/_docStorage.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -186,6 +196,35 @@ async function startServer() {
       const headerKey = req.headers['x-gemini-api-key'];
       const customKey = typeof headerKey === 'string' ? headerKey : undefined;
       const ai = getGeminiClient(customKey);
+
+      if (req.body?.stream === true && req.body?.kickoff !== true) {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.flushHeaders?.();
+        const sendEvent = (payload: Record<string, any>) => {
+          res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        };
+        try {
+          const { modelUsed } = await streamSaraConversation(
+            ai,
+            req.body,
+            (text: string, model: string) => sendEvent({ type: 'chunk', text, model }),
+            (model: string) => sendEvent({ type: 'status', model })
+          );
+          sendEvent({ type: 'done', model: modelUsed });
+        } catch (err: any) {
+          sendEvent({
+            type: 'error',
+            retryable: true,
+            error: formatFriendlyAiError(err, Boolean(req.body?.userIdentity?.isOwner)),
+          });
+        } finally {
+          res.end();
+        }
+        return;
+      }
+
       const result = await runSaraConversation(ai, req.body);
       res.json(result);
     } catch (err: any) {
@@ -243,7 +282,8 @@ async function startServer() {
       let streamed = false;
       let lastError: any = null;
 
-      for (const model of MODEL_PRIORITY_CHAIN) {
+      const chain = preparedBody?.documentAttachment ? MODEL_PRIORITY_CHAIN : FAST_VOICE_MODEL_CHAIN;
+      for (const model of chain) {
         const streamStart = Date.now();
         try {
           sendEvent({ type: 'status', model });
@@ -503,6 +543,57 @@ async function startServer() {
 
   app.get('/api/keepalive', (_req, res) => {
     return res.status(200).json({ ok: true, ts: Date.now() });
+  });
+
+  // Endpoints SARA v4.0 — Verificação de Dependências & Storage Organizado (storage/docs, slides, images, uploads, index.json)
+  ensureStorageStructure();
+
+  app.get('/api/documents/dependencies', async (req, res) => {
+    try {
+      const force = req.query?.refresh === '1';
+      const status = await inspectDocumentDependencies(force);
+      return res.json(status);
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Erro ao verificar dependências.' });
+    }
+  });
+
+  app.get('/api/storage/index', (_req, res) => {
+    try {
+      const items = readStorageIndex();
+      return res.json({ ok: true, items });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, items: [], error: err?.message || 'Erro ao ler storage/index.json.' });
+    }
+  });
+
+  app.post('/api/storage/save', (req, res) => {
+    try {
+      const result = saveToDiskStorage(req.body || {});
+      return res.json({ ok: true, ...result });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Erro ao salvar no storage.' });
+    }
+  });
+
+  app.get('/api/storage/file', (req, res) => {
+    const caminho = String(req.query?.caminho || req.query?.path || '').trim();
+    const abs = resolveSafeStorageFile(caminho);
+    if (!abs) {
+      return res.status(404).json({ ok: false, error: 'Ficheiro não encontrado no storage.' });
+    }
+    return res.sendFile(abs);
+  });
+
+  app.delete('/api/storage/item', (req, res) => {
+    try {
+      const id = String(req.query?.id || req.body?.id || '').trim();
+      const deleteLast = req.query?.last === '1' || Boolean(req.body?.deleteLast);
+      const result = deleteFromDiskStorage({ id, deleteLast });
+      return res.json({ ok: true, ...result });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Erro ao apagar do storage.' });
+    }
   });
 
   app.get('/api/image/status', async (_req, res) => {

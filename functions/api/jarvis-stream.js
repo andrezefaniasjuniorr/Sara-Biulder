@@ -1,5 +1,6 @@
 import {
   CORS_HEADERS,
+  FAST_VOICE_MODEL_CHAIN,
   MODEL_PRIORITY_CHAIN,
   SARA_JARVIS_STREAM_PROTOCOL,
   buildJarvisEdgeContents,
@@ -60,7 +61,8 @@ export async function onRequestPost(context) {
       let lastError = null;
       const maxKeys = Math.min(apiKeys.length, 6);
 
-      for (const model of MODEL_PRIORITY_CHAIN) {
+      const chain = preparedBody?.documentAttachment ? MODEL_PRIORITY_CHAIN : FAST_VOICE_MODEL_CHAIN;
+      for (const model of chain) {
         let modelUnavailableGlobally = false;
 
         for (let kIdx = 0; kIdx < maxKeys; kIdx++) {

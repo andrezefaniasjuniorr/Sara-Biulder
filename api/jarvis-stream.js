@@ -1,5 +1,6 @@
 import { ThinkingLevel } from '@google/genai';
 import {
+  FAST_VOICE_MODEL_CHAIN,
   MODEL_PRIORITY_CHAIN,
   SARA_JARVIS_STREAM_PROTOCOL,
   buildJarvisEnvelopeParts,
@@ -55,7 +56,8 @@ export default async function handler(req, res) {
     let streamed = false;
     let lastError = null;
 
-    for (const model of MODEL_PRIORITY_CHAIN) {
+    const chain = preparedBody?.documentAttachment ? MODEL_PRIORITY_CHAIN : FAST_VOICE_MODEL_CHAIN;
+    for (const model of chain) {
       let modelUnavailableGlobally = false;
 
       for (let kIdx = 0; kIdx < maxClients; kIdx++) {

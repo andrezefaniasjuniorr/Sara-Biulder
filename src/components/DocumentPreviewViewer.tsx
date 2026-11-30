@@ -10,6 +10,9 @@ import {
   FileType2,
   Loader2,
   Sparkles,
+  MessageSquareText,
+  CheckCircle2,
+  FolderOpen,
 } from 'lucide-react';
 import type { AdaptiveDocumentBlueprint, DocumentBlock, DocumentSlideSpec } from '../types/builder';
 import {
@@ -18,12 +21,14 @@ import {
   exportDocumentToPowerPoint,
   exportDocumentToWord,
   renderChartToPngDataUrl,
+  renderDiagramToPngDataUrl,
   renderVisualBannerPngDataUrl,
 } from '../services/documentExporter';
 
 interface DocumentPreviewViewerProps {
   doc: AdaptiveDocumentBlueprint;
   onClose: () => void;
+  onOpenStorageList?: () => void;
 }
 
 function getColumnLetter(idx: number): string {
@@ -46,9 +51,30 @@ const SlideCanvasView: React.FC<{
     () => (slide.chart ? renderChartToPngDataUrl(slide.chart, p) : null),
     [slide.chart, p]
   );
+  const diagramUrl = useMemo(
+    () =>
+      slide.diagram || slide.layout === 'diagram_flow'
+        ? renderDiagramToPngDataUrl(
+            slide.diagram || {
+              kind: 'flowchart',
+              title: slide.title,
+              nodes: [
+                { badge: '01', title: 'Entrada', detail: 'Contexto inicial' },
+                { badge: '02', title: 'Execução', detail: 'Aplicação prática' },
+                { badge: '03', title: 'Resultado', detail: 'Valor gerado' },
+              ],
+            },
+            p
+          )
+        : null,
+    [slide.diagram, slide.layout, slide.title, p]
+  );
   const bannerUrl = useMemo(
     () =>
-      slide.layout === 'split_visual' || doc.themeCategory === 'school_presentation'
+      slide.layout === 'split_visual' ||
+      slide.layout === 'full_image_quote' ||
+      slide.layout === 'quote_highlight' ||
+      doc.themeCategory === 'school_presentation'
         ? renderVisualBannerPngDataUrl(
             slide.title,
             slide.visualCaption || slide.subtitle || '',
@@ -145,7 +171,44 @@ const SlideCanvasView: React.FC<{
       </div>
 
       <div className="flex-1 min-h-0 py-3 overflow-y-auto sara-scroll">
-        {chartUrl ? (
+        {slide.layout === 'big_number' || slide.bigNumber ? (
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-stretch h-full">
+            <div
+              className="sm:col-span-5 rounded-xl p-5 flex flex-col items-center justify-center text-white text-center"
+              style={{ backgroundColor: p.primary }}
+            >
+              <div className="text-4xl sm:text-5xl font-black">
+                {slide.bigNumber?.value || '90%'}
+              </div>
+              <div className="text-xs font-bold uppercase tracking-wider mt-2 opacity-90">
+                {slide.bigNumber?.label || 'Indicador Chave'}
+              </div>
+            </div>
+            <div
+              className="sm:col-span-7 rounded-xl p-5 flex items-center text-base sm:text-xl font-bold leading-snug"
+              style={{ backgroundColor: p.surface, color: p.secondary }}
+            >
+              {slide.bigNumber?.impactPhrase || slide.bodyText || slide.subtitle}
+            </div>
+          </div>
+        ) : diagramUrl ? (
+          <div className="flex flex-col items-center justify-center h-full">
+            <img
+              src={diagramUrl}
+              alt={slide.diagram?.title || slide.title}
+              className="w-full max-h-[260px] rounded-lg border border-slate-200 object-contain"
+            />
+          </div>
+        ) : (slide.layout === 'full_image_quote' || slide.layout === 'quote_highlight') && bannerUrl ? (
+          <div className="relative w-full h-full rounded-xl overflow-hidden flex items-center justify-center p-6 text-center text-white">
+            <img src={bannerUrl} alt={slide.title} className="absolute inset-0 w-full h-full object-cover" />
+            <div className="relative z-10 bg-slate-950/70 px-5 py-4 rounded-xl max-w-xl">
+              <p className="text-sm sm:text-base font-semibold">
+                {slide.bodyText || slide.callout || slide.bullets?.[0] || slide.subtitle}
+              </p>
+            </div>
+          </div>
+        ) : chartUrl ? (
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center h-full">
             <div className="md:col-span-7">
               <img
@@ -159,7 +222,7 @@ const SlideCanvasView: React.FC<{
                 className="md:col-span-5 p-3 rounded-lg space-y-1.5"
                 style={{ backgroundColor: p.surface }}
               >
-                {slide.bullets.map((b, i) => (
+                {slide.bullets.slice(0, 3).map((b, i) => (
                   <div key={i} className="text-xs leading-snug flex items-start gap-1.5">
                     <span style={{ color: p.primary }}>•</span>
                     <span>{b}</span>
@@ -367,6 +430,10 @@ const DocumentBlockView: React.FC<{
     () => (blk.type === 'chart' && blk.chart ? renderChartToPngDataUrl(blk.chart, p) : null),
     [blk, p]
   );
+  const diagramUrl = useMemo(
+    () => (blk.type === 'diagram' && blk.diagram ? renderDiagramToPngDataUrl(blk.diagram, p) : null),
+    [blk, p]
+  );
 
   if (blk.type === 'page_break') {
     return (
@@ -525,16 +592,33 @@ const DocumentBlockView: React.FC<{
   if (blk.type === 'chart' && chartUrl) {
     return (
       <div className="space-y-1.5">
-        {blk.title && (
-          <div className="text-sm font-bold" style={{ color: p.secondary }}>
-            {blk.title}
-          </div>
-        )}
         <img
           src={chartUrl}
           alt={blk.chart?.title || 'Gráfico'}
           className="w-full rounded-lg border border-slate-200 object-contain"
         />
+        {(blk.caption || blk.title) && (
+          <div className="text-[11px] italic text-center" style={{ color: p.mutedText }}>
+            {blk.caption || blk.title}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (blk.type === 'diagram' && diagramUrl) {
+    return (
+      <div className="space-y-1.5">
+        <img
+          src={diagramUrl}
+          alt={blk.diagram?.title || 'Diagrama Técnico'}
+          className="w-full rounded-lg border border-slate-200 object-contain"
+        />
+        {(blk.caption || blk.diagram?.caption || blk.title) && (
+          <div className="text-[11px] italic text-center" style={{ color: p.mutedText }}>
+            {blk.caption || blk.diagram?.caption || blk.title}
+          </div>
+        )}
       </div>
     );
   }
@@ -660,7 +744,11 @@ const DocumentBlockView: React.FC<{
   return null;
 };
 
-export const DocumentPreviewViewer: React.FC<DocumentPreviewViewerProps> = ({ doc, onClose }) => {
+export const DocumentPreviewViewer: React.FC<DocumentPreviewViewerProps> = ({
+  doc,
+  onClose,
+  onOpenStorageList,
+}) => {
   const [slideIdx, setSlideIdx] = useState(0);
   const [sheetIdx, setSheetIdx] = useState(0);
   const [downloading, setDownloading] = useState(false);
@@ -707,6 +795,14 @@ export const DocumentPreviewViewer: React.FC<DocumentPreviewViewerProps> = ({ do
   const activeSlide = slides[Math.min(slideIdx, Math.max(0, slides.length - 1))];
   const sheets = doc.sheets || [];
   const activeSheet = sheets[Math.min(sheetIdx, Math.max(0, sheets.length - 1))];
+  const passedChecks = doc.qualityAudit?.checks?.filter((c) => c.ok).length || 0;
+  const totalChecks = doc.qualityAudit?.checks?.length || 0;
+  const editorialFontCss =
+    doc.typography?.fontFamily === 'helvetica' || doc.typography?.fontFamily === 'calibri'
+      ? 'sans-serif'
+      : doc.typography?.fontFamily === 'courier'
+      ? 'monospace'
+      : '"Times New Roman", Times, Georgia, serif';
 
   return (
     <div className="absolute inset-0 bg-[#050812]/98 z-20 flex flex-col overflow-hidden">
@@ -721,18 +817,38 @@ export const DocumentPreviewViewer: React.FC<DocumentPreviewViewerProps> = ({ do
           </div>
           <div className="min-w-0">
             <div className="text-xs font-bold text-white truncate">{doc.title}</div>
-            <div className="text-[10px] font-mono text-cyan-300">
+            <div className="text-[10px] font-mono text-cyan-300 truncate">
               {isSlides
                 ? `${slides.length} slides`
                 : isExcel
                 ? `${sheets.length} folha(s)`
                 : `${doc.estimatedPages || 1} página(s)`}{' '}
-              · Estrutura adaptada ({doc.complexity})
+              · {doc.editorialStyle ? doc.editorialStyle.replace(/_/g, ' ') : doc.complexity}
+              {doc.savedStoragePath ? ` · ${doc.savedStoragePath}` : ''}
             </div>
           </div>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {totalChecks > 0 && (
+            <span className="hidden sm:flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-[10px] font-mono text-emerald-200">
+              <CheckCircle2 className="w-3 h-3" />
+              <span>Qualidade {passedChecks}/{totalChecks}</span>
+            </span>
+          )}
+
+          {onOpenStorageList && (
+            <button
+              type="button"
+              onClick={onOpenStorageList}
+              className="px-2.5 py-1.5 rounded-lg bg-[#0D1322] hover:bg-slate-800 border border-[#1E2433] text-xs font-semibold text-amber-200 flex items-center gap-1 cursor-pointer transition"
+              title="Abrir lista de documentos no Storage"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Storage</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleDownload}
@@ -795,6 +911,16 @@ export const DocumentPreviewViewer: React.FC<DocumentPreviewViewerProps> = ({ do
                 <ChevronRight className="w-4 h-4" />
               </button>
             </div>
+
+            {activeSlide.speakerNotes && (
+              <div className="p-3 rounded-xl bg-[#0B101D] border border-[#1E2433] text-xs text-slate-200 space-y-1">
+                <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-cyan-300">
+                  <MessageSquareText className="w-3.5 h-3.5" />
+                  <span>Notas do Orador (Slide {slideIdx + 1})</span>
+                </div>
+                <p className="leading-relaxed text-slate-300">{activeSlide.speakerNotes}</p>
+              </div>
+            )}
 
             {/* Faixa de miniaturas */}
             <div className="flex items-center gap-2 overflow-x-auto pb-2 sara-scroll">
@@ -954,8 +1080,14 @@ export const DocumentPreviewViewer: React.FC<DocumentPreviewViewerProps> = ({ do
             )}
 
             <div
-              className="rounded-xl shadow-2xl border border-slate-300 p-6 sm:p-9 space-y-4"
-              style={{ backgroundColor: doc.palette.background, color: doc.palette.text }}
+              className="rounded-xl shadow-2xl border border-slate-300 p-7 sm:p-10 space-y-4"
+              style={{
+                backgroundColor: doc.palette.background,
+                color: doc.palette.text,
+                fontFamily: editorialFontCss,
+                lineHeight: doc.typography?.lineSpacing || 1.5,
+                textAlign: doc.typography?.alignment === 'center' ? 'center' : doc.typography?.alignment === 'left' ? 'left' : 'justify',
+              }}
             >
               {!doc.includeCover && (
                 <div
@@ -982,7 +1114,7 @@ export const DocumentPreviewViewer: React.FC<DocumentPreviewViewerProps> = ({ do
                   style={{ backgroundColor: doc.palette.surface }}
                 >
                   <div className="text-xs font-extrabold uppercase" style={{ color: doc.palette.primary }}>
-                    Índice de Conteúdos
+                    Sumário
                   </div>
                   {(doc.blocks || [])
                     .filter((b) => b.type === 'heading' && (b.title || b.text))
@@ -1000,6 +1132,19 @@ export const DocumentPreviewViewer: React.FC<DocumentPreviewViewerProps> = ({ do
               {(doc.blocks || []).map((blk, idx) => (
                 <DocumentBlockView key={idx} blk={blk} doc={doc} />
               ))}
+
+              {Array.isArray(doc.references) && doc.references.length > 0 && (
+                <div className="pt-4 border-t border-slate-200 space-y-1.5 text-left">
+                  <div className="text-sm font-bold" style={{ color: doc.palette.primary }}>
+                    Referências
+                  </div>
+                  {doc.references.map((ref, idx) => (
+                    <div key={idx} className="text-xs text-slate-600">
+                      [{idx + 1}] {ref}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         )}

@@ -951,6 +951,9 @@ Gera código completo em português, zero TODOs, nomes claros, zero pastas ou fu
       requestedCount = null,
       complexityHint = '',
       themeHint = '',
+      editorialStyleHint = '',
+      explicitIncludeSlideIndex = false,
+      colorOverrideHex = '',
       userName = 'Utilizador',
     } = body || {};
     const fmt = String(format).toLowerCase();
@@ -967,44 +970,60 @@ Gera código completo em português, zero TODOs, nomes claros, zero pastas ou fu
           ? `Gera EXATAMENTE ${Number(requestedCount)} slides no array "slides".`
           : `Calibra o conteúdo para gerar EXATAMENTE ${Number(requestedCount)} páginas (estimatedPages: ${Number(requestedCount)}).`
         : fmt === 'slides'
-        ? 'Simples: 3-4 slides. Médio: 6-8 slides. Complexo: 10-16 slides divididos por temas.'
+        ? 'Simples: 4-5 slides. Médio: 6-8 slides. Complexo: 10-16 slides divididos por temas.'
         : fmt === 'excel'
         ? 'Simples: 1 folha. Complexo: 2-4 folhas com colunas reais específicas do tema.'
-        : 'Simples/resumo: 1 página (sem capa/índice). Médio: 3-5 páginas. Complexo/relatório completo: 8-15 páginas (capa, índice, tabelas, gráficos, conclusão).';
+        : 'Se pediu "resumo rápido"/"1 página": 1-2 páginas diretas. Caso contrário: PDF COMPLETO (6-12 páginas, Capa + Sumário + Introdução real + Capítulos densos + >= 3 figuras/tabelas/diagramas + Conclusão + Referências).';
 
     const siteRule = siteContextText
       ? `\nCONTEÚDO REAL DO SITE ATUAL:\n${String(siteContextText).slice(0, 14000)}\n${siteColorsHint ? `CORES: ${siteColorsHint}` : ''}`
       : '';
 
-    const docPrompt = `Analisa o conteúdo e pensa na estrutura ideal — PROIBIDO usar padrão fixo!
+    const slideIndexRule =
+      fmt === 'slides' && !explicitIncludeSlideIndex
+        ? 'PROIBIDO colocar slide de Índice a menos que tenha > 12 slides.'
+        : '';
+
+    const docPrompt = `És a SARA v4.0 — Assistente Profissional de Documentos e Apresentações.
 Utilizador: ${userName}
 Formato: ${fmt.toUpperCase()}
 Pedido: "${prompt}"
 ${complexityHint ? `Complexidade: ${complexityHint}` : ''}
 ${themeHint ? `Tema: ${themeHint}` : ''}
+${editorialStyleHint ? `Estilo editorial: ${editorialStyleHint}` : ''}
+${colorOverrideHex ? `Cor principal obrigatória: ${colorOverrideHex}` : ''}
 ${countRule}
+${slideIndexRule}
 ${prevSigText}
 ${siteRule}
 
-Adapta o design ao tema (Currículo limpo; Relatório de empresa c/ tabelas e gráfico; Apresentação escolar colorida; Proposta de negócio c/ preços, vantagens e contrato; Resumo rápido em 1 página).
+REGRAS OBRIGATÓRIAS:
+- ANTI-PADRONIZAÇÃO: Escolhe editorialStyle (tecnico_profissional|executivo_moderno|academico_formal|criativo_visual), coverVariant (band_top|split_left|centered_formal|full_dark_accent) e conclusionVariant (checklist|perguntas_chave|plano_acao|resumo_visual) distintos. Nunca comeces a Introdução por "Neste documento vamos abordar...".
+- PDF/WORD: Capítulos numerados densos com exemplos práticos, tabelas formatadas, diagramas ("diagram" / "chart") com "caption": "Figura N - ..." citados no texto, e "references".
+- SLIDES (16:9): Regra 1 ideia por slide, "title" máx 6 palavras, "bullets" máx 3 curtos (sem parágrafos longos), 1 visual por slide alternando layouts (hero_cover, split_visual, two_column, comparison_table, diagram_flow, big_number, full_image_quote, chart_focus, closing_cta), "speakerNotes" (3-4 frases) em cada slide.
+
 Devolve APENAS JSON válido com:
 {
   "title": "...",
   "subtitle": "...",
   "authorOrOrg": "...",
   "themeCategory": "resume|company_report|school_presentation|business_proposal|quick_summary|marketing_pitch|site_capture|financial_ledger|technical_manual|custom",
+  "editorialStyle": "tecnico_profissional|executivo_moderno|academico_formal|criativo_visual",
+  "coverVariant": "band_top|split_left|centered_formal|full_dark_accent",
+  "conclusionVariant": "checklist|perguntas_chave|plano_acao|resumo_visual",
   "complexity": "simple|moderate|complex",
-  "thinkingSummary": "Explicação em pt-PT do porquê desta estrutura e contagem.",
+  "thinkingSummary": "Explicação em pt-PT do porquê desta estrutura.",
   "structureSignature": "assinatura-unica",
-  "estimatedPages": 4,
+  "estimatedPages": 6,
   "includeCover": true,
-  "includeToc": false,
-  "palette": { "primary": "#1D4ED8", "secondary": "#0F172A", "accent": "#0EA5E9", "background": "#FFFFFF", "surface": "#F8FAFC", "text": "#0F172A", "mutedText": "#475569" },
+  "includeToc": true,
+  "palette": { "primary": "${colorOverrideHex || '#1D4ED8'}", "secondary": "#0F172A", "accent": "#0EA5E9", "background": "#FFFFFF", "surface": "#F8FAFC", "text": "#0F172A", "mutedText": "#475569" },
   "blocks": [],
   "slides": [],
-  "sheets": []
+  "sheets": [],
+  "references": []
 }
-Preenche os blocos/slides/sheets completos com dados reais, tabelas, kpis, gráficos (bar/line/pie) e textos ricos em pt-PT.`;
+Preenche os blocos/slides/sheets completos com dados reais, tabelas, kpis, diagramas ("diagram"), gráficos ("chart") e referências em pt-PT.`;
 
     const res = await callRoleEdgeWithFailover(
       keys,

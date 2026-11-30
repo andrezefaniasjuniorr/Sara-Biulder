@@ -135,6 +135,117 @@ Responde como Sara (inteligente, educada, clara e profissional — ${isOwnerUser
       getSaraCorePrompt(userIdentity, body) ||
       SARA_CORE_SYSTEM_PROMPT;
 
+    if (body?.stream === true) {
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder('utf-8');
+      const stream = new ReadableStream({
+        async start(controller) {
+          const sendEvent = (payload) => {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+          };
+          let streamed = false;
+          let lastError = null;
+          const maxKeys = Math.min(apiKeys.length, 6);
+          for (const model of FAST_VOICE_MODEL_CHAIN) {
+            let modelUnavailable = false;
+            for (let kIdx = 0; kIdx < maxKeys; kIdx++) {
+              const activeKey = apiKeys[kIdx];
+              const abortCtrl = new AbortController();
+              const connectTimeoutId = setTimeout(() => abortCtrl.abort(), 7500);
+              try {
+                sendEvent({ type: 'status', model });
+                const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
+                const generationConfig = model.startsWith('gemini-4')
+                  ? { thinkingConfig: { thinkingLevel: 'LOW' } }
+                  : model.startsWith('gemini-3.1')
+                  ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } }
+                  : { temperature: 1.0 };
+
+                const resp = await fetch(url, {
+                  method: 'POST',
+                  signal: abortCtrl.signal,
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'x-goog-api-key': activeKey,
+                    'User-Agent': 'aistudio-build',
+                  },
+                  body: JSON.stringify({
+                    system_instruction: { parts: [{ text: systemText }] },
+                    contents: finalContents,
+                    generationConfig,
+                  }),
+                });
+                clearTimeout(connectTimeoutId);
+                if (!resp.ok || !resp.body) {
+                  const err = new Error(`Motor HTTP ${resp.status}`);
+                  err.status = resp.status;
+                  throw err;
+                }
+                const reader = resp.body.getReader();
+                let sseBuffer = '';
+                let chunkCount = 0;
+                while (true) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  sseBuffer += decoder.decode(value, { stream: true });
+                  const lines = sseBuffer.split('\n');
+                  sseBuffer = lines.pop() || '';
+                  for (const line of lines) {
+                    if (!line.startsWith('data: ')) continue;
+                    const raw = line.slice(6).trim();
+                    if (!raw || raw === '[DONE]') continue;
+                    try {
+                      const parsed = JSON.parse(raw);
+                      const text =
+                        parsed?.candidates?.[0]?.content?.parts?.map((p) => p?.text || '').join('') || '';
+                      if (text) {
+                        chunkCount++;
+                        sendEvent({ type: 'chunk', text, model });
+                      }
+                    } catch {
+                      // ignore partial frame
+                    }
+                  }
+                }
+                if (chunkCount > 0) {
+                  streamed = true;
+                  sendEvent({ type: 'done', model });
+                  break;
+                }
+                lastError = new Error(`Streaming vazio em ${model}`);
+              } catch (err) {
+                clearTimeout(connectTimeoutId);
+                lastError = err;
+                if (err?.status === 404) {
+                  modelUnavailable = true;
+                  break;
+                }
+                if (err?.status && ![429, 500, 502, 503, 504].includes(err.status)) break;
+              }
+            }
+            if (streamed) break;
+            if (modelUnavailable) continue;
+          }
+          if (!streamed) {
+            sendEvent({
+              type: 'error',
+              retryable: true,
+              error: formatFriendlyEdgeError(lastError, isOwnerUser),
+            });
+          }
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          ...CORS_HEADERS,
+        },
+      });
+    }
+
     const { text, modelUsed } = await callGeminiRestWithFailover(
       apiKeys,
       (model) => ({

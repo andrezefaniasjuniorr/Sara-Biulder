@@ -19,7 +19,10 @@ import type {
 import { getSavedGeminiKey } from './saraAiService';
 import type { SaraUserIdentityPayload } from '../types/auth';
 import { sanitizeNonOwnerAiReply } from './authService';
-import { normalizePhoneticVoiceTranscript } from '../utils/voiceService';
+import {
+  extractReadySentences,
+  normalizePhoneticVoiceTranscript,
+} from '../utils/voiceService';
 import { getMaputoNowParts, resolvePortugueseDate } from '../utils/timeAgendaService';
 import {
   CACHE_30_MIN_MS,
@@ -832,6 +835,7 @@ function parseStreamingJarvisTags(buffer: string): {
 }
 
 export interface JarvisStreamCallbacks {
+  onSpeakSentence?: (sentence: string) => void;
   onSpeakReady?: (speakText: string) => void;
   onReplyPartial?: (partialReply: string) => void;
   onModelStatus?: (model: string) => void;
@@ -878,6 +882,9 @@ async function runSingleJarvisAttempt(
       let rawAccum = '';
       let modelUsed = '';
       let speakEmitted = false;
+      let speakRawCursor = 0;
+      let replyRawCursor = 0;
+      let sentenceCountEmitted = 0;
       let lastPartialReply = '';
       let enrichedActionsFromServer: JarvisActionPayload[] | null = null;
 
@@ -900,6 +907,50 @@ async function runSingleJarvisAttempt(
             } else if (evt.type === 'chunk' && evt.text) {
               rawAccum += evt.text;
               const parsed = parseStreamingJarvisTags(rawAccum);
+
+              // Regra de Ouro Parte 5: fala IMEDIATAMENTE frase a frase assim que terminar em . ! ?
+              if (parsed.speak && callbacks?.onSpeakSentence) {
+                const { sentences, nextIndex } = extractReadySentences(
+                  parsed.speak,
+                  speakRawCursor,
+                  parsed.speakComplete
+                );
+                speakRawCursor = nextIndex;
+                for (const rawSent of sentences) {
+                  const cleanSent = sanitizeOutgoingFormalText(
+                    sanitizeNonOwnerAiReply(sanitizeAssistantPlainText(rawSent), isOwner)
+                  );
+                  if (cleanSent) {
+                    sentenceCountEmitted += 1;
+                    speakEmitted = true;
+                    callbacks.onSpeakSentence(cleanSent);
+                  }
+                }
+              } else if (
+                !parsed.speak &&
+                parsed.reply &&
+                !rawAccum.includes('<JARVIS_SPEAK>') &&
+                parsed.reply.length > 24 &&
+                callbacks?.onSpeakSentence
+              ) {
+                const { sentences, nextIndex } = extractReadySentences(
+                  parsed.reply,
+                  replyRawCursor,
+                  false
+                );
+                replyRawCursor = nextIndex;
+                for (const rawSent of sentences) {
+                  const cleanSent = sanitizeOutgoingFormalText(
+                    sanitizeNonOwnerAiReply(sanitizeAssistantPlainText(rawSent), isOwner)
+                  );
+                  if (cleanSent) {
+                    sentenceCountEmitted += 1;
+                    speakEmitted = true;
+                    callbacks.onSpeakSentence(cleanSent);
+                  }
+                }
+              }
+
               if (!speakEmitted && parsed.speakComplete && parsed.speak) {
                 const cleanSpeak = sanitizeNonOwnerAiReply(
                   sanitizeAssistantPlainText(parsed.speak),
@@ -970,6 +1021,30 @@ async function runSingleJarvisAttempt(
               isOwner
             )
           ) || cleanReply;
+
+        // Flush qualquer última frase pendente de <JARVIS_SPEAK> (ou fallback se não usou tags)
+        if (callbacks?.onSpeakSentence) {
+          if (finalParsed.speak) {
+            const { sentences } = extractReadySentences(finalParsed.speak, speakRawCursor, true);
+            for (const rawSent of sentences) {
+              const cleanSent = sanitizeOutgoingFormalText(
+                sanitizeNonOwnerAiReply(sanitizeAssistantPlainText(rawSent), isOwner)
+              );
+              if (cleanSent) {
+                sentenceCountEmitted += 1;
+                speakEmitted = true;
+                callbacks.onSpeakSentence(cleanSent);
+              }
+            }
+          } else if (sentenceCountEmitted === 0 && cleanSpeak) {
+            const { sentences } = extractReadySentences(cleanSpeak, 0, true);
+            for (const s of sentences) {
+              sentenceCountEmitted += 1;
+              speakEmitted = true;
+              callbacks.onSpeakSentence(s);
+            }
+          }
+        }
 
         if (!speakEmitted && cleanSpeak) {
           callbacks?.onSpeakReady?.(cleanSpeak);

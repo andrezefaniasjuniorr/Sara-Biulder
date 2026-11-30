@@ -13,7 +13,11 @@ import type {
 } from '../types/builder';
 import type { SaraProjectState } from '../utils/projectMemory';
 import type { SaraUserIdentityPayload } from '../types/auth';
-import { getBuildAcceptanceSpeech, getContinuationSpeech } from '../utils/voiceService';
+import {
+  extractReadySentences,
+  getBuildAcceptanceSpeech,
+  getContinuationSpeech,
+} from '../utils/voiceService';
 import { sanitizeNonOwnerAiReply } from './authService';
 import {
   getSavedSpeechStyle,
@@ -449,6 +453,7 @@ export interface StreamBuildCallbacks {
   onMeta?: (meta: StreamMeta, modelUsed?: string) => void;
   onFileProgress?: (files: ProjectFiles, activeFile: string | undefined, completedFiles: string[]) => void;
   onReplyProgress?: (reply: string) => void;
+  onSpeakSentence?: (sentence: string) => void;
   onBusyRetry?: (message: string, attempt: number) => void;
 }
 
@@ -675,45 +680,164 @@ export async function runSaraStream(params: {
         const speechStyle = getSavedSpeechStyle();
         const userArea = getSavedUserAreaProfile(userIdentity?.userId).area;
         const includeLightHumor = nextReplyShouldIncludeLightHumor(prompt);
-        const saraData = await postJsonWithFallback(
-          ['/api/sara', '/api/build'],
-          {
-            prompt,
-            files,
-            consoleLogs: consoleLogs.slice(-6),
-            history: history.slice(-8).map((m) => ({
-              sender: m.sender,
-              text:
-                m.text && m.text.length > 3000
-                  ? `${m.text.slice(0, 1500)}\n[...]\n${m.text.slice(-1000)}`
-                  : m.text,
-            })),
-            imageBase64: image?.data,
-            mimeType: image?.mimeType,
-            agentMode,
-            pastProjects,
-            screenContext,
-            userIdentity,
-            speechStyle,
-            userArea,
-            humorHint: includeLightHumor ? pickNonRepeatingJoke() : null,
-            userEmotion: isUserSadOrTired(prompt)
-              ? 'sad_or_tired'
-              : isUserJoking(prompt)
-              ? 'joking'
-              : 'neutral',
-            forceBuilderMode: false,
-          },
-          headers,
-          'Falha silenciosa no canal de conversa'
-        );
+        const chatBody = {
+          prompt,
+          files,
+          consoleLogs: consoleLogs.slice(-6),
+          history: history.slice(-8).map((m) => ({
+            sender: m.sender,
+            text:
+              m.text && m.text.length > 3000
+                ? `${m.text.slice(0, 1500)}\n[...]\n${m.text.slice(-1000)}`
+                : m.text,
+          })),
+          imageBase64: image?.data,
+          mimeType: image?.mimeType,
+          agentMode,
+          pastProjects,
+          screenContext,
+          userIdentity,
+          speechStyle,
+          userArea,
+          humorHint: includeLightHumor ? pickNonRepeatingJoke() : null,
+          userEmotion: isUserSadOrTired(prompt)
+            ? 'sad_or_tired'
+            : isUserJoking(prompt)
+            ? 'joking'
+            : 'neutral',
+          forceBuilderMode: false,
+        };
 
-        const { actions: parsedActions, cleanedText } = extractSaraActionsFromText(
-          saraData?.reply || ''
-        );
-        const structuredActions: SaraPlatformAction[] = Array.isArray(saraData?.actions)
-          ? saraData.actions.filter((a: any) => a && typeof a.type === 'string')
-          : [];
+        // Streaming real (stream: true) para falar logo na 1.ª frase sem esperar o fim da IA
+        let rawReplyAccum = '';
+        let streamedModelUsed = '';
+        let sseWorked = false;
+        let spokenCursor = 0;
+
+        try {
+          const streamResp = await fetch('/api/sara', {
+            method: 'POST',
+            headers: {
+              ...headers,
+              Accept: 'text/event-stream',
+            },
+            body: JSON.stringify({ ...chatBody, stream: true }),
+          });
+          const ct = streamResp.headers.get('content-type') || '';
+          if (streamResp.ok && streamResp.body && ct.includes('text/event-stream')) {
+            const reader = streamResp.body.getReader();
+            const decoder = new TextDecoder('utf-8');
+            let sseBuf = '';
+            let streamErrMsg = '';
+            let streamErrRetryable = false;
+
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              sseBuf += decoder.decode(value, { stream: true });
+              const lines = sseBuf.split('\n');
+              sseBuf = lines.pop() || '';
+              for (const line of lines) {
+                if (!line.startsWith('data: ')) continue;
+                const rawJson = line.slice(6).trim();
+                if (!rawJson) continue;
+                try {
+                  const evt = JSON.parse(rawJson);
+                  if (evt.type === 'status' && evt.model) {
+                    streamedModelUsed = evt.model;
+                  } else if (evt.type === 'error' && evt.error) {
+                    streamErrMsg = String(evt.error);
+                    streamErrRetryable = Boolean(evt.retryable || isSaraBusyError(streamErrMsg));
+                  } else if (evt.type === 'chunk' && evt.text) {
+                    if (evt.model) streamedModelUsed = evt.model;
+                    rawReplyAccum += evt.text;
+
+                    // Oculta qualquer tag <SARA_ACTIONS...> parcial/completa antes de extrair frases faladas
+                    const safeLiveSlice = rawReplyAccum
+                      .replace(/<SARA_ACTIONS>[\s\S]*?<\/SARA_ACTIONS>/gi, '')
+                      .replace(/<SARA_ACTIONS[\s\S]*$/gi, '');
+
+                    if (callbacks?.onReplyProgress && safeLiveSlice.trim()) {
+                      callbacks.onReplyProgress(
+                        sanitizeOutgoingFormalText(
+                          sanitizeNonOwnerAiReply(safeLiveSlice.trim(), isOwner)
+                        )
+                      );
+                    }
+
+                    if (callbacks?.onSpeakSentence && safeLiveSlice.length > spokenCursor) {
+                      const { sentences, nextIndex } = extractReadySentences(
+                        safeLiveSlice,
+                        spokenCursor,
+                        false
+                      );
+                      spokenCursor = nextIndex;
+                      for (const rawSent of sentences) {
+                        const cleanSent = sanitizeOutgoingFormalText(
+                          sanitizeNonOwnerAiReply(rawSent, isOwner)
+                        );
+                        if (cleanSent) {
+                          callbacks.onSpeakSentence(cleanSent);
+                        }
+                      }
+                    }
+                  }
+                } catch {
+                  // ignore incomplete SSE line
+                }
+              }
+            }
+
+            if (rawReplyAccum.trim()) {
+              sseWorked = true;
+              const safeFinalSlice = rawReplyAccum
+                .replace(/<SARA_ACTIONS>[\s\S]*?<\/SARA_ACTIONS>/gi, '')
+                .replace(/<SARA_ACTIONS[\s\S]*$/gi, '');
+              if (callbacks?.onSpeakSentence && safeFinalSlice.length > spokenCursor) {
+                const { sentences } = extractReadySentences(safeFinalSlice, spokenCursor, true);
+                for (const rawSent of sentences) {
+                  const cleanSent = sanitizeOutgoingFormalText(
+                    sanitizeNonOwnerAiReply(rawSent, isOwner)
+                  );
+                  if (cleanSent) {
+                    callbacks.onSpeakSentence(cleanSent);
+                  }
+                }
+              }
+            } else if (streamErrMsg) {
+              const errObj: any = new Error(streamErrMsg);
+              errObj.retryable = streamErrRetryable;
+              throw errObj;
+            }
+          }
+        } catch (sseErr: any) {
+          if (isKeyAuthErrorMsg(String(sseErr?.message || ''))) {
+            throw sseErr;
+          }
+          // Fall back silently to JSON POST below if SSE stream didn't produce text
+        }
+
+        let rawTextReply = rawReplyAccum;
+        let structuredActions: SaraPlatformAction[] = [];
+        let modelUsed = streamedModelUsed;
+
+        if (!sseWorked) {
+          const saraData = await postJsonWithFallback(
+            ['/api/sara', '/api/build'],
+            chatBody,
+            headers,
+            'Falha silenciosa no canal de conversa'
+          );
+          rawTextReply = saraData?.reply || '';
+          modelUsed = saraData?.modelUsed || modelUsed;
+          if (Array.isArray(saraData?.actions)) {
+            structuredActions = saraData.actions.filter(
+              (a: any) => a && typeof a.type === 'string'
+            );
+          }
+        }
+
+        const { actions: parsedActions, cleanedText } = extractSaraActionsFromText(rawTextReply);
         const mergedActions = [...structuredActions, ...parsedActions];
         const finalReply = sanitizeOutgoingFormalText(
           sanitizeNonOwnerAiReply(
@@ -728,7 +852,7 @@ export async function runSaraStream(params: {
           updateFiles: false,
           actions: mergedActions.length > 0 ? mergedActions : undefined,
           engineLabel: isOwner ? 'Estúdio SARA' : 'SARA OS',
-          modelUsed: saraData.modelUsed,
+          modelUsed,
         };
       } catch (bgErr: any) {
         const errText = String(bgErr?.message || '');

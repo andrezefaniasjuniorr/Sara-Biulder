@@ -193,6 +193,34 @@ export interface BuilderV2DeliveryReport {
 
 export type DocumentFormat = 'pdf' | 'slides' | 'word' | 'excel';
 
+export type DocumentEditorialStyle =
+  | 'tecnico_profissional'
+  | 'executivo_moderno'
+  | 'academico_formal'
+  | 'criativo_visual';
+
+export type DocumentCoverVariant =
+  | 'band_top'
+  | 'split_left'
+  | 'centered_formal'
+  | 'full_dark_accent';
+
+export type DocumentConclusionVariant =
+  | 'checklist'
+  | 'perguntas_chave'
+  | 'plano_acao'
+  | 'resumo_visual';
+
+export interface DocumentTypographyConfig {
+  fontFamily: 'times' | 'helvetica' | 'courier' | 'calibri' | 'montserrat';
+  bodyFontSizePt: number;
+  titleFontSizePt: number;
+  noteFontSizePt: number;
+  lineSpacing: number;
+  marginCm: number;
+  alignment: 'justify' | 'left' | 'center';
+}
+
 export type DocumentThemeCategory =
   | 'resume'
   | 'company_report'
@@ -216,6 +244,25 @@ export interface DocumentChartSpec {
   unit?: string;
 }
 
+export type DocumentDiagramKind =
+  | 'flowchart'
+  | 'electrical_panel'
+  | 'grounding_schema'
+  | 'overload_curve'
+  | 'architecture'
+  | 'cycle';
+
+export interface DocumentDiagramSpec {
+  kind: DocumentDiagramKind;
+  title: string;
+  caption?: string;
+  nodes: Array<{
+    title: string;
+    detail?: string;
+    badge?: string;
+  }>;
+}
+
 export interface DocumentTableSpec {
   title?: string;
   columns: string[];
@@ -233,6 +280,7 @@ export type DocumentBlockType =
   | 'kpi_row'
   | 'table'
   | 'chart'
+  | 'diagram'
   | 'two_column'
   | 'timeline'
   | 'pricing_cards'
@@ -246,9 +294,12 @@ export interface DocumentBlock {
   text?: string;
   items?: string[];
   accentLabel?: string;
+  caption?: string;
+  figureNumber?: number;
   kpis?: Array<{ label: string; value: string; note?: string }>;
   table?: DocumentTableSpec;
   chart?: DocumentChartSpec;
+  diagram?: DocumentDiagramSpec;
   leftColumn?: { title: string; items: string[] };
   rightColumn?: { title: string; items: string[] };
   timelineSteps?: Array<{ step: string; title: string; detail: string }>;
@@ -263,6 +314,9 @@ export type SlideLayoutVariant =
   | 'kpi_metrics'
   | 'comparison_table'
   | 'chart_focus'
+  | 'diagram_flow'
+  | 'big_number'
+  | 'full_image_quote'
   | 'timeline_steps'
   | 'quote_highlight'
   | 'two_column'
@@ -277,9 +331,11 @@ export interface DocumentSlideSpec {
   accentTag?: string;
   bodyText?: string;
   bullets?: string[];
+  bigNumber?: { value: string; label: string; impactPhrase: string };
   kpis?: Array<{ label: string; value: string; note?: string }>;
   table?: DocumentTableSpec;
   chart?: DocumentChartSpec;
+  diagram?: DocumentDiagramSpec;
   leftColumn?: { title: string; items: string[] };
   rightColumn?: { title: string; items: string[] };
   timelineSteps?: Array<{ step: string; title: string; detail: string }>;
@@ -308,6 +364,19 @@ export interface DocumentPalette {
   mutedText: string;
 }
 
+export interface DocumentQualityCheckItem {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail?: string;
+}
+
+export interface DocumentQualityAudit {
+  passed: boolean;
+  checks: DocumentQualityCheckItem[];
+  autoFixed: string[];
+}
+
 export interface AdaptiveDocumentBlueprint {
   id: string;
   format: DocumentFormat;
@@ -316,6 +385,10 @@ export interface AdaptiveDocumentBlueprint {
   authorOrOrg?: string;
   dateLabel: string;
   themeCategory: DocumentThemeCategory;
+  editorialStyle?: DocumentEditorialStyle;
+  coverVariant?: DocumentCoverVariant;
+  conclusionVariant?: DocumentConclusionVariant;
+  typography?: DocumentTypographyConfig;
   complexity: 'simple' | 'moderate' | 'complex';
   thinkingSummary: string;
   structureSignature: string;
@@ -327,8 +400,45 @@ export interface AdaptiveDocumentBlueprint {
   blocks: DocumentBlock[];
   slides: DocumentSlideSpec[];
   sheets: ExcelSheetSpec[];
+  references?: string[];
+  qualityAudit?: DocumentQualityAudit;
+  savedStoragePath?: string;
+  savedFileName?: string;
+  engineUsed?: string;
   sourceSiteName?: string;
   createdAt: string;
+}
+
+export interface DocumentStorageEntry {
+  id: string;
+  nome: string;
+  titulo: string;
+  tipo: DocumentFormat | 'image' | 'upload';
+  data: string;
+  createdAt: string;
+  tema: string;
+  caminho: string;
+  sizeBytes?: number;
+  engineUsed?: string;
+  savedImages?: string[];
+  blueprint?: AdaptiveDocumentBlueprint;
+  dataUrl?: string;
+}
+
+export interface DocumentDependencyStatus {
+  ok: boolean;
+  activeEngine: string;
+  pythonReady: boolean;
+  python: {
+    available: boolean;
+    pythonVersion: string | null;
+    packages: Record<string, boolean>;
+    missing: string[];
+    installCommand: string;
+  };
+  nodePackages: Record<string, boolean>;
+  storageReady: boolean;
+  checkedAt: string;
 }
 
 export interface ChatCodeBlock {

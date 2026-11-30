@@ -126,6 +126,7 @@ import type {
   SaraUserIdentityPayload,
 } from '../../types/auth';
 import {
+  createStreamingSpeechSession,
   getBackgroundBuildAckSpeech,
   getVoiceReadingStatus,
   inferDomainFromText,
@@ -3466,6 +3467,14 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       setMood('thinking');
 
       let spokenDuringStream = false;
+      let streamedSentences = 0;
+      const speechSession =
+        voiceEnabled && !isSaraCallMode()
+          ? createStreamingSpeechSession(voiceEnabled, {
+              isQuestionReply: true,
+              enableThinkingFiller: true,
+            })
+          : null;
 
       let effectiveWeather = weather;
       if (isWeatherOrLocationQuery(userLabel) && !weather.loadedFromApi && navigator.onLine) {
@@ -3505,14 +3514,24 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           activeDocument: docToSend || activeDoc,
         },
         {
+          onSpeakSentence: (sentence) => {
+            if (!sentence || isSaraCallMode()) return;
+            streamedSentences += 1;
+            spokenDuringStream = true;
+            speechSession?.pushSentence(sentence);
+          },
           onSpeakReady: (speakText) => {
             if (!speakText || spokenDuringStream || isSaraCallMode()) return;
             spokenDuringStream = true;
-            speakAsSara(speakText, voiceEnabled, {
-              level: 'full',
-              isQuestionReply: true,
-              forceSpeak: true,
-            });
+            if (speechSession) {
+              speechSession.finish(speakText);
+            } else {
+              speakAsSara(speakText, voiceEnabled, {
+                level: 'full',
+                isQuestionReply: true,
+                forceSpeak: true,
+              });
+            }
           },
           onReplyPartial: (partialReply) => {
             if (wantsFullTextInChat && !isSaraCallMode()) {
@@ -3531,6 +3550,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       setMood(res.mood && res.mood !== 'speaking' ? res.mood : 'idle');
 
       if (isSaraCallMode()) {
+        speechSession?.abort();
         return;
       }
 
@@ -3576,15 +3596,25 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       const startedLongReading = Boolean(
         res.actions?.some((a) => a.type === 'read_aloud' && (a.text || a.summary))
       );
+      if (startedLongReading) {
+        speechSession?.abort();
+      }
       await applyJarvisActions(res.actions, docToSend);
 
-      if (!spokenDuringStream && !startedLongReading) {
-        const speakText = sanitizeAssistantPlainText(res.voiceSummary || cleanFinalReply);
-        speakAsSara(speakText, voiceEnabled, {
-          level: 'full',
-          isQuestionReply: true,
-          forceSpeak: true,
-        });
+      if (!startedLongReading) {
+        const fallbackText =
+          streamedSentences === 0 && !spokenDuringStream
+            ? sanitizeAssistantPlainText(res.voiceSummary || cleanFinalReply)
+            : undefined;
+        if (speechSession) {
+          speechSession.finish(fallbackText);
+        } else if (fallbackText) {
+          speakAsSara(fallbackText, voiceEnabled, {
+            level: 'full',
+            isQuestionReply: true,
+            forceSpeak: true,
+          });
+        }
       }
     },
     [
@@ -3706,6 +3736,14 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         ]);
 
         let spokenDocStream = false;
+        let docStreamedSentences = 0;
+        const docSpeechSession =
+          voiceEnabled && !isSaraCallMode()
+            ? createStreamingSpeechSession(voiceEnabled, {
+                isQuestionReply: true,
+                enableThinkingFiller: true,
+              })
+            : null;
         onUserActivity?.('docs');
         const res = await askJarvisAssistantStream(
           {
@@ -3721,13 +3759,23 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             documentAttachment: doc,
           },
           {
+            onSpeakSentence: (sentence) => {
+              if (!sentence || isSaraCallMode()) return;
+              docStreamedSentences += 1;
+              spokenDocStream = true;
+              docSpeechSession?.pushSentence(sentence);
+            },
             onSpeakReady: (speakText) => {
               if (!speakText || spokenDocStream || isSaraCallMode()) return;
               spokenDocStream = true;
-              speakAsSara(speakText, voiceEnabled, {
-                level: 'medium',
-                forceSpeak: true,
-              });
+              if (docSpeechSession) {
+                docSpeechSession.finish(speakText);
+              } else {
+                speakAsSara(speakText, voiceEnabled, {
+                  level: 'medium',
+                  forceSpeak: true,
+                });
+              }
             },
             onReplyPartial: (partialReply) => {
               if (!isSaraCallMode()) {
@@ -3744,7 +3792,10 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         setIsThinking(false);
         setStreamingReply(null);
         setMood(res.mood && res.mood !== 'speaking' ? res.mood : 'idle');
-        if (isSaraCallMode()) return;
+        if (isSaraCallMode()) {
+          docSpeechSession?.abort();
+          return;
+        }
         const cleanDocReply = sanitizeAssistantPlainText(res.reply) || 'Documento analisado.';
         setConversation((prev) => [
           ...prev,
@@ -3756,8 +3807,14 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           },
         ]);
         await applyJarvisActions(res.actions, doc);
-        if (!spokenDocStream) {
-          speakAsSara(sanitizeAssistantPlainText(res.voiceSummary || cleanDocReply), voiceEnabled, {
+        const docFallback =
+          docStreamedSentences === 0 && !spokenDocStream
+            ? sanitizeAssistantPlainText(res.voiceSummary || cleanDocReply)
+            : undefined;
+        if (docSpeechSession) {
+          docSpeechSession.finish(docFallback);
+        } else if (docFallback) {
+          speakAsSara(docFallback, voiceEnabled, {
             level: 'medium',
             forceSpeak: true,
           });

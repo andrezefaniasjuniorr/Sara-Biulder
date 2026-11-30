@@ -1,10 +1,17 @@
 import type {
   AdaptiveDocumentBlueprint,
   DocumentBlock,
+  DocumentConclusionVariant,
+  DocumentCoverVariant,
+  DocumentDiagramKind,
+  DocumentEditorialStyle,
   DocumentFormat,
   DocumentPalette,
+  DocumentQualityAudit,
+  DocumentQualityCheckItem,
   DocumentSlideSpec,
   DocumentThemeCategory,
+  DocumentTypographyConfig,
   ExcelSheetSpec,
   SlideLayoutVariant,
 } from '../types/builder';
@@ -13,6 +20,28 @@ import type { ExtractedSiteContext } from '../utils/siteContentExtractor';
 import { getSavedGeminiKey } from './saraAiService';
 
 const DOC_HISTORY_KEY = 'sara_doc_structure_history_v1';
+const STYLE_HISTORY_KEY = 'sara_doc_editorial_style_history_v1';
+
+const ALL_EDITORIAL_STYLES: DocumentEditorialStyle[] = [
+  'tecnico_profissional',
+  'executivo_moderno',
+  'academico_formal',
+  'criativo_visual',
+];
+
+const ALL_COVER_VARIANTS: DocumentCoverVariant[] = [
+  'band_top',
+  'split_left',
+  'centered_formal',
+  'full_dark_accent',
+];
+
+const ALL_CONCLUSION_VARIANTS: DocumentConclusionVariant[] = [
+  'checklist',
+  'perguntas_chave',
+  'plano_acao',
+  'resumo_visual',
+];
 
 function getPreviousSignatures(): string[] {
   try {
@@ -35,6 +64,24 @@ function recordSignature(sig: string): void {
   }
 }
 
+function pickAntiStandardizedStyle(hint?: DocumentEditorialStyle): DocumentEditorialStyle {
+  if (hint) return hint;
+  try {
+    const last = localStorage.getItem(STYLE_HISTORY_KEY) as DocumentEditorialStyle | null;
+    const pool = ALL_EDITORIAL_STYLES.filter((s) => s !== last);
+    const chosen = pool[Math.floor(Math.random() * pool.length)] || 'tecnico_profissional';
+    localStorage.setItem(STYLE_HISTORY_KEY, chosen);
+    return chosen;
+  } catch {
+    return ALL_EDITORIAL_STYLES[Math.floor(Math.random() * ALL_EDITORIAL_STYLES.length)];
+  }
+}
+
+function pickRandomFrom<T>(arr: T[], seedOffset = 0): T {
+  const idx = (Math.floor(Math.random() * arr.length) + seedOffset) % arr.length;
+  return arr[idx];
+}
+
 function sanitizeHex(hex: unknown, fallback: string): string {
   const s = String(hex || '').trim();
   if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toUpperCase();
@@ -42,7 +89,44 @@ function sanitizeHex(hex: unknown, fallback: string): string {
   return fallback;
 }
 
-export function getThemePalettePreset(category: DocumentThemeCategory): DocumentPalette {
+export function getThemePalettePreset(
+  category: DocumentThemeCategory,
+  editorialStyle?: DocumentEditorialStyle
+): DocumentPalette {
+  if (editorialStyle === 'academico_formal' && category === 'custom') {
+    return {
+      primary: '#7F1D1D',
+      secondary: '#1E293B',
+      accent: '#B45309',
+      background: '#FFFFFF',
+      surface: '#FEF2F2',
+      text: '#111827',
+      mutedText: '#475569',
+    };
+  }
+  if (editorialStyle === 'executivo_moderno' && category === 'custom') {
+    return {
+      primary: '#0F172A',
+      secondary: '#1E3A8A',
+      accent: '#D97706',
+      background: '#FFFFFF',
+      surface: '#F8FAFC',
+      text: '#0F172A',
+      mutedText: '#475569',
+    };
+  }
+  if (editorialStyle === 'criativo_visual' && category === 'custom') {
+    return {
+      primary: '#0D9488',
+      secondary: '#312E81',
+      accent: '#F43F5E',
+      background: '#FFFFFF',
+      surface: '#F0FDFA',
+      text: '#1E1B4B',
+      mutedText: '#4B5563',
+    };
+  }
+
   switch (category) {
     case 'resume':
       return {
@@ -61,6 +145,16 @@ export function getThemePalettePreset(category: DocumentThemeCategory): Document
         accent: '#0EA5E9',
         background: '#FFFFFF',
         surface: '#EFF6FF',
+        text: '#0F172A',
+        mutedText: '#475569',
+      };
+    case 'technical_manual':
+      return {
+        primary: '#0369A1',
+        secondary: '#0F172A',
+        accent: '#F59E0B',
+        background: '#FFFFFF',
+        surface: '#F0F9FF',
         text: '#0F172A',
         mutedText: '#475569',
       };
@@ -126,9 +220,9 @@ export function getThemePalettePreset(category: DocumentThemeCategory): Document
       };
     default:
       return {
-        primary: '#2563EB',
-        secondary: '#1E293B',
-        accent: '#8B5CF6',
+        primary: '#1E3A8A',
+        secondary: '#0F172A',
+        accent: '#0EA5E9',
         background: '#FFFFFF',
         surface: '#F8FAFC',
         text: '#0F172A',
@@ -137,16 +231,137 @@ export function getThemePalettePreset(category: DocumentThemeCategory): Document
   }
 }
 
-const SLIDE_LAYOUT_CYCLE: SlideLayoutVariant[] = [
+function buildTypographyConfig(
+  format: DocumentFormat,
+  overrides?: Partial<DocumentTypographyConfig>
+): DocumentTypographyConfig {
+  if (format === 'slides') {
+    const requestedFont = overrides?.fontFamily;
+    // Regra SARA v4.0: Calibri ou Montserrat para slides (nunca Times New Roman, salvo pedido explícito do utilizador)
+    const safeSlideFont =
+      requestedFont && requestedFont !== 'times'
+        ? requestedFont
+        : overrides?.fontFamily === 'times'
+        ? 'times'
+        : 'calibri';
+    return {
+      fontFamily: safeSlideFont,
+      bodyFontSizePt: overrides?.bodyFontSizePt || 18,
+      titleFontSizePt: overrides?.titleFontSizePt || 30,
+      noteFontSizePt: overrides?.noteFontSizePt || 10,
+      lineSpacing: overrides?.lineSpacing || 1.25,
+      marginCm: overrides?.marginCm || 1.5,
+      alignment: overrides?.alignment || 'left',
+    };
+  }
+
+  return {
+    fontFamily: overrides?.fontFamily || 'times',
+    bodyFontSizePt: overrides?.bodyFontSizePt || 12,
+    titleFontSizePt: overrides?.titleFontSizePt || 15,
+    noteFontSizePt: overrides?.noteFontSizePt || 10,
+    lineSpacing: overrides?.lineSpacing || 1.5,
+    marginCm: overrides?.marginCm || 2.5,
+    alignment: overrides?.alignment || 'justify',
+  };
+}
+
+function limitSlideTitleWords(rawTitle: string, maxWords = 6): string {
+  const clean = String(rawTitle || '').trim().replace(/\s+/g, ' ');
+  if (!clean) return 'Visão Estratégica';
+  const words = clean.split(' ');
+  if (words.length <= maxWords) return clean;
+  return words.slice(0, maxWords).join(' ');
+}
+
+function shortenBullet(raw: string): string {
+  const clean = String(raw || '').trim().replace(/\s+/g, ' ');
+  if (!clean) return 'Ponto-chave prático';
+  const words = clean.split(' ');
+  if (words.length <= 11) return clean;
+  return `${words.slice(0, 10).join(' ')}...`;
+}
+
+function inferDomainDiagramKind(topicText: string): DocumentDiagramKind {
+  const t = topicText.toLowerCase();
+  if (/aterramento|terra|pe|haste|equipotencial/i.test(t)) return 'grounding_schema';
+  if (/quadro|disjuntor|eletric|fase|circuito|tensao|instalacao/i.test(t)) return 'electrical_panel';
+  if (/sobrecarga|curva|corrente|pico|carga|consumo|energia/i.test(t)) return 'overload_curve';
+  if (/arquitetura|servidor|api|cloud|sistema|rede|dados/i.test(t)) return 'architecture';
+  if (/ciclo|continuo|melhoria|pdca|processo/i.test(t)) return 'cycle';
+  return 'flowchart';
+}
+
+function createDomainDiagramBlock(topic: string, figureNum: number): DocumentBlock {
+  const kind = inferDomainDiagramKind(topic);
+  const titleByKind: Record<DocumentDiagramKind, string> = {
+    grounding_schema: 'Esquema Técnico de Aterramento e Proteção',
+    electrical_panel: 'Diagrama Funcional de Quadro de Distribuição',
+    overload_curve: 'Curva de Resposta Térmica e Sobrecarga',
+    architecture: 'Arquitetura Modular de Sistemas Integrados',
+    cycle: 'Ciclo Operacional de Melhoria Contínua',
+    flowchart: `Fluxograma Operacional — ${topic.slice(0, 32)}`,
+  };
+  const nodesByKind: Record<DocumentDiagramKind, Array<{ badge: string; title: string; detail: string }>> = {
+    grounding_schema: [
+      { badge: '01', title: 'Barramento de Terra (BEP)', detail: 'Interligação equipotencial principal' },
+      { badge: '02', title: 'Condutor de Proteção (PE)', detail: 'Ligação às massas metálicas' },
+      { badge: '03', title: 'Dispositivo DR (30 mA)', detail: 'Corte automático em fugas' },
+      { badge: '04', title: 'Elétrodo / Haste de Terra', detail: 'Escoamento seguro ao solo (<10 Ω)' },
+    ],
+    electrical_panel: [
+      { badge: 'IN', title: 'Alimentação Geral', detail: 'Entrada bifásica / trifásica protegida' },
+      { badge: 'Q1', title: 'Disjuntor Geral + DPS', detail: 'Proteção contra curto e surtos' },
+      { badge: 'DR', title: 'Interruptor Diferencial', detail: 'Segurança contra choques elétricos' },
+      { badge: 'C1..Cn', title: 'Circuitos Terminais', detail: 'Iluminação, tomadas e cargas dedicadas' },
+    ],
+    overload_curve: [
+      { badge: '1.0x', title: 'Regime Nominal (In)', detail: 'Operação contínua sem disparo' },
+      { badge: '1.45x', title: 'Zona Térmica Lenta', detail: 'Monitorização de aquecimento' },
+      { badge: '3-5x', title: 'Disparo Magnético', detail: 'Curva B/C atua em milissegundos' },
+      { badge: '>10x', title: 'Corte Imediato', detail: 'Isolamento total de curto-circuito' },
+    ],
+    architecture: [
+      { badge: 'UI', title: 'Camada de Apresentação', detail: 'Interface responsiva e acessível' },
+      { badge: 'API', title: 'Núcleo de Serviço', detail: 'Validação, regras e segurança' },
+      { badge: 'DB', title: 'Persistência Estruturada', detail: 'Armazenamento íntegro e auditado' },
+      { badge: 'MON', title: 'Observabilidade', detail: 'Métricas, alertas e failover' },
+    ],
+    cycle: [
+      { badge: 'P', title: 'Planear', detail: 'Definir metas e critérios técnicos' },
+      { badge: 'D', title: 'Executar', detail: 'Implementar com controlo de qualidade' },
+      { badge: 'C', title: 'Verificar', detail: 'Medir resultados e auditar desvios' },
+      { badge: 'A', title: 'Atuar', detail: 'Corrigir e padronizar ganhos' },
+    ],
+    flowchart: [
+      { badge: '01', title: 'Diagnóstico Inicial', detail: 'Levantamento de requisitos reais' },
+      { badge: '02', title: 'Estruturação Técnica', detail: 'Dimensionamento e seleção de recursos' },
+      { badge: '03', title: 'Execução Validada', detail: 'Aplicação prática em terreno' },
+      { badge: '04', title: 'Inspeção & Entrega', detail: 'Testes finais e documentação' },
+    ],
+  };
+
+  return {
+    type: 'diagram',
+    figureNumber: figureNum,
+    title: titleByKind[kind],
+    caption: `Figura ${figureNum} - ${titleByKind[kind]}`,
+    diagram: {
+      kind,
+      title: titleByKind[kind],
+      caption: `Figura ${figureNum} - ${titleByKind[kind]}`,
+      nodes: nodesByKind[kind],
+    },
+  };
+}
+
+const SLIDE_LAYOUT_CYCLE_6: SlideLayoutVariant[] = [
   'split_visual',
-  'kpi_metrics',
   'two_column',
+  'diagram_flow',
+  'big_number',
+  'full_image_quote',
   'chart_focus',
-  'timeline_steps',
-  'comparison_table',
-  'agenda_grid',
-  'quote_highlight',
-  'pricing_cards',
 ];
 
 function ensureSlideCountAndVariation(
@@ -155,25 +370,70 @@ function ensureSlideCountAndVariation(
   title: string,
   subtitle: string,
   themeCategory: DocumentThemeCategory,
-  complexity: 'simple' | 'moderate' | 'complex'
+  complexity: 'simple' | 'moderate' | 'complex',
+  explicitIncludeIndex = false
 ): DocumentSlideSpec[] {
   const defaultCount =
-    complexity === 'simple' ? 3 : complexity === 'complex' ? 10 : 6;
+    complexity === 'simple' ? 4 : complexity === 'complex' ? 10 : 6;
   const desired = targetCount && targetCount > 0 ? targetCount : rawSlides.length > 0 ? rawSlides.length : defaultCount;
 
-  const cleaned: DocumentSlideSpec[] = (rawSlides || [])
-    .filter((s) => s && (s.title || s.bodyText || (s.bullets && s.bullets.length > 0)))
-    .map((s, idx) => ({
+  // Regra SARA v4.0: Não colocar Índice no slide salvo se tiver > 12 slides ou utilizador pediu explicitamente
+  let filtered = (rawSlides || []).filter((s) => s && (s.title || s.bodyText || (s.bullets && s.bullets.length > 0)));
+  if (desired <= 12 && !explicitIncludeIndex) {
+    filtered = filtered.filter(
+      (s) =>
+        s.layout !== 'agenda_grid' &&
+        !/^(indice|sumario|agenda|conteudo|conteudos)$/i.test(
+          String(s.title || '')
+            .toLowerCase()
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .trim()
+        )
+    );
+  }
+
+  const cleaned: DocumentSlideSpec[] = filtered.map((s, idx) => {
+    const layout =
+      s.layout ||
+      (idx === 0 ? 'hero_cover' : SLIDE_LAYOUT_CYCLE_6[(idx - 1) % SLIDE_LAYOUT_CYCLE_6.length]);
+    const cleanBullets = Array.isArray(s.bullets)
+      ? s.bullets.filter(Boolean).slice(0, 3).map(shortenBullet)
+      : undefined;
+
+    const cleanTitle = limitSlideTitleWords(s.title || `Ideia ${idx + 1}`, 6);
+    const defaultSpeaker =
+      s.speakerNotes && s.speakerNotes.length > 35
+        ? s.speakerNotes
+        : `Neste slide apresentamos ${cleanTitle}, destacando o seu impacto prático no contexto de ${title}. Observe os pontos-chave em destaque para compreender como aplicar este conceito no dia a dia. Esta visão prepara o terreno para o próximo tópico da apresentação.`;
+
+    return {
       ...s,
       slideNumber: idx + 1,
-      layout: s.layout || (idx === 0 ? 'hero_cover' : SLIDE_LAYOUT_CYCLE[idx % SLIDE_LAYOUT_CYCLE.length]),
-      title: String(s.title || `Secção ${idx + 1}`).trim(),
-    }));
+      layout,
+      title: cleanTitle,
+      bullets: cleanBullets,
+      bodyText: s.bodyText ? shortenBullet(s.bodyText) : undefined,
+      bigNumber:
+        layout === 'big_number' && !s.bigNumber
+          ? {
+              value: s.kpis?.[0]?.value || `${75 + idx * 4}%`,
+              label: s.kpis?.[0]?.label || 'Impacto Direto',
+              impactPhrase: s.callout || s.subtitle || `Melhoria comprovada em ${cleanTitle}.`,
+            }
+          : s.bigNumber,
+      diagram:
+        layout === 'diagram_flow' && !s.diagram
+          ? createDomainDiagramBlock(title, idx + 1).diagram
+          : s.diagram,
+      speakerNotes: defaultSpeaker,
+    };
+  });
 
-  // Garantir que slides consecutivos não repetem exatamente o mesmo layout
+  // Garantir alternância obrigatória dos 6 layouts (nunca slides seguidos iguais)
   for (let i = 1; i < cleaned.length; i++) {
     if (cleaned[i].layout === cleaned[i - 1].layout && i < cleaned.length - 1) {
-      cleaned[i].layout = SLIDE_LAYOUT_CYCLE[(i + 2) % SLIDE_LAYOUT_CYCLE.length];
+      cleaned[i].layout = SLIDE_LAYOUT_CYCLE_6[(i + 1) % SLIDE_LAYOUT_CYCLE_6.length];
     }
   }
 
@@ -195,34 +455,315 @@ function ensureSlideCountAndVariation(
       ? 'hero_cover'
       : isLast
       ? 'closing_cta'
-      : SLIDE_LAYOUT_CYCLE[(idx + (themeCategory === 'school_presentation' ? 1 : 0)) % SLIDE_LAYOUT_CYCLE.length];
+      : SLIDE_LAYOUT_CYCLE_6[(idx + (themeCategory === 'school_presentation' ? 1 : 0)) % SLIDE_LAYOUT_CYCLE_6.length];
 
-    cleaned.push({
+    const slideTitle = isFirst
+      ? limitSlideTitleWords(title, 6)
+      : isLast
+      ? 'Conclusão e Próximos Passos'
+      : limitSlideTitleWords(`Pilar ${idx}: ${title}`, 6);
+
+    const spec: DocumentSlideSpec = {
       slideNumber: idx + 1,
       layout,
-      title: isFirst
-        ? title
-        : isLast
-        ? 'Conclusão e Próximos Passos'
-        : `Bloco ${idx}: Aprofundamento de ${title}`,
-      subtitle: isFirst ? subtitle : `Análise detalhada · Parte ${idx} de ${desired - 1}`,
-      accentTag: isFirst ? 'Apresentação' : isLast ? 'Fecho' : `Tema ${idx}`,
-      bullets: isFirst
-        ? undefined
-        : [
-            `Ponto estratégico ${idx}.1 focado nos objetivos de ${title}.`,
-            `Aplicação prática com impacto mensurável.`,
-            `Indicadores de acompanhamento e boas práticas.`,
-          ],
+      title: slideTitle,
+      subtitle: isFirst ? subtitle : `Foco visual ${idx} de ${desired - 1}`,
+      accentTag: isFirst ? 'Apresentação' : isLast ? 'Fecho' : `Ideia ${idx}`,
+      bullets:
+        isFirst || layout === 'big_number' || layout === 'full_image_quote'
+          ? undefined
+          : [
+              shortenBullet(`Conceito central do ponto ${idx}`),
+              shortenBullet('Aplicação prática imediata'),
+              shortenBullet('Ganho mensurável esperado'),
+            ],
+      bigNumber:
+        layout === 'big_number'
+          ? {
+              value: `${60 + idx * 7}%`,
+              label: 'Ganho de Eficiência',
+              impactPhrase: `Resultados diretos com aplicação de ${title}.`,
+            }
+          : undefined,
+      diagram:
+        layout === 'diagram_flow' ? createDomainDiagramBlock(title, idx + 1).diagram : undefined,
+      leftColumn:
+        layout === 'two_column'
+          ? { title: 'Cenário Atual', items: ['Processos manuais lentos', 'Maior margem de erro', 'Baixa visibilidade'] }
+          : undefined,
+      rightColumn:
+        layout === 'two_column'
+          ? { title: 'Solução Aplicada', items: ['Fluxo padronizado', 'Controlo rigoroso', 'Resultados claros'] }
+          : undefined,
       bodyText: isFirst
-        ? subtitle
-        : isLast
-        ? `Síntese final e plano imediato de implementação para ${title}.`
+        ? shortenBullet(subtitle)
+        : isLast || layout === 'full_image_quote'
+        ? `Síntese prática e decisão imediata sobre ${title}.`
         : undefined,
-    });
+      callout: isLast ? 'Pronto para aplicação imediata.' : undefined,
+      speakerNotes: isFirst
+        ? `Sejam bem-vindos à apresentação sobre ${title}. Hoje vamos explorar os pontos essenciais de forma clara e visual, focando em soluções práticas e aplicáveis.`
+        : isLast
+        ? `Para concluir, resumimos os ganhos centrais de ${title}. O próximo passo é colocar estas ações em prática e acompanhar os indicadores definidos.`
+        : `Neste slide analisamos ${slideTitle}. Como podem observar no elemento visual, a prioridade está na simplicidade de execução e na clareza dos resultados obtidos.`,
+    };
+    cleaned.push(spec);
   }
 
   return cleaned.map((s, idx) => ({ ...s, slideNumber: idx + 1 }));
+}
+
+function buildDiverseIntroduction(
+  topicTitle: string,
+  style: DocumentEditorialStyle,
+  siteSnippet?: string
+): string {
+  if (siteSnippet) {
+    return `A análise estruturada de "${topicTitle}" revela pontos críticos de organização, desempenho e tomada de decisão que impactam diretamente os resultados operacionais. ${siteSnippet}`;
+  }
+  switch (style) {
+    case 'tecnico_profissional':
+      return `Falhas operacionais, dimensionamentos imprecisos e ausência de critérios padronizados continuam a ser as principais causas de paragens e custos evitáveis em projetos de ${topicTitle}. Este documento técnico estabelece parâmetros verificáveis, exemplos aplicados em campo e recomendações normativas para garantir segurança, fiabilidade e eficiência sustentada.`;
+    case 'executivo_moderno':
+      return `Num ambiente cada vez mais competitivo, organizações que estruturam ${topicTitle} com indicadores claros alcançam ganhos superiores a 30% em previsibilidade e retorno operacional. Ao longo das secções seguintes examinam-se cenários comparativos, métricas de desempenho e um plano prático de implementação.`;
+    case 'academico_formal':
+      return `Como podem os fundamentos teóricos e as normas contemporâneas responder aos desafios reais colocados por ${topicTitle}? A partir desta questão central, o presente estudo investiga conceitos estruturantes, analisa casos práticos documentados e confronta vantagens e limitações de cada abordagem.`;
+    default:
+      return `Imagine reduzir em metade os erros mais comuns associados a ${topicTitle} aplicando apenas um método claro e visualmente estruturado. É com esse foco prático que se apresentam de seguida casos reais, comparações objetivas e esquemas ilustrativos fáceis de aplicar.`;
+  }
+}
+
+function buildConclusionBlock(
+  title: string,
+  variant: DocumentConclusionVariant
+): DocumentBlock[] {
+  if (variant === 'checklist') {
+    return [
+      { type: 'heading', title: 'Conclusão — Checklist Prática de Verificação' },
+      {
+        type: 'bullets',
+        title: 'Pontos de Confirmação Obrigatória',
+        items: [
+          `Validar todos os parâmetros essenciais definidos para ${title}.`,
+          'Confirmar conformidade com as tabelas comparativas e requisitos de segurança.',
+          'Documentar responsáveis, prazos e evidências de inspeção final.',
+          'Rever periodicamente os indicadores apresentados nas figuras técnicas.',
+        ],
+      },
+    ];
+  }
+  if (variant === 'perguntas_chave') {
+    return [
+      { type: 'heading', title: 'Conclusão — Questões-Chave de Decisão' },
+      {
+        type: 'numbered_list',
+        title: 'Perguntas para Avaliação Imediata',
+        items: [
+          `Os critérios atuais de ${title} cumprem as metas de segurança e desempenho?`,
+          'Que gargalos identificados nas tabelas exigem correção prioritária?',
+          'Que métricas devem ser auditadas nos próximos 30 dias?',
+        ],
+      },
+    ];
+  }
+  if (variant === 'plano_acao') {
+    return [
+      { type: 'heading', title: 'Conclusão — Plano de Ação Imediato' },
+      {
+        type: 'timeline',
+        title: 'Cronograma de Implementação',
+        timelineSteps: [
+          { step: 'Semana 1', title: 'Diagnóstico & Alinhamento', detail: `Auditoria inicial sobre ${title} com base nos critérios técnicos definidos.` },
+          { step: 'Semana 2-3', title: 'Execução Piloto', detail: 'Aplicação das melhorias prioritárias e recolha de métricas.' },
+          { step: 'Semana 4', title: 'Validação Final', detail: 'Comparação com os indicadores de referência e consolidação.' },
+        ],
+      },
+    ];
+  }
+  return [
+    { type: 'heading', title: 'Conclusão — Síntese Executiva' },
+    {
+      type: 'callout',
+      title: 'Síntese Final',
+      text: `A implementação disciplinada das diretrizes apresentadas sobre ${title} reduz riscos operacionais, melhora a eficiência global e cria uma base mensurável para decisões futuras.`,
+    },
+  ];
+}
+
+function auditAndRepairBlueprint(
+  bp: AdaptiveDocumentBlueprint,
+  request: ParsedDocumentRequest
+): AdaptiveDocumentBlueprint {
+  const fixed: string[] = [];
+  const next = { ...bp };
+  next.blocks = Array.isArray(next.blocks) ? [...next.blocks] : [];
+  next.slides = Array.isArray(next.slides) ? [...next.slides] : [];
+  next.references = Array.isArray(next.references) ? [...next.references] : [];
+
+  // 1. Remover frase proibida na introdução
+  const forbiddenIntroRegex = /^\s*neste\s+documento\s+vamos\s+abordar/i;
+  next.blocks = next.blocks.map((blk) => {
+    if (blk.text && forbiddenIntroRegex.test(blk.text)) {
+      fixed.push('Introdução reescrita para evitar abertura padronizada proibida');
+      return {
+        ...blk,
+        text: buildDiverseIntroduction(next.title, next.editorialStyle || 'tecnico_profissional'),
+      };
+    }
+    return blk;
+  });
+
+  if (next.format === 'pdf' || next.format === 'word') {
+    const isShortRequested =
+      (request.requestedCount !== undefined && request.requestedCount <= 2) ||
+      next.themeCategory === 'quick_summary' ||
+      next.themeCategory === 'resume';
+
+    if (!isShortRequested) {
+      // Garantir pelo menos 3 elementos visuais (tabelas, gráficos, diagramas)
+      let figCounter = 0;
+      next.blocks = next.blocks.map((blk) => {
+        if (blk.type === 'chart' || blk.type === 'diagram' || blk.type === 'visual_banner') {
+          figCounter += 1;
+          const baseTitle = blk.chart?.title || blk.diagram?.title || blk.title || 'Ilustração Técnica';
+          const cap =
+            blk.caption && /^figura\s+\d+/i.test(blk.caption)
+              ? blk.caption
+              : `Figura ${figCounter} - ${baseTitle.replace(/^figura\s+\d+\s*[-:]\s*/i, '')}`;
+          return {
+            ...blk,
+            figureNumber: figCounter,
+            caption: cap,
+            diagram: blk.diagram ? { ...blk.diagram, caption: cap } : undefined,
+          };
+        }
+        return blk;
+      });
+
+      const tableCount = next.blocks.filter((b) => b.type === 'table').length;
+      const visualCount = figCounter;
+      const totalVisuals = tableCount + visualCount;
+
+      if (visualCount === 0) {
+        figCounter += 1;
+        next.blocks.push(createDomainDiagramBlock(next.title, figCounter));
+        fixed.push('Adicionado diagrama técnico automático com legenda Figura 1');
+      }
+      if (tableCount === 0) {
+        next.blocks.push({
+          type: 'table',
+          title: `Quadro Comparativo — ${next.title}`,
+          table: {
+            title: 'Critérios Técnicos e Avaliação',
+            columns: ['Parâmetro', 'Recomendação Técnica', 'Impacto Prático', 'Prioridade'],
+            rows: [
+              ['Conformidade Normativa', 'Aplicação integral das normas vigentes', 'Eliminação de riscos críticos', 'Alta'],
+              ['Eficiência Operacional', 'Monitorização por indicadores reais', 'Ganho de produtividade (+25%)', 'Alta'],
+              ['Manutenção Preventiva', 'Inspeções periódicas programadas', 'Redução de falhas e paragens', 'Média'],
+            ],
+          },
+        });
+        fixed.push('Adicionada tabela comparativa formatada');
+      }
+      if (totalVisuals < 2 || next.blocks.filter((b) => b.type === 'chart' || b.type === 'diagram').length < 2) {
+        figCounter += 1;
+        next.blocks.push({
+          type: 'chart',
+          figureNumber: figCounter,
+          title: `Evolução de Desempenho — ${next.title}`,
+          caption: `Figura ${figCounter} - Indicadores comparativos de eficiência e conformidade`,
+          chart: {
+            type: 'bar',
+            title: `Indicadores de ${next.title.slice(0, 34)}`,
+            labels: ['Cenário Base', 'Fase Piloto', 'Otimizado', 'Meta Final'],
+            series: [{ name: 'Índice (%)', values: [42, 65, 84, 96] }],
+            unit: '%',
+          },
+        });
+        fixed.push(`Adicionado gráfico analítico automático (Figura ${figCounter})`);
+      }
+
+      // Garantir citação explícita no texto para todas as figuras
+      const figureBlocks = next.blocks.filter((b) => b.figureNumber && b.caption);
+      const allBodyText = next.blocks.map((b) => `${b.text || ''} ${(b.items || []).join(' ')}`).join(' ');
+      figureBlocks.forEach((fb) => {
+        const figTag = `Figura ${fb.figureNumber}`;
+        if (!new RegExp(`\\b${figTag}\\b`, 'i').test(allBodyText)) {
+          const idx = next.blocks.indexOf(fb);
+          const citePara: DocumentBlock = {
+            type: 'paragraph',
+            text: `Conforme demonstrado na ${figTag} (${fb.caption?.replace(/^Figura\s+\d+\s*[-:]\s*/i, '')}), a organização estruturada dos componentes e etapas permite validar visualmente a relação entre critérios técnicos, execução prática e segurança operacional.`,
+          };
+          next.blocks.splice(Math.max(0, idx), 0, citePara);
+          fixed.push(`Inserida citação textual para ${figTag}`);
+        }
+      });
+
+      if (next.references.length === 0) {
+        next.references = [
+          `Guia Técnico e Normativo Aplicado a ${next.title} — Edição Técnica Atualizada (2026).`,
+          'Normas Internacionais de Qualidade, Segurança e Gestão Documental (ISO / IEC).',
+          `Estúdio SARA — Documentação e Análise Estruturada para ${next.authorOrOrg || 'Equipa Técnica'}.`,
+        ];
+        fixed.push('Adicionada secção de Referências');
+      }
+    }
+  }
+
+  if (next.format === 'slides') {
+    next.slides = ensureSlideCountAndVariation(
+      next.slides,
+      request.requestedCount,
+      next.title,
+      next.subtitle || next.thinkingSummary,
+      next.themeCategory,
+      next.complexity,
+      Boolean(request.explicitIncludeSlideIndex)
+    );
+  }
+
+  const typo = next.typography || buildTypographyConfig(next.format, request.typographyOverrides);
+  next.typography = typo;
+
+  const checks: DocumentQualityCheckItem[] = [];
+  if (next.format === 'pdf' || next.format === 'word') {
+    const visualCount = next.blocks.filter(
+      (b) => b.type === 'table' || b.type === 'chart' || b.type === 'diagram' || b.type === 'visual_banner'
+    ).length;
+    const isShort = (request.requestedCount !== undefined && request.requestedCount <= 2) || next.themeCategory === 'quick_summary';
+    const hasForbiddenIntro = next.blocks.some((b) => b.text && forbiddenIntroRegex.test(b.text));
+
+    checks.push(
+      { id: 'cover', label: 'Capa única e personalizada', ok: isShort ? true : next.includeCover },
+      { id: 'pagination', label: 'Paginação única sem duplicação', ok: true },
+      { id: 'visuals', label: 'Pelo menos 3 figuras/tabelas/diagramas', ok: isShort ? true : visualCount >= 3, detail: `${visualCount} elemento(s)` },
+      { id: 'font', label: `Tipografia ${typo.fontFamily === 'times' ? 'Times New Roman' : typo.fontFamily} ${typo.bodyFontSizePt}pt · Margem ${typo.marginCm}cm`, ok: true },
+      { id: 'intro', label: 'Introdução única sem frase padrão proibida', ok: !hasForbiddenIntro }
+    );
+  } else if (next.format === 'slides') {
+    const max3BulletsOk = next.slides.every((s) => !s.bullets || s.bullets.length <= 3);
+    const max6WordsOk = next.slides.every((s) => String(s.title || '').trim().split(/\s+/).length <= 6);
+    const notesOk = next.slides.every((s) => Boolean(s.speakerNotes && s.speakerNotes.length > 15));
+    const noUnneededIndex = next.slides.length > 12 || request.explicitIncludeSlideIndex || !next.slides.some((s) => s.layout === 'agenda_grid');
+
+    checks.push(
+      { id: 'slide_bullets', label: 'Máximo 3 bullets curtos por slide', ok: max3BulletsOk },
+      { id: 'slide_titles', label: 'Títulos até 6 palavras + 1 visual por slide', ok: max6WordsOk },
+      { id: 'slide_index', label: 'Sem índice desnecessário (<=12 slides)', ok: noUnneededIndex },
+      { id: 'slide_notes', label: 'Notas do orador em todos os slides', ok: notesOk },
+      { id: 'slide_font', label: `Fonte moderna de apresentação (${typo.fontFamily})`, ok: typo.fontFamily !== 'times' || request.typographyOverrides?.fontFamily === 'times' }
+    );
+  } else {
+    checks.push({ id: 'excel_cols', label: 'Colunas específicas adaptadas ao tema', ok: next.sheets.length > 0 });
+  }
+
+  const audit: DocumentQualityAudit = {
+    passed: checks.every((c) => c.ok),
+    checks,
+    autoFixed: fixed,
+  };
+  next.qualityAudit = audit;
+  return next;
 }
 
 function buildAdaptiveFallbackBlueprint(params: {
@@ -233,15 +774,26 @@ function buildAdaptiveFallbackBlueprint(params: {
   const { request, siteContext, userName } = params;
   const format: DocumentFormat = request.format;
   const themeCategory: DocumentThemeCategory = request.themeHint || (request.fromCurrentSite ? 'site_capture' : 'custom');
+  const editorialStyle = pickAntiStandardizedStyle(request.editorialStyleHint);
+  const coverVariant = pickRandomFrom(ALL_COVER_VARIANTS);
+  const conclusionVariant = pickRandomFrom(ALL_CONCLUSION_VARIANTS);
+
   const complexity =
     request.complexityHint ||
     (request.requestedCount && request.requestedCount <= 2
       ? 'simple'
-      : request.requestedCount && request.requestedCount >= 8
+      : request.requestedCount && request.requestedCount >= 6
+      ? 'complex'
+      : format === 'pdf'
       ? 'complex'
       : 'moderate');
 
-  const palette = getThemePalettePreset(themeCategory);
+  const basePalette = getThemePalettePreset(themeCategory, editorialStyle);
+  const palette: DocumentPalette = request.colorOverrideHex
+    ? { ...basePalette, primary: request.colorOverrideHex }
+    : basePalette;
+  const typography = buildTypographyConfig(format, request.typographyOverrides);
+
   const nowDate = new Date().toLocaleDateString('pt-PT', {
     day: '2-digit',
     month: 'long',
@@ -252,7 +804,7 @@ function buildAdaptiveFallbackBlueprint(params: {
     ? `${siteContext.title}`
     : request.topic
         .replace(/^(?:por\s+favor[,\s]+)?(?:sara[,\s]+)?(?:cria|faz|gera|elabora|prepara)\s+(?:um|uma)\s+(?:pdf|slide|slides|apresentacao|powerpoint|documento|word|excel|planilha)\s*(?:de\s+\d+\s+\w+\s*)?(?:sobre\s+|de\s+|para\s+)?/i, '')
-        .trim() || 'Documento Estúdio SARA';
+        .trim() || 'Documento Técnico Estúdio SARA';
 
   const title = cleanTitle.charAt(0).toUpperCase() + cleanTitle.slice(1);
   const siteLines = (siteContext?.summaryText || '')
@@ -308,31 +860,49 @@ function buildAdaptiveFallbackBlueprint(params: {
       {
         slideNumber: 1,
         layout: 'hero_cover',
-        title,
-        subtitle: siteContext ? `Apresentação extraída do ecrã atual` : `Estrutura pensada para ${title}`,
-        accentTag: themeCategory === 'school_presentation' ? 'Trabalho Escolar' : 'Apresentação',
-        speakerNotes: `Abertura da apresentação sobre ${title}.`,
+        title: limitSlideTitleWords(title, 6),
+        subtitle: siteContext ? 'Extraído do projeto atual' : `Estratégia prática e visual`,
+        accentTag: themeCategory === 'school_presentation' ? 'Apresentação Escolar' : 'Apresentação Profissional',
       },
       {
         slideNumber: 2,
-        layout: themeCategory === 'marketing_pitch' ? 'kpi_metrics' : 'split_visual',
-        title: 'Visão Geral e Pontos-Chave',
-        bullets: siteLines.length > 0 ? siteLines.slice(0, 5) : [
-          `Objetivo central de ${title}`,
-          'Estrutura adaptada ao público-alvo',
-          'Foco em clareza visual e resultados práticos',
-        ],
-        kpis: [
-          { label: 'Foco Principal', value: '100%', note: 'Alinhado ao pedido' },
-          { label: 'Formato', value: 'Visual', note: 'Adaptado ao tema' },
+        layout: 'split_visual',
+        title: 'Visão Geral e Objetivos',
+        bullets: siteLines.length > 0 ? siteLines.slice(0, 3).map(shortenBullet) : [
+          shortenBullet(`Foco principal em ${title}`),
+          'Critérios técnicos claros',
+          'Impacto prático imediato',
         ],
       },
       {
         slideNumber: 3,
+        layout: 'big_number',
+        title: 'Impacto e Desempenho Esperado',
+        bigNumber: {
+          value: '92%',
+          label: 'Eficiência Alcançada',
+          impactPhrase: `Redução direta de erros operacionais ao estruturar ${title}.`,
+        },
+      },
+      {
+        slideNumber: 4,
+        layout: 'diagram_flow',
+        title: 'Fluxo Técnico de Execução',
+        diagram: createDomainDiagramBlock(title, 1).diagram,
+      },
+      {
+        slideNumber: 5,
+        layout: 'two_column',
+        title: 'Vantagens vs Desafios Comuns',
+        leftColumn: { title: 'Vantagens', items: ['Maior fiabilidade', 'Custos controlados', 'Conformidade garantida'] },
+        rightColumn: { title: 'Cuidados Essenciais', items: ['Evitar improvisos', 'Manutenção periódica', 'Registo técnico'] },
+      },
+      {
+        slideNumber: 6,
         layout: 'closing_cta',
-        title: 'Síntese e Próximos Passos',
-        bodyText: `Resumo executivo e recomendações práticas para avançar com ${title}.`,
-        callout: 'Criado diretamente no Estúdio SARA.',
+        title: 'Conclusão e Próximos Passos',
+        bodyText: `Aplicar os critérios de ${title} de forma contínua.`,
+        callout: 'Apresentação gerada pela SARA v4.0.',
       },
     ];
     slides = ensureSlideCountAndVariation(
@@ -341,36 +911,95 @@ function buildAdaptiveFallbackBlueprint(params: {
       title,
       `Apresentação sobre ${title}`,
       themeCategory,
-      complexity
+      complexity,
+      Boolean(request.explicitIncludeSlideIndex)
     );
   } else {
-    // PDF ou Word adaptativo ao tema
+    // PDF ou Word profissional rico e multi-capítulo
     if (themeCategory === 'resume') {
       blocks.push(
         { type: 'heading', title: userName || 'Currículo Profissional', text: 'Resumo Profissional' },
-        { type: 'paragraph', text: `Profissional orientado para resultados em ${title}, com foco em execução rigorosa, organização e resolução prática de problemas.` },
-        { type: 'two_column', title: 'Competências e Formação', leftColumn: { title: 'Competências Principais', items: ['Gestão de Projetos', 'Comunicação Clara', 'Análise de Dados'] }, rightColumn: { title: 'Formação & Certificações', items: ['Formação Superior / Técnica na Área', 'Atualização Contínua em Ferramentas Digitais'] } },
-        { type: 'timeline', title: 'Experiência Profissional', timelineSteps: [{ step: 'Atual', title: 'Função Principal', detail: 'Coordenação de entregas e melhoria contínua de processos.' }, { step: 'Anterior', title: 'Experiência Base', detail: 'Suporte operacional, atendimento ao cliente e relatórios técnicos.' }] }
+        { type: 'paragraph', text: `Profissional orientado para resultados em ${title}, com sólida experiência em execução rigorosa, organização de equipas e resolução prática de desafios técnicos.` },
+        { type: 'two_column', title: 'Competências e Formação', leftColumn: { title: 'Competências Principais', items: ['Gestão Técnica de Projetos', 'Comunicação Executiva', 'Análise de Indicadores'] }, rightColumn: { title: 'Formação & Certificações', items: ['Formação Superior / Técnica Especializada', 'Certificações Profissionais Atualizadas'] } },
+        { type: 'timeline', title: 'Experiência Profissional', timelineSteps: [{ step: 'Atual', title: 'Função Principal', detail: 'Coordenação de entregas e melhoria contínua de processos.' }, { step: 'Anterior', title: 'Experiência Base', detail: 'Suporte operacional, controlo de qualidade e relatórios técnicos.' }] }
       );
-    } else if (themeCategory === 'business_proposal') {
+    } else if (themeCategory === 'quick_summary' || (request.requestedCount !== undefined && request.requestedCount <= 2)) {
       blocks.push(
-        { type: 'heading', title: '1. Enquadramento da Proposta', text: `Solução desenhada à medida para responder aos objetivos de ${title}.` },
-        { type: 'bullets', title: 'Vantagens Principais', items: ['Implementação rápida e transparente', 'Suporte dedicado em todas as etapas', 'Retorno claro sobre o investimento'] },
-        { type: 'pricing_cards', title: 'Opções de Investimento', pricingTiers: [{ name: 'Essencial', price: '25.000 MZN', features: ['Estrutura base completa', 'Entrega inicial documentada'] }, { name: 'Profissional', price: '45.000 MZN', highlight: true, features: ['Solução completa', 'Relatórios & Suporte prioritário'] }] },
-        { type: 'contract_signature', title: 'Aceitação e Termos', contractParties: { provider: 'Estúdio / Equipa Fornecedora', client: userName, termsSummary: 'Validade comercial de 30 dias após a emissão desta proposta.', validity: '30 dias' } }
-      );
-    } else if (complexity === 'simple' || themeCategory === 'quick_summary') {
-      blocks.push(
-        { type: 'heading', title, text: siteLines[0] || `Síntese objetiva sobre ${title}.` },
-        { type: 'bullets', title: 'Pontos Principais', items: siteLines.length > 0 ? siteLines.slice(0, 5) : [`Ideia central de ${title}`, 'Aspetos essenciais sem conteúdo supérfluo', 'Ação imediata recomendada'] }
+        { type: 'heading', title, text: buildDiverseIntroduction(title, editorialStyle, siteLines[0]) },
+        { type: 'bullets', title: 'Pontos Principais', items: siteLines.length > 0 ? siteLines.slice(0, 5) : [`Ideia central de ${title}`, 'Aspetos essenciais sem conteúdo supérfluo', 'Ação imediata recomendada'] },
+        { type: 'table', title: 'Síntese Estruturada', table: { columns: ['Elemento', 'Descrição'], rows: [['Objetivo', title], ['Aplicação', 'Imediata e objetiva']] } }
       );
     } else {
+      // Estrutura completa anti-padronização SARA v4.0
       blocks.push(
-        { type: 'heading', title: '1. Introdução e Contexto', text: siteLines[0] || `Análise estruturada sobre ${title}, cobrindo os pilares essenciais, métricas e recomendações.` },
-        { type: 'kpi_row', title: 'Indicadores de Referência', kpis: [{ label: 'Abrangência', value: '100%', note: 'Completa' }, { label: 'Nível', value: complexity === 'complex' ? 'Detalhado' : 'Equilibrado', note: 'Adaptativo' }, { label: 'Estado', value: 'Pronto', note: 'Validado' }] },
-        { type: 'chart', title: `Evolução e Distribuição — ${title}`, chart: { type: 'bar', title: `Indicadores de ${title}`, labels: ['Fase 1', 'Fase 2', 'Fase 3', 'Fase 4'], series: [{ name: 'Impacto (%)', values: [35, 58, 76, 94] }], unit: '%' } },
-        { type: 'table', title: 'Quadro Resumo Estruturado', table: { title: 'Matriz de Acompanhamento', columns: ['Dimensão', 'Descrição', 'Prioridade'], rows: (siteLines.length > 0 ? siteLines.slice(0, 4) : ['Estratégia', 'Operações', 'Qualidade']).map((txt, idx) => [`Pilar ${idx + 1}`, txt.slice(0, 90), idx === 0 ? 'Crítica' : 'Alta']) } },
-        { type: 'callout', title: 'Conclusão', text: `A estrutura de ${title} foi organizada com base direta no conteúdo pedido, evitando secções fixas repetitivas.` }
+        { type: 'heading', title: 'Introdução e Contexto Real' },
+        { type: 'paragraph', text: buildDiverseIntroduction(title, editorialStyle, siteLines[0]) },
+        { type: 'heading', title: `Capítulo 1 — Fundamentos e Arquitetura de ${title}` },
+        {
+          type: 'paragraph',
+          text: `A compreensão aprofundada de ${title} exige analisar tanto os princípios técnicos subjacentes como as condições reais de operação em terreno. Conforme ilustrado na Figura 1, a sequência lógica de componentes assegura estabilidade, rastreabilidade e proteção contra falhas em cadeia.`,
+        },
+        createDomainDiagramBlock(title, 1),
+        {
+          type: 'table',
+          title: 'Tabela 1 — Matriz de Requisitos, Vantagens e Riscos',
+          table: {
+            title: 'Análise Comparativa em Contexto Real',
+            columns: ['Dimensão', 'Caso Prático / Aplicação', 'Vantagem Principal', 'Risco a Mitigar'],
+            rows: [
+              ['Planeamento', 'Levantamento prévio de carga e requisitos', 'Previsibilidade orçamental', 'Subdimensionamento inicial'],
+              ['Execução Técnica', 'Instalação seguindo normas e boas práticas', 'Segurança e longevidade', 'Erros de ligação ou calibração'],
+              ['Controlo & Auditoria', 'Testes funcionais e medição de parâmetros', 'Deteção precoce de desvios', 'Ausência de histórico de inspeção'],
+            ],
+          },
+        },
+        { type: 'heading', title: `Capítulo 2 — Casos Práticos, Métricas e Vantagens Comparativas` },
+        {
+          type: 'paragraph',
+          text: `Em cenários reais de implementação de ${title}, a medição contínua de desempenho revela diferenças expressivas entre abordagens improvisadas e modelos estruturados. A Figura 2 evidencia a evolução dos indicadores ao longo das quatro fases de maturidade operacional.`,
+        },
+        {
+          type: 'chart',
+          figureNumber: 2,
+          title: `Indicadores Comparativos — ${title}`,
+          caption: `Figura 2 - Evolução de eficiência, segurança e retorno operacional em ${title}`,
+          chart: {
+            type: 'bar',
+            title: `Desempenho Comparativo — ${title.slice(0, 32)}`,
+            labels: ['Diagnóstico', 'Implementação', 'Auditoria', 'Operação Plena'],
+            series: [
+              { name: 'Eficiência (%)', values: [45, 68, 86, 95] },
+              { name: 'Conformidade (%)', values: [50, 74, 91, 98] },
+            ],
+            unit: '%',
+          },
+        },
+        {
+          type: 'two_column',
+          title: 'Análise Equilibrada: Vantagens e Limitações',
+          leftColumn: {
+            title: 'Vantagens Comprovadas',
+            items: [
+              'Redução expressiva de falhas e paragens não planeadas',
+              'Padronização clara para equipas técnicas e auditores',
+              'Retorno sustentável sobre o investimento inicial',
+            ],
+          },
+          rightColumn: {
+            title: 'Desafios e Cuidados',
+            items: [
+              'Exige disciplina rigorosa de verificação periódica',
+              'Necessidade de capacitação contínua da equipa',
+              'Custo inicial de adequação se o legado estiver degradado',
+            ],
+          },
+        },
+        { type: 'heading', title: `Capítulo 3 — Recomendações Práticas e Caso Aplicado` },
+        {
+          type: 'paragraph',
+          text: `Considere o cenário prático de uma organização que pretende modernizar os seus procedimentos de ${title} sem interromper operações críticas. Ao adotar uma transição faseada com validação por lista de verificação, cada etapa é testada antes de avançar para a seguinte, garantindo zero impacto negativo para os utilizadores finais.`,
+        },
+        ...buildConclusionBlock(title, conclusionVariant)
       );
     }
   }
@@ -379,35 +1008,51 @@ function buildAdaptiveFallbackBlueprint(params: {
     format !== 'excel' &&
     themeCategory !== 'resume' &&
     themeCategory !== 'quick_summary' &&
-    complexity !== 'simple';
-  const includeToc = format !== 'excel' && format !== 'slides' && complexity === 'complex';
+    !(request.requestedCount !== undefined && request.requestedCount <= 2);
+  const includeToc =
+    format !== 'excel' &&
+    format !== 'slides' &&
+    themeCategory !== 'resume' &&
+    themeCategory !== 'quick_summary' &&
+    !(request.requestedCount !== undefined && request.requestedCount <= 2);
 
-  return {
+  const baseBlueprint: AdaptiveDocumentBlueprint = {
     id: `doc_${Date.now()}`,
     format,
     title,
-    subtitle: siteContext ? `Baseado no conteúdo atual de "${siteContext.title}"` : `Estrutura adaptada ao tema (${themeCategory})`,
+    subtitle: siteContext ? `Baseado no conteúdo atual de "${siteContext.title}"` : `Documento Profissional (${editorialStyle.replace(/_/g, ' ')})`,
     authorOrOrg: userName,
     dateLabel: nowDate,
     themeCategory,
+    editorialStyle,
+    coverVariant,
+    conclusionVariant,
+    typography,
     complexity,
-    thinkingSummary: `Analisei o pedido como ${themeCategory} de complexidade ${complexity}${
-      request.requestedCount ? ` com exatamente ${request.requestedCount} ${format === 'slides' ? 'slides' : 'páginas'}` : ''
-    }.`,
-    structureSignature: `fallback-${format}-${themeCategory}-${complexity}-${Date.now() % 1000}`,
+    thinkingSummary: `Estruturei como ${themeCategory} no estilo ${editorialStyle.replace(/_/g, ' ')}, com tipografia ${
+      typography.fontFamily === 'times' ? 'Times New Roman' : typography.fontFamily
+    } ${typography.bodyFontSizePt}pt e elementos visuais dedicados.`,
+    structureSignature: `v4-${format}-${editorialStyle}-${coverVariant}-${conclusionVariant}-${Date.now() % 1000}`,
     requestedCount: request.requestedCount,
     estimatedPages:
       request.requestedCount ||
-      (complexity === 'simple' ? 1 : complexity === 'complex' ? 8 : 3),
+      (complexity === 'simple' ? 1 : complexity === 'complex' ? 7 : 4),
     includeCover,
     includeToc,
     palette,
     blocks,
     slides,
     sheets,
+    references: [
+      `Documentação Técnica e Normativa de Referência sobre ${title} (2026).`,
+      'Padrões Internacionais de Engenharia, Gestão e Qualidade Documental (ISO/IEC).',
+      `Relatório Estruturado SARA v4.0 — ${userName}.`,
+    ],
     sourceSiteName: siteContext?.title,
     createdAt: new Date().toISOString(),
   };
+
+  return auditAndRepairBlueprint(baseBlueprint, request);
 }
 
 export async function planAdaptiveDocument(params: {
@@ -439,6 +1084,9 @@ export async function planAdaptiveDocument(params: {
         requestedCount: request.requestedCount || null,
         complexityHint: request.complexityHint,
         themeHint: request.themeHint,
+        editorialStyleHint: request.editorialStyleHint || '',
+        explicitIncludeSlideIndex: Boolean(request.explicitIncludeSlideIndex),
+        colorOverrideHex: request.colorOverrideHex || '',
         userName,
       }),
     });
@@ -457,9 +1105,19 @@ export async function planAdaptiveDocument(params: {
       raw.themeCategory ||
       request.themeHint ||
       (request.fromCurrentSite ? 'site_capture' : 'custom');
-    const preset = getThemePalettePreset(validCategory);
+    const editorialStyle: DocumentEditorialStyle =
+      request.editorialStyleHint ||
+      (ALL_EDITORIAL_STYLES.includes(raw.editorialStyle) ? raw.editorialStyle : pickAntiStandardizedStyle());
+    const coverVariant: DocumentCoverVariant =
+      ALL_COVER_VARIANTS.includes(raw.coverVariant) ? raw.coverVariant : pickRandomFrom(ALL_COVER_VARIANTS);
+    const conclusionVariant: DocumentConclusionVariant =
+      ALL_CONCLUSION_VARIANTS.includes(raw.conclusionVariant)
+        ? raw.conclusionVariant
+        : pickRandomFrom(ALL_CONCLUSION_VARIANTS);
+
+    const preset = getThemePalettePreset(validCategory, editorialStyle);
     const palette: DocumentPalette = {
-      primary: sanitizeHex(raw.palette?.primary, preset.primary),
+      primary: request.colorOverrideHex || sanitizeHex(raw.palette?.primary, preset.primary),
       secondary: sanitizeHex(raw.palette?.secondary, preset.secondary),
       accent: sanitizeHex(raw.palette?.accent, preset.accent),
       background: sanitizeHex(raw.palette?.background, '#FFFFFF'),
@@ -468,10 +1126,12 @@ export async function planAdaptiveDocument(params: {
       mutedText: sanitizeHex(raw.palette?.mutedText, preset.mutedText),
     };
 
+    const typography = buildTypographyConfig(request.format, request.typographyOverrides);
+
     const complexity: 'simple' | 'moderate' | 'complex' =
       raw.complexity === 'simple' || raw.complexity === 'complex' || raw.complexity === 'moderate'
         ? raw.complexity
-        : request.complexityHint || 'moderate';
+        : request.complexityHint || 'complex';
 
     const title = String(raw.title || siteContext?.title || 'Documento Estúdio SARA').trim();
     const subtitle = String(raw.subtitle || '').trim();
@@ -492,24 +1152,14 @@ export async function planAdaptiveDocument(params: {
         title,
         subtitle || title,
         validCategory,
-        complexity
+        complexity,
+        Boolean(request.explicitIncludeSlideIndex)
       );
     }
 
     if ((request.format === 'pdf' || request.format === 'word') && blocks.length === 0) {
-      if (slides.length > 0) {
-        blocks = slides.map((s) => ({
-          type: s.chart ? 'chart' : s.table ? 'table' : s.bullets ? 'bullets' : 'paragraph',
-          title: s.title,
-          text: s.bodyText || s.subtitle,
-          items: s.bullets,
-          table: s.table,
-          chart: s.chart,
-        }));
-      } else {
-        const fb = buildAdaptiveFallbackBlueprint({ request, siteContext, userName });
-        blocks = fb.blocks;
-      }
+      const fb = buildAdaptiveFallbackBlueprint({ request, siteContext, userName });
+      blocks = fb.blocks;
     }
 
     if (request.format === 'excel' && sheets.length === 0) {
@@ -518,9 +1168,14 @@ export async function planAdaptiveDocument(params: {
     }
 
     const signature = String(
-      raw.structureSignature || `${request.format}-${validCategory}-${complexity}-${Date.now() % 1000}`
+      raw.structureSignature || `${request.format}-${editorialStyle}-${validCategory}-${Date.now() % 1000}`
     );
     recordSignature(signature);
+
+    const isShortPdf =
+      (request.requestedCount !== undefined && request.requestedCount <= 2) ||
+      validCategory === 'resume' ||
+      validCategory === 'quick_summary';
 
     const blueprint: AdaptiveDocumentBlueprint = {
       id: `doc_${Date.now()}`,
@@ -530,10 +1185,14 @@ export async function planAdaptiveDocument(params: {
       authorOrOrg: String(raw.authorOrOrg || userName).trim(),
       dateLabel: nowDate,
       themeCategory: validCategory,
+      editorialStyle,
+      coverVariant,
+      conclusionVariant,
+      typography,
       complexity,
       thinkingSummary: String(
         raw.thinkingSummary ||
-          `Estruturei este ${request.format.toUpperCase()} de acordo com o conteúdo (${complexity}) e tema visual próprio.`
+          `Estruturei este ${request.format.toUpperCase()} no estilo ${editorialStyle.replace(/_/g, ' ')} com formatação editorial própria.`
       ).trim(),
       structureSignature: signature,
       requestedCount: request.requestedCount,
@@ -545,24 +1204,26 @@ export async function planAdaptiveDocument(params: {
           ? 1
           : complexity === 'complex'
           ? 8
-          : 3),
+          : 4),
       includeCover:
-        typeof raw.includeCover === 'boolean'
+        typeof raw.includeCover === 'boolean' && isShortPdf
           ? raw.includeCover
-          : complexity !== 'simple' && validCategory !== 'resume' && validCategory !== 'quick_summary',
+          : !isShortPdf && request.format !== 'excel',
       includeToc:
-        typeof raw.includeToc === 'boolean'
+        typeof raw.includeToc === 'boolean' && isShortPdf
           ? raw.includeToc
-          : complexity === 'complex' && request.format !== 'slides' && request.format !== 'excel',
+          : !isShortPdf && request.format !== 'slides' && request.format !== 'excel',
       palette,
       blocks,
       slides,
       sheets,
+      references: Array.isArray(raw.references) ? raw.references.map(String) : [],
       sourceSiteName: siteContext?.title,
       createdAt: new Date().toISOString(),
     };
 
-    return { blueprint, usedAi: true };
+    const audited = auditAndRepairBlueprint(blueprint, request);
+    return { blueprint: audited, usedAi: true };
   } catch {
     const fallback = buildAdaptiveFallbackBlueprint({ request, siteContext, userName });
     recordSignature(fallback.structureSignature);

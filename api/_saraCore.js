@@ -910,7 +910,7 @@ ${filesText}`,
   };
 }
 
-export async function runSaraConversation(ai, body) {
+export function buildSaraConversationRequest(body) {
   const {
     contents,
     system_instruction,
@@ -920,6 +920,70 @@ export async function runSaraConversation(ai, body) {
     files,
     consoleLogs,
     history,
+    agentMode,
+    screenContext,
+    userIdentity,
+  } = body || {};
+
+  let finalContents = contents;
+  if (!finalContents) {
+    const turns = [];
+    if (Array.isArray(history)) {
+      for (const m of history.slice(-8)) {
+        if (m?.text) {
+          turns.push({
+            role: m.sender === 'user' ? 'user' : 'model',
+            parts: [{ text: String(m.text) }],
+          });
+        }
+      }
+    }
+    const parts = [];
+    if (imageBase64) {
+      parts.push({
+        inlineData: {
+          data: imageBase64.includes(',') ? imageBase64.split(',')[1] : imageBase64,
+          mimeType: mimeType || 'image/jpeg',
+        },
+      });
+    }
+    const fileList = files ? Object.keys(files).join(', ') : '';
+    const errSummary =
+      Array.isArray(consoleLogs) && consoleLogs.some((l) => l.level === 'error')
+        ? `\nErros recentes no preview: ${consoleLogs
+            .filter((l) => l.level === 'error')
+            .slice(-3)
+            .map((l) => l.message)
+            .join(' | ')}`
+        : '';
+
+    const modePrefix = agentMode === 'manual' ? '[MODO MANUAL ATIVO] ' : '';
+    const screenInfo = screenContext
+      ? `\nEstado da plataforma: separador=${screenContext.activeTab}, preview=${screenContext.previewDevice}, telaCheia=${Boolean(screenContext.isEditorFullscreen)}, projetoAtual="${screenContext.projectName}", projetos="${(screenContext.availableProjects || []).join(', ')}".`
+      : '';
+    const explicitKgInChat = /\b(kg\s*services|lembra\s+da\s+kg|dados\s+da\s+kg)\b/i.test(prompt || '');
+    const memInfo = explicitKgInChat
+      ? '\n[Dado pedido pelo utilizador: KG Services WhatsApp 878 468 124]'
+      : '';
+
+    const repeatHint = buildAntiRepetitionHint(prompt, history);
+    parts.push({
+      text: `${modePrefix}${prompt || 'Olá, Sara!'}${screenInfo}${fileList ? `\nFicheiros atuais: ${fileList}` : ''}${memInfo}${errSummary}${repeatHint}\n[Responde em português formal simples, claro e direto, entendendo a INTENÇÃO real do pedido. Usa frases curtas e diretas terminadas em ponto final para voz imediata. ZERO gírias, ZERO repetição da pergunta, varia abertura e tom. Se o utilizador pedir qualquer ação na plataforma, inclui <SARA_ACTIONS>[...]</SARA_ACTIONS>.]`,
+    });
+    turns.push({ role: 'user', parts });
+    finalContents = turns;
+  }
+
+  const systemText =
+    system_instruction?.parts?.[0]?.text || getSaraCorePrompt(userIdentity, body);
+
+  return { finalContents, systemText };
+}
+
+export async function runSaraConversation(ai, body) {
+  const {
+    prompt,
+    files,
     agentMode,
     screenContext,
     kickoff,
@@ -971,57 +1035,7 @@ Responde como Sara (inteligente, próxima, criativa e profissional — ${isOwner
     };
   }
 
-  let finalContents = contents;
-  if (!finalContents) {
-    const turns = [];
-    if (Array.isArray(history)) {
-      for (const m of history.slice(-8)) {
-        if (m?.text) {
-          turns.push({
-            role: m.sender === 'user' ? 'user' : 'model',
-            parts: [{ text: String(m.text) }],
-          });
-        }
-      }
-    }
-    const parts = [];
-    if (imageBase64) {
-      parts.push({
-        inlineData: {
-          data: imageBase64.includes(',') ? imageBase64.split(',')[1] : imageBase64,
-          mimeType: mimeType || 'image/jpeg',
-        },
-      });
-    }
-    const fileList = files ? Object.keys(files).join(', ') : '';
-    const errSummary =
-      Array.isArray(consoleLogs) && consoleLogs.some((l) => l.level === 'error')
-        ? `\nErros recentes no preview: ${consoleLogs
-            .filter((l) => l.level === 'error')
-            .slice(-3)
-            .map((l) => l.message)
-            .join(' | ')}`
-        : '';
-
-    const modePrefix = agentMode === 'manual' ? '[MODO MANUAL ATIVO] ' : '';
-    const screenInfo = screenContext
-      ? `\nEstado da plataforma: separador=${screenContext.activeTab}, preview=${screenContext.previewDevice}, telaCheia=${Boolean(screenContext.isEditorFullscreen)}, projetoAtual="${screenContext.projectName}", projetos="${(screenContext.availableProjects || []).join(', ')}".`
-      : '';
-    const explicitKgInChat = /\b(kg\s*services|lembra\s+da\s+kg|dados\s+da\s+kg)\b/i.test(prompt || '');
-    const memInfo = explicitKgInChat
-      ? '\n[Dado pedido pelo utilizador: KG Services WhatsApp 878 468 124]'
-      : '';
-
-    const repeatHint = buildAntiRepetitionHint(prompt, history);
-    parts.push({
-      text: `${modePrefix}${prompt || 'Olá, Sara!'}${screenInfo}${fileList ? `\nFicheiros atuais: ${fileList}` : ''}${memInfo}${errSummary}${repeatHint}\n[Responde em português formal simples, claro e direto, entendendo a INTENÇÃO real do pedido. ZERO gírias, ZERO repetição da pergunta, varia abertura e tom. Se o utilizador pedir qualquer ação na plataforma, inclui <SARA_ACTIONS>[...]</SARA_ACTIONS>.]`,
-    });
-    turns.push({ role: 'user', parts });
-    finalContents = turns;
-  }
-
-  const systemText =
-    system_instruction?.parts?.[0]?.text || getSaraCorePrompt(userIdentity, body);
+  const { finalContents, systemText } = buildSaraConversationRequest(body);
 
   const { response, modelUsed } = await generateWithFailover(
     ai,
@@ -1045,6 +1059,74 @@ Responde como Sara (inteligente, próxima, criativa e profissional — ${isOwner
     reply: response.text || '',
     modelUsed,
   };
+}
+
+export async function streamSaraConversation(ai, body, onChunk, onStatus) {
+  const { finalContents, systemText } = buildSaraConversationRequest(body);
+  const clients = Array.isArray(ai?.__saraRotatedClients) && ai.__saraRotatedClients.length > 0
+    ? ai.__saraRotatedClients
+    : [ai];
+  const maxClients = Math.min(clients.length, 6);
+
+  let lastError = null;
+  for (const model of FAST_VOICE_MODEL_CHAIN) {
+    let modelUnavailableGlobally = false;
+    for (let kIdx = 0; kIdx < maxClients; kIdx++) {
+      const client = clients[kIdx];
+      let chunkWatchdog;
+      try {
+        onStatus?.(model);
+        const streamResp = await withTimeout(
+          client.models.generateContentStream({
+            model,
+            contents: finalContents,
+            config: {
+              systemInstruction: systemText,
+              ...(model.startsWith('gemini-4')
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : model.startsWith('gemini-3.1')
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+                : { temperature: 1.0 }),
+            },
+          }),
+          7500,
+          model
+        );
+
+        let chunkCount = 0;
+        const iterator = streamResp[Symbol.asyncIterator]();
+        while (true) {
+          const nextStep = await Promise.race([
+            iterator.next(),
+            new Promise((_, reject) => {
+              chunkWatchdog = setTimeout(() => reject(new Error(`Timeout chunk em ${model}`)), 10000);
+            }),
+          ]);
+          clearTimeout(chunkWatchdog);
+          if (nextStep.done) break;
+          const text = nextStep.value?.text || '';
+          if (text) {
+            chunkCount++;
+            onChunk?.(text, model);
+          }
+        }
+        if (chunkCount > 0) {
+          return { streamed: true, modelUsed: model };
+        }
+        lastError = new Error(`Streaming vazio em ${model}`);
+      } catch (err) {
+        clearTimeout(chunkWatchdog);
+        lastError = err;
+        if (isModelOnlyError(err)) {
+          modelUnavailableGlobally = true;
+          break;
+        }
+        if (!isRetryableModelError(err)) break;
+      }
+    }
+    if (modelUnavailableGlobally) continue;
+  }
+  throw lastError || new Error('Falha no streaming da conversa');
 }
 
 export const SARA_JARVIS_SYSTEM_PROMPT = `Tu és a SARA JARVIS, a Inteligência Artificial Universal e assistente pessoal completa do utilizador.
@@ -1170,7 +1252,7 @@ RESPONDE EXCLUSIVAMENTE EM JSON VÁLIDO:
 export const SARA_JARVIS_STREAM_PROTOCOL = `${SARA_JARVIS_SYSTEM_PROMPT}
 
 FORMATO OBRIGATÓRIO DE RESPOSTA EM STREAMING (SIGA ESTA ORDEM EXATA):
-1. Emite IMEDIATAMENTE a resposta falada natural e completa para voz alta (se for explicação, explica por completo com exemplos; se for ação no preview, apresenta com naturalidade e lê o resultado; ZERO frases robóticas como "Já vou", ZERO asteriscos, ZERO código):
+1. Começa IMEDIATAMENTE por <JARVIS_SPEAK> com frases curtas e diretas terminadas em ponto final para a voz arrancar logo na primeira frase (se for explicação, explica por completo com exemplos; se for ação no preview, apresenta com naturalidade e lê o resultado; ZERO frases robóticas como "Já vou", ZERO asteriscos, ZERO código):
 <JARVIS_SPEAK>Resposta falada humana e expressiva para voz alta.</JARVIS_SPEAK>
 2. Emite uma única linha ultra-curta de resumo para o chat lateral (máximo 90 caracteres, sem asteriscos):
 <JARVIS_CHAT>Resumo em 1 linha do que foi feito ou falado.</JARVIS_CHAT>

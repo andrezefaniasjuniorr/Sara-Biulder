@@ -16,6 +16,7 @@ import {
   Copy,
   Check,
   ExternalLink,
+  FolderOpen,
 } from 'lucide-react';
 import type { AdaptiveDocumentBlueprint, BuilderProjectContract, PreviewDevice, ProjectFiles } from '../types/builder';
 import { buildPreviewSrcDoc } from '../utils/previewBuilder';
@@ -76,6 +77,7 @@ interface LivePreviewPanelProps {
   onUseGeneratedImageAsProfile?: (imageUrl: string) => Promise<void> | void;
   onForceRebuildPreview?: () => void;
   previewErrorNotice?: string | null;
+  onOpenStorageList?: () => void;
 }
 
 export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
@@ -108,6 +110,7 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
   onUseGeneratedImageAsProfile,
   onForceRebuildPreview,
   previewErrorNotice = null,
+  onOpenStorageList,
 }) => {
   const [internalFullscreen, setInternalFullscreen] = useState(false);
   const [showExternalStudioModal, setShowExternalStudioModal] = useState(false);
@@ -230,6 +233,18 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {onOpenStorageList && (
+            <button
+              type="button"
+              onClick={onOpenStorageList}
+              className="px-2.5 py-1.5 rounded-lg bg-[#0A0A0F] border border-cyan-500/35 text-cyan-200 hover:bg-cyan-500/15 hover:text-white text-xs font-medium flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+              title="Abrir Documentos e Slides guardados no Storage"
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-cyan-300" />
+              <span className="hidden xl:inline">Storage</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleRebuildClick}
@@ -444,6 +459,7 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
           <DocumentPreviewViewer
             doc={generatedDocument}
             onClose={() => onCloseGeneratedDocument?.()}
+            onOpenStorageList={onOpenStorageList}
           />
         )}
 

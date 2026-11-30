@@ -596,7 +596,7 @@ REGRAS ESTRITAS:
 export const SARA_JARVIS_STREAM_PROTOCOL = `${SARA_JARVIS_SYSTEM_PROMPT}
 
 FORMATO DE STREAMING OBRIGATÓRIO:
-<JARVIS_SPEAK>Resposta falada natural e completa para voz alta (com exemplos se for explicação, ZERO frases robóticas)</JARVIS_SPEAK>
+<JARVIS_SPEAK>Começa imediatamente com frases curtas e diretas terminadas em ponto final para voz imediata (com exemplos se for explicação, ZERO frases robóticas)</JARVIS_SPEAK>
 <JARVIS_CHAT>1 única frase curta de resumo (máximo 90 chars) para o chat lateral sem asteriscos</JARVIS_CHAT>
 <JARVIS_REPLY>Texto humano limpo sem asteriscos nem markdown nem blocos de código</JARVIS_REPLY>
 <JARVIS_ACTIONS>[{"type":"..."}]</JARVIS_ACTIONS>
