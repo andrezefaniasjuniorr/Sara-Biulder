@@ -313,9 +313,23 @@ export function getInstantSmallTalkReply(
   const nameChunk = safeName ? `, ${safeName}` : '';
   const ownerTitle = isOwner ? ', Senhor Júnior' : nameChunk;
 
-  // Chamamentos rápidos
+  // Se começou com "SARA ..." seguido de qualquer pedido/pergunta real, NUNCA responder "Estou aqui"
   if (
-    /^(ei|pssst|psst|olha|escuta|acorda|acorda sara|sara acorda|sou eu|chefe aqui)$/i.test(clean)
+    /^(?:(?:ei|ola|oi|hey|eh)\s+)?sara\b/i.test(clean) &&
+    !/^(?:(?:ei|ola|oi|hey|eh)\s+)?sara(?:\s+(?:acorda|estas ai|tas ai|ouves me|esta me a ouvir|me ouves|como estas|tudo bem|como vai|esta tudo bem|como tas|obrigado|obrigada|valeu|tchau|ate logo|ate ja|adeus|bom dia|boa tarde|boa noite))?$/i.test(
+      clean
+    )
+  ) {
+    return null;
+  }
+
+  // Chamamentos rápidos isolados (sem pedido após o nome)
+  if (/^(?:sara|ei sara|hey sara|oi sara|acorda|acorda sara|sara acorda)$/i.test(clean)) {
+    return 'Estou aqui.';
+  }
+
+  if (
+    /^(ei|pssst|psst|olha|escuta|sou eu|chefe aqui)$/i.test(clean)
   ) {
     return getStylePhraseSet({
       formal_simples: [
@@ -3009,65 +3023,13 @@ function normalizeAsciiPhrase(text: string): string {
 
 
 function parseInterruptionIntent(
-  rawInput: string,
-  isSpeaking = false,
-  utteranceNorm = ''
+  _rawInput: string,
+  _isSpeaking = false,
+  _utteranceNorm = ''
 ): VoiceCommandAction | null {
-  if (isWithinStopCooldown() || isSpeaking || isSaraActivelySpeaking()) {
-    return null;
-  }
-
-  const lower = normalizeAsciiPhrase(rawInput);
-  if (!lower) return null;
-
-  if (/\bpara(?:r)?\s+(?:de\s+)?(?:rastrear|partilhar|o\s+segundo\s+plano|o\s+rastreamento|o\s+sonar|a\s+musica|o\s+video|a\s+leitura)\b/i.test(lower)) {
-    return null;
-  }
-  if (/\b(modo\s+silencio|silencia\s+a\s+voz|nao\s+fales|fica\s+calad[ao]|fica\s+quiet[ao])\b/i.test(lower)) {
-    return null;
-  }
-
-  // Comandos diretos e sinónimos flexíveis ("cala", "para lá", "chega", "podes parar", "espera aí", "calma", etc.)
-  if (
-    /^(?:(?:ok|oky|okay|ei|olha|epa)[,\s]+)*(?:sara[,\s]+)?(?:para(?:\s+la)?|cala(?:\s+te)?|calate|chega|calma(?:\s+ai)?|podes?\s+parar|espera(?:\s+ai)?|stop)(?:[,\s]+sara)?$/i.test(
-      lower
-    )
-  ) {
-    return { type: 'interrupt_sara', raw: rawInput };
-  }
-
-  const explicitMatch = lower.match(
-    /\b(sara\s+para\s+de\s+falar|para\s+de\s+falar\s+sara|para\s+de\s+falar|parar\s+de\s+falar|deixa\s+de\s+falar|chega\s+de\s+falar|sara\s+para(?:\s+la|\s+agora|\s+ja)?|para\s+la(?:\s+sara)?|para\s+sara|sara\s+cala(?:\s+te)?|cala\s+sara|cala\s+a\s+boca|cala[-\s]?te|calate|sara\s+espera|espera\s+sara|sara\s+ouve(?:\s+me)?|ouve\s+sara|sara\s+escuta(?:\s+me)?|escuta\s+sara|podes\s+parar|pode\s+parar|para\s+agora|para\s+ja|para\s+com\s+isso|espera\s+ai|espera\s+um\s+pouco|calma\s+ai|sara\s+calma|ouve\s+me|escuta\s+me|sara\s+stop|sara\s+chega|ja\s+chega)\b/i
-  );
-
-  if (explicitMatch) {
-    const matchedNorm = normalizeForRepeatCheck(explicitMatch[0]);
-    if (utteranceNorm && matchedNorm && utteranceNorm.includes(matchedNorm)) {
-      return null;
-    }
-
-    // Verifica se o utilizador já emendou um novo comando logo após a interrupção (ex: "SARA para, qual é o motor?")
-    const idx = lower.indexOf(explicitMatch[0]);
-    let trailing = '';
-    if (idx >= 0) {
-      const afterNorm = lower
-        .slice(idx + explicitMatch[0].length)
-        .replace(/^(?:sara|por\s+favor|agora|ja|ai|la|um\s+pouco|de\s+falar|com\s+isso)\b\s*/gi, '')
-        .trim();
-      if (afterNorm.length >= 3) {
-        const rawWords = rawInput.trim().split(/\s+/);
-        const afterWordsCount = afterNorm.split(/\s+/).length;
-        trailing = rawWords.slice(Math.max(0, rawWords.length - afterWordsCount)).join(' ').trim();
-      }
-    }
-
-    return {
-      type: 'interrupt_sara',
-      trailingCommand: trailing || undefined,
-      raw: rawInput,
-    };
-  }
-
+  // v5.2: Interrupção de voz por "SARA" 100% removida.
+  // A única interrupção ativa para calar a SARA é o botão ESPAÇO (Spacebar).
+  // Nenhuma fala do utilizador (ex: "SARA, explica bobina") é interrompida ou descartada.
   return null;
 }
 
@@ -3212,51 +3174,11 @@ export function detectBargeInCommand(
 }
 
 export function extractWakeInterruptCommand(
-  rawTranscript: string,
-  utteranceNorm = ''
+  _rawTranscript: string,
+  _utteranceNorm = ''
 ): { detected: boolean; trailingCommand?: string } {
-  const raw = String(rawTranscript || '').trim();
-  if (!raw) return { detected: false };
-
-  const norm = normalizeAsciiPhrase(raw);
-  if (!norm) return { detected: false };
-
-  // Deteta palavra de ativação "SARA" (ou variantes fonéticas diretas) mesmo no meio de fala
-  const wakeMatch = norm.match(/\b(sara|sarah|saara)\b/i);
-  if (!wakeMatch) return { detected: false };
-
-  // Proteção anti-eco: se a própria Sara acabou de dizer uma frase idêntica que já continha "sara", ignora o eco completo
-  const spokenNorm = normalizeForRepeatCheck(norm);
-  if (
-    utteranceNorm &&
-    spokenNorm.length >= 12 &&
-    utteranceNorm.includes(spokenNorm)
-  ) {
-    return { detected: false };
-  }
-
-  const idx = norm.indexOf(wakeMatch[0]);
-  const afterNorm = norm
-    .slice(idx + wakeMatch[0].length)
-    .replace(/^(?:para(?:\s+de\s+falar)?|cala(?:\s+te)?|espera|ouve(?:\s+me)?|escuta(?:\s+me)?|por\s+favor|agora|ja|aqui)\b[\s,]*/gi, '')
-    .trim();
-
-  let trailingCommand = '';
-  if (afterNorm.length >= 4) {
-    const rawIdx = raw.toLowerCase().search(/\b(sara|sarah|saara)\b/i);
-    if (rawIdx >= 0) {
-      trailingCommand = raw
-        .slice(rawIdx + wakeMatch[0].length)
-        .replace(/^[\s,.;:!?-]+/, '')
-        .replace(/^(?:para(?:\s+de\s+falar)?|cala(?:\s+te)?|espera|ouve(?:\s+me)?|escuta(?:\s+me)?|por\s+favor|agora|j[aá]|aqui)\b[\s,]*/i, '')
-        .trim();
-    }
-  }
-
-  return {
-    detected: true,
-    trailingCommand: trailingCommand.length >= 4 ? trailingCommand : undefined,
-  };
+  // v5.2: Interrupção por palavra "SARA" desativada 100% — apenas ESPAÇO cala a SARA.
+  return { detected: false };
 }
 
 export function interruptSaraForBargeIn(): void {
@@ -3424,13 +3346,13 @@ export function sanitizeTextForSpeech(text: string): string {
 }
 
 /**
- * VAD + Microfone contínuo em pt-PT:
- * - Pausa curta (0.3s-0.8s) = respiração, continua a ouvir
- * - silenceThreshold = 1200ms (1.2s) para frases completas
- * - Extensão automática se frase ainda estiver incompleta (ex: "eu quero que tu...")
+ * VAD + Microfone contínuo em pt-PT (v5.2):
+ * - Pausa curta (0.3s-0.7s) = respiração, continua a ouvir
+ * - silenceThreshold = 800ms (0.8s) para frases completas com sentido completo
+ * - Extensão automática (1600ms -> 2.4s total) se frase ainda estiver incompleta (ex: "eu quero que tu me...")
  */
-export const VOICE_SILENCE_THRESHOLD_MS = 1200;
-const VOICE_INCOMPLETE_HOLD_EXTENSION_MS = 1350;
+export const VOICE_SILENCE_THRESHOLD_MS = 800;
+const VOICE_INCOMPLETE_HOLD_EXTENSION_MS = 1600;
 
 export function isVoiceSentenceIncomplete(rawText: string): boolean {
   const clean = String(rawText || '').trim();
@@ -3444,11 +3366,15 @@ export function isVoiceSentenceIncomplete(rawText: string): boolean {
     .replace(/[?!.]+$/g, '')
     .trim();
 
-  if (/\b(eu\s+quero\s+que(?:\s+tu)?|quero\s+que(?:\s+tu)?|preciso\s+que(?:\s+tu)?|podes\s+fazer\s+um|cria\s+um|faz\s+um|explica\s+sobre)\s*$/i.test(norm)) {
+  if (
+    /\b(eu\s+quero\s+que(?:\s+tu)?(?:\s+me)?|quero\s+que(?:\s+tu)?(?:\s+me)?|preciso\s+que(?:\s+tu)?(?:\s+me)?|podes\s+(?:me\s+)?fazer|podes\s+(?:me\s+)?explicar|me\s+explica|explica[\s-]+me|cria\s+um|faz\s+um|explica\s+sobre|gostaria\s+de|quero\s+saber)\s*$/i.test(
+      norm
+    )
+  ) {
     return true;
   }
 
-  return /\b(que|e|ou|mas|porque|pois|como|se|para|pra|com|sem|em|no|na|nos|nas|do|da|dos|das|de|ao|a|o|os|as|um|uma|uns|umas|tu|voce|eu|ele|ela|nos|este|esta|esse|essa|isto|isso|quando|onde|enquanto|entao|portanto)\s*$/i.test(
+  return /\b(que|e|ou|mas|porque|pois|como|se|para|pra|com|sem|em|no|na|nos|nas|do|da|dos|das|de|ao|a|o|os|as|um|uma|uns|umas|tu|voce|me|te|lhe|nos|vos|eu|ele|ela|este|esta|esse|essa|isto|isso|quando|onde|enquanto|entao|portanto)\s*$/i.test(
     norm
   );
 }
@@ -3714,6 +3640,8 @@ export function startContinuousVoiceRecognition(options: {
   shouldKeepListening: () => boolean;
   getParseContext?: () => VoiceParseContext;
   onResult: (transcript: string) => void;
+  onProcessingStart?: () => void;
+  onProcessingCancel?: () => void;
   onBargeInStop?: (trailingCommand?: string, reason?: 'wake_word' | 'command') => void;
   onClarify?: (clarifierSpeech: string) => void;
   onError: (err: string, fatal?: boolean) => void;
@@ -3793,14 +3721,19 @@ export function startContinuousVoiceRecognition(options: {
     bufferedSegments = [];
     if (segments.length === 0) return;
 
+    // Feedback visual imediato ("A processar...") em <0.2s assim que deteta fim da frase
+    options.onProcessingStart?.();
+
     const hypotheses = buildCombinedHypotheses(segments);
     const parseCtx = options.getParseContext ? options.getParseContext() : undefined;
     const outcome = selectBestVoiceHypothesis(hypotheses, parseCtx);
 
     if (outcome.decision === 'ignore') {
+      options.onProcessingCancel?.();
       return;
     }
     if (outcome.decision === 'clarify' && outcome.clarifierSpeech) {
+      options.onProcessingCancel?.();
       if (options.onClarify) {
         options.onClarify(outcome.clarifierSpeech);
       } else {
@@ -3810,6 +3743,8 @@ export function startContinuousVoiceRecognition(options: {
     }
     if (outcome.decision === 'execute' && outcome.transcript) {
       options.onResult(outcome.transcript);
+    } else {
+      options.onProcessingCancel?.();
     }
   };
 
@@ -3829,12 +3764,13 @@ export function startContinuousVoiceRecognition(options: {
     }, delayMs);
   };
 
-  const scheduleRestart = (delayMs = 500) => {
+  const scheduleRestart = (delayMs = 350) => {
     if (manuallyStopped || !options.shouldKeepListening()) return;
+    if (isTtsRecognitionOff || isSaraActivelySpeaking()) return;
     if (restartTimer) clearTimeout(restartTimer);
     restartTimer = setTimeout(() => {
       restartTimer = null;
-      if (!manuallyStopped && options.shouldKeepListening()) {
+      if (!manuallyStopped && !isTtsRecognitionOff && !isSaraActivelySpeaking() && options.shouldKeepListening()) {
         startSession();
       }
     }, delayMs);
@@ -3844,6 +3780,9 @@ export function startContinuousVoiceRecognition(options: {
     if (manuallyStopped || !options.shouldKeepListening()) {
       micShouldBeActive = false;
       options.onEnd();
+      return;
+    }
+    if (isTtsRecognitionOff || isSaraActivelySpeaking()) {
       return;
     }
 
@@ -3856,7 +3795,7 @@ export function startContinuousVoiceRecognition(options: {
     activeRecognition = recognition;
     recognition.lang = 'pt-PT';
     recognition.continuous = true;
-    // interimResults = true sempre: permite detetar "SARA" em <0.3s durante TTS e impedir corte prematuro na respiração
+    // interimResults = true para não cortar pausa natural de respiração (0.3s-0.7s)
     recognition.interimResults = true;
     recognition.maxAlternatives = 5;
 
@@ -3876,24 +3815,12 @@ export function startContinuousVoiceRecognition(options: {
     };
 
     recognition.onresult = (event: any) => {
-      // MODO BARGE-IN CONTÍNUO DURANTE TTS: enquanto a Sara fala, ignora tudo EXCETO a palavra de ativação "SARA" (< 0.3s)
+      // Enquanto a SARA fala (ou microfone em pausa anti-eco), ignora eco sem nunca interromper por voz.
+      // A única forma de calar a SARA é o botão ESPAÇO.
       if (isTtsRecognitionOff || isSaraActivelySpeaking()) {
         clearSentenceBuffer();
         for (let i = event.resultIndex; i < event.results.length; i++) {
-          const res = event.results[i];
-          const alt0 = String(res?.[0]?.transcript || '').trim();
-          if (res?.isFinal) processedFinalIndices.add(i);
-          if (!alt0 || bargeInAckActive) continue;
-
-          const wake = extractWakeInterruptCommand(alt0, currentUtteranceNormalized);
-          if (wake.detected) {
-            for (let k = 0; k < event.results.length; k++) {
-              processedFinalIndices.add(k);
-            }
-            interruptSaraForBargeIn();
-            options.onBargeInStop?.(wake.trailingCommand, 'wake_word');
-            return;
-          }
+          if (event.results[i]?.isFinal) processedFinalIndices.add(i);
         }
         return;
       }
@@ -3912,21 +3839,8 @@ export function startContinuousVoiceRecognition(options: {
         Date.now() - lastSaraSpeechEndedAt < POST_TTS_SILENCE_COOLDOWN_MS;
 
       if (withinPostSpeechSilence) {
-        // Durante a janela de eco de 800ms ignora eco, exceto se disserem explicitamente "SARA" fora do ack
         for (let i = event.resultIndex; i < event.results.length; i++) {
-          const res = event.results[i];
-          const alt0 = String(res?.[0]?.transcript || '').trim();
-          if (!bargeInAckActive && alt0) {
-            const wake = extractWakeInterruptCommand(alt0, currentUtteranceNormalized);
-            if (wake.detected && !isWithinStopCooldown()) {
-              for (let k = 0; k < event.results.length; k++) processedFinalIndices.add(k);
-              clearSentenceBuffer();
-              interruptSaraForBargeIn();
-              options.onBargeInStop?.(wake.trailingCommand, 'wake_word');
-              return;
-            }
-          }
-          if (res?.isFinal) processedFinalIndices.add(i);
+          if (event.results[i]?.isFinal) processedFinalIndices.add(i);
         }
         clearSentenceBuffer();
         return;
@@ -3999,13 +3913,13 @@ export function startContinuousVoiceRecognition(options: {
         addedNewSegment = true;
       }
 
-      // VAD Inteligente: se o utilizador voltou a falar após pausa de respiração (0.3s-0.8s), adia imediatamente o envio!
+      // VAD Inteligente: se o utilizador voltou a falar após pausa de respiração (0.3s-0.7s), adia imediatamente o envio!
       if (hasActiveInterimSpeech && silenceFlushTimer) {
         clearTimeout(silenceFlushTimer);
         silenceFlushTimer = null;
       }
 
-      // silenceThreshold = 1200ms (estendido se a frase ainda estiver incompleta, ex: "eu quero que tu...")
+      // silenceThreshold = 800ms (estendido para ~2.4s se a frase ainda estiver incompleta)
       if (addedNewSegment && bufferedSegments.length > 0 && !hasActiveInterimSpeech) {
         scheduleFlushWithVad();
       } else if (!hasActiveInterimSpeech && bufferedSegments.length > 0 && !silenceFlushTimer) {
@@ -4037,8 +3951,8 @@ export function startContinuousVoiceRecognition(options: {
       if (activeRecognition === recognition) {
         activeRecognition = null;
       }
-      if (!manuallyStopped && options.shouldKeepListening()) {
-        scheduleRestart(isTtsRecognitionOff ? 180 : 400);
+      if (!manuallyStopped && !isTtsRecognitionOff && !isSaraActivelySpeaking() && options.shouldKeepListening()) {
+        scheduleRestart(350);
       }
     };
 
@@ -4058,7 +3972,9 @@ export function startContinuousVoiceRecognition(options: {
         activeRecognition = null;
       }
       if (!manuallyStopped && options.shouldKeepListening()) {
-        scheduleRestart(isTtsRecognitionOff ? 150 : 350);
+        if (!isTtsRecognitionOff && !isSaraActivelySpeaking()) {
+          scheduleRestart(300);
+        }
       } else {
         clearSentenceBuffer();
         micShouldBeActive = false;
@@ -4080,18 +3996,33 @@ export function startContinuousVoiceRecognition(options: {
         options.onEnd();
         return;
       }
-      if (!manuallyStopped && options.shouldKeepListening()) {
+      if (!manuallyStopped && !isTtsRecognitionOff && !isSaraActivelySpeaking() && options.shouldKeepListening()) {
         scheduleRestart(350);
       }
     }
   };
 
   pauseRecognitionForTtsFn = () => {
-    // Em modo TTS ativo, mantém o reconhecimento em escuta passiva APENAS para a palavra "SARA" (limpando buffer antigo)
+    // Durante TTS, pausa o reconhecimento para evitar eco (ESPAÇO é a única interrupção)
     isTtsRecognitionOff = true;
     clearSentenceBuffer();
-    if (!activeRecognition && !manuallyStopped && options.shouldKeepListening()) {
-      scheduleRestart(80);
+    if (restartTimer) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
+    const rec = activeRecognition;
+    activeRecognition = null;
+    if (rec) {
+      try {
+        rec.onstart = null;
+        rec.onresult = null;
+        rec.onerror = null;
+        rec.onend = null;
+        rec.abort?.();
+        rec.stop?.();
+      } catch {
+        // ignore
+      }
     }
   };
 
@@ -4107,7 +4038,7 @@ export function startContinuousVoiceRecognition(options: {
     }
   };
 
-  // Watchdog contínuo: mantém o microfone sempre operacional durante fala (wake "SARA") e após pausa de eco
+  // Watchdog contínuo: reativa o microfone imediatamente após TTS + cooldown de eco
   const watchdogId = setInterval(() => {
     if (manuallyStopped || !micShouldBeActive || !options.shouldKeepListening()) return;
     if (
@@ -4119,10 +4050,10 @@ export function startContinuousVoiceRecognition(options: {
       isTtsRecognitionOff = false;
       clearSentenceBuffer();
     }
-    if (!activeRecognition && !restartTimer) {
+    if (!isTtsRecognitionOff && !isSaraActivelySpeaking() && !activeRecognition && !restartTimer) {
       startSession();
     }
-  }, 400);
+  }, 250);
 
   const handleTabWake = () => {
     if (

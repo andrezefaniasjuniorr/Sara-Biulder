@@ -570,24 +570,57 @@ export function renderVisualBannerPngDataUrl(
   return canvas.toDataURL('image/png');
 }
 
+interface PdfLayoutCalibration {
+  marginMm?: number;
+  bodyPt?: number;
+  titlePt?: number;
+  lineSpacing?: number;
+  diagH?: number;
+  chartH?: number;
+  bannerH?: number;
+  inlineToc?: boolean;
+  skipPadding?: boolean;
+}
+
 function renderPdfSinglePass(
   blueprint: AdaptiveDocumentBlueprint,
   compactMode: boolean,
-  diagramPngMap?: Map<DocumentDiagramSpec, string>
+  diagramPngMap?: Map<DocumentDiagramSpec, string>,
+  cal?: PdfLayoutCalibration
 ): { doc: jsPDF; generatedImages: Array<{ caption: string; dataUrl: string }> } {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageW = 210;
   const pageH = 297;
   const typo = blueprint.typography;
-  const baseMarginMm = compactMode ? 18 : Math.round((typo?.marginCm || 2.5) * 10);
-  const margin = Math.max(14, Math.min(35, baseMarginMm));
+  const baseMarginMm =
+    cal?.marginMm !== undefined
+      ? cal.marginMm
+      : compactMode
+      ? 18
+      : Math.round((typo?.marginCm || 2.5) * 10);
+  const margin = Math.max(12, Math.min(35, baseMarginMm));
   const contentW = pageW - margin * 2;
 
   const fontName = mapJsPdfFont(typo?.fontFamily || 'times');
-  const bodySizePt = compactMode ? Math.min(11, typo?.bodyFontSizePt || 12) : typo?.bodyFontSizePt || 12;
-  const titleSizePt = compactMode ? Math.min(14, typo?.titleFontSizePt || 15) : typo?.titleFontSizePt || 15;
-  const noteSizePt = typo?.noteFontSizePt || 10;
-  const lineSpacing = compactMode ? 1.25 : typo?.lineSpacing || 1.5;
+  const bodySizePt =
+    cal?.bodyPt !== undefined
+      ? cal.bodyPt
+      : compactMode
+      ? Math.min(11, typo?.bodyFontSizePt || 12)
+      : typo?.bodyFontSizePt || 12;
+  const titleSizePt =
+    cal?.titlePt !== undefined
+      ? cal.titlePt
+      : compactMode
+      ? Math.min(14, typo?.titleFontSizePt || 15)
+      : typo?.titleFontSizePt || 15;
+  const noteSizePt = Math.min(typo?.noteFontSizePt || 10, Math.max(8, bodySizePt - 1));
+  const lineSpacing =
+    cal?.lineSpacing !== undefined
+      ? cal.lineSpacing
+      : compactMode
+      ? 1.25
+      : typo?.lineSpacing || 1.5;
   const bodyAlign = typo?.alignment || 'justify';
   const ptToMm = 0.352778;
   const bodyLineMm = bodySizePt * ptToMm * lineSpacing;
@@ -812,9 +845,16 @@ function renderPdfSinglePass(
   }
 
   let tocPlaceholderPage = -1;
+  let inlineTocAnchorY = -1;
   if (blueprint.includeToc && !compactMode) {
-    tocPlaceholderPage = doc.getNumberOfPages();
-    addNewBodyPage();
+    if (cal?.inlineToc) {
+      tocPlaceholderPage = doc.getNumberOfPages();
+      inlineTocAnchorY = y;
+      y += 42;
+    } else {
+      tocPlaceholderPage = doc.getNumberOfPages();
+      addNewBodyPage();
+    }
   }
 
   const drawWrappedParagraph = (rawText: string, extraAfterMm = 4.5) => {
@@ -1064,7 +1104,12 @@ function renderPdfSinglePass(
         generatedImages.push({ caption: finalCap, dataUrl: png });
 
         const imgW = contentW;
-        const imgH = blk.type === 'visual_banner' ? 48 : blk.type === 'diagram' ? 88 : 74;
+        const imgH =
+          blk.type === 'visual_banner'
+            ? cal?.bannerH ?? 48
+            : blk.type === 'diagram'
+            ? cal?.diagH ?? 88
+            : cal?.chartH ?? 74;
         ensureSpace(imgH + 16);
         doc.addImage(png, 'PNG', margin, y, imgW, imgH);
         y += imgH + 5;
@@ -1233,31 +1278,61 @@ function renderPdfSinglePass(
     });
   }
 
-  // Preencher página de Sumário com numeração única exata
+  // Preencher Sumário (compacto no topo da Pág. 2 ou página própria) com numeração única exata
   if (tocPlaceholderPage > 0) {
     doc.setPage(tocPlaceholderPage);
-    let ty = margin + 4;
-    doc.setFont(fontName, 'bold');
-    doc.setFontSize(titleSizePt + 2);
-    doc.setTextColor(...primaryRgb);
-    doc.text('Sumário', margin, ty);
-    ty += 12;
-    doc.setFont(fontName, 'normal');
-    doc.setFontSize(bodySizePt);
-    doc.setTextColor(...textRgb);
-    const entries = tocEntries.length > 0 ? tocEntries : [{ title: blueprint.title, page: tocPlaceholderPage + 1 }];
-    entries.slice(0, 24).forEach((entry, idx) => {
-      doc.text(`${idx + 1}. ${entry.title.slice(0, 52)}`, margin, ty);
-      doc.text(`${entry.page}`, pageW - margin, ty, { align: 'right' });
-      doc.setDrawColor(226, 232, 240);
-      doc.line(margin, ty + 2, pageW - margin, ty + 2);
-      ty += 8.5;
-    });
+    const entries =
+      tocEntries.length > 0 ? tocEntries : [{ title: blueprint.title, page: tocPlaceholderPage + 1 }];
+
+    if (inlineTocAnchorY > 0) {
+      doc.setFillColor(...surfaceRgb);
+      doc.roundedRect(margin, inlineTocAnchorY, contentW, 38, 2.5, 2.5, 'F');
+      doc.setDrawColor(...primaryRgb);
+      doc.setLineWidth(0.35);
+      doc.roundedRect(margin, inlineTocAnchorY, contentW, 38, 2.5, 2.5, 'S');
+
+      doc.setFont(fontName, 'bold');
+      doc.setFontSize(Math.max(10, noteSizePt + 1));
+      doc.setTextColor(...primaryRgb);
+      doc.text('SUMÁRIO', margin + 4, inlineTocAnchorY + 5.5);
+
+      const shown = entries.slice(0, 10);
+      const half = Math.ceil(shown.length / 2);
+      const colW = (contentW - 10) / 2;
+      doc.setFont(fontName, 'normal');
+      doc.setFontSize(Math.max(7.8, noteSizePt - 1.2));
+      doc.setTextColor(...textRgb);
+      shown.forEach((entry, idx) => {
+        const col = idx < half ? 0 : 1;
+        const row = idx < half ? idx : idx - half;
+        const tx = margin + 4 + col * (colW + 4);
+        const ty = inlineTocAnchorY + 11.5 + row * 5.2;
+        doc.text(`${idx + 1}. ${entry.title.slice(0, 32)}`, tx, ty);
+        doc.text(`p.${entry.page}`, tx + colW - 2, ty, { align: 'right' });
+      });
+    } else {
+      let ty = margin + 4;
+      doc.setFont(fontName, 'bold');
+      doc.setFontSize(titleSizePt + 2);
+      doc.setTextColor(...primaryRgb);
+      doc.text('Sumário', margin, ty);
+      ty += 12;
+      doc.setFont(fontName, 'normal');
+      doc.setFontSize(bodySizePt);
+      doc.setTextColor(...textRgb);
+      entries.slice(0, 24).forEach((entry, idx) => {
+        doc.text(`${idx + 1}. ${entry.title.slice(0, 52)}`, margin, ty);
+        doc.text(`${entry.page}`, pageW - margin, ty, { align: 'right' });
+        doc.setDrawColor(226, 232, 240);
+        doc.line(margin, ty + 2, pageW - margin, ty + 2);
+        ty += 8.5;
+      });
+    }
   }
 
   // Calibração de páginas completas quando utilizador especificou N páginas explicitamente
   const targetPages = blueprint.requestedCount;
-  if (targetPages && targetPages > 0) {
+  if (targetPages && targetPages > 0 && !cal?.skipPadding) {
     let extIdx = 0;
     while (doc.getNumberOfPages() < targetPages && extIdx < 16) {
       extIdx += 1;
@@ -1304,11 +1379,38 @@ export async function buildPdfArtifact(
   blueprint: AdaptiveDocumentBlueprint
 ): Promise<GeneratedExportArtifact> {
   const diagramPngMap = await preRasterizeBlueprintDiagrams(blueprint);
-  const shortForced = Boolean(blueprint.requestedCount && blueprint.requestedCount <= 2);
-  let result = renderPdfSinglePass(blueprint, shortForced, diagramPngMap);
-  if (shortForced && blueprint.requestedCount && result.doc.getNumberOfPages() > blueprint.requestedCount) {
-    result = renderPdfSinglePass(blueprint, true, diagramPngMap);
+  const targetPages = blueprint.requestedCount;
+  const shortForced = Boolean(targetPages && targetPages <= 2);
+
+  let result: { doc: jsPDF; generatedImages: Array<{ caption: string; dataUrl: string }> };
+
+  if (targetPages && targetPages >= 3) {
+    // Escala adaptativa preserva Capa + Capítulos (>= 450 palavras/pág) + Conclusão + Referências dentro do total exato pedido
+    const calibrationPresets: PdfLayoutCalibration[] = [
+      { marginMm: 22, bodyPt: 11.4, titlePt: 14, lineSpacing: 1.36, diagH: 72, chartH: 60, bannerH: 42, inlineToc: false },
+      { marginMm: 19, bodyPt: 10.6, titlePt: 13.5, lineSpacing: 1.24, diagH: 58, chartH: 50, bannerH: 38, inlineToc: true },
+      { marginMm: 17, bodyPt: 10.0, titlePt: 13, lineSpacing: 1.16, diagH: 48, chartH: 42, bannerH: 34, inlineToc: true },
+      { marginMm: 15.5, bodyPt: 9.4, titlePt: 12.5, lineSpacing: 1.12, diagH: 42, chartH: 38, bannerH: 30, inlineToc: true },
+      { marginMm: 14, bodyPt: 8.8, titlePt: 12, lineSpacing: 1.08, diagH: 36, chartH: 34, bannerH: 28, inlineToc: true },
+      { marginMm: 12.5, bodyPt: 8.2, titlePt: 11.5, lineSpacing: 1.04, diagH: 32, chartH: 30, bannerH: 24, inlineToc: true },
+    ];
+
+    let chosenPreset = calibrationPresets[calibrationPresets.length - 1];
+    for (const preset of calibrationPresets) {
+      const probe = renderPdfSinglePass(blueprint, false, diagramPngMap, { ...preset, skipPadding: true });
+      if (probe.doc.getNumberOfPages() <= targetPages) {
+        chosenPreset = preset;
+        break;
+      }
+    }
+    result = renderPdfSinglePass(blueprint, false, diagramPngMap, { ...chosenPreset, skipPadding: false });
+  } else {
+    result = renderPdfSinglePass(blueprint, shortForced, diagramPngMap);
+    if (shortForced && targetPages && result.doc.getNumberOfPages() > targetPages) {
+      result = renderPdfSinglePass(blueprint, true, diagramPngMap);
+    }
   }
+
   const blob = result.doc.output('blob');
   return {
     blob,

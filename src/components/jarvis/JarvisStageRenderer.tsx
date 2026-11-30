@@ -61,6 +61,12 @@ import {
   downloadImageDataUrl,
   type SaraImageStyle,
 } from '../../services/imageGenService';
+import type { CenteredTechnicalFigureData } from '../CenteredTechnicalFigureModal';
+import {
+  inferDetailedDiagramSubject,
+  isSvgComplexEnough,
+  resolveComplexSvgForDiagram,
+} from '../../services/technicalSvgEngine';
 
 function sanitizeAndFixSvgMarkup(raw: string): { html: string; isRenderable: boolean } {
   const cleaned = String(raw || '')
@@ -86,12 +92,16 @@ function sanitizeAndFixSvgMarkup(raw: string): { html: string; isRenderable: boo
     .replace(/\bheight\s*=\s*(['"])[^'"]*\1/gi, '')
     .replace(/\bpreserveAspectRatio\s*=\s*(['"])[^'"]*\1/gi, '');
 
-  const normalizedSvg = `<svg ${attrs.trim()} width="100%" height="100%" preserveAspectRatio="xMidYMid meet" style="display:block;width:100%;height:100%;min-height:260px;">${inner}</svg>`;
+  const normalizedSvg = `<svg ${attrs.trim()} width="100%" height="100%" preserveAspectRatio="xMidYMid meet" style="display:block;width:100%;height:100%;max-width:100%;max-height:100%;">${inner}</svg>`;
   return { html: normalizedSvg, isRenderable: true };
 }
 
 function detect3DShapeFromTitle(title: string): Jarvis3DShape | null {
   const t = String(title || '').toLowerCase();
+  // Componentes industriais, elétricos e pneumáticos usam SVG técnico detalhado, NUNCA sólido geométrico 3D vazio
+  if (/(pneum[aá]tic|hidr[aá]ulic|simples\s+a[cç][aã]o|dupla\s+a[cç][aã]o|[eê]mbolo|pist[aã]o|v[aá]lvula|mola\s+de\s+retorno|bobin|enrolamento|espiras|[ií]man|magn[eé]tic|solenoide|motor\s+el[eé]tric|transformador|disjuntor|contator|rel[eé]|aterramento|painel\s+el[eé]tric|circuito)/i.test(t)) {
+    return null;
+  }
   if (/\b(carro|autom[oó]vel|viatura|ve[ií]culo|suv|sedan|desportivo)\b/.test(t)) return 'car';
   if (/\b(mol[eé]cula|h2o|[aá]gua|co2|metano|ch4|etanol|ligac[aã]o qu[ií]mica)\b/.test(t)) return 'molecule';
   if (/\b(vetores?|vetor|resultante|for[cç]a 3d)\b/.test(t)) return 'vectors';
@@ -855,6 +865,7 @@ interface JarvisStageRendererProps {
   onRegenerateGeneratedImage?: (prompt: string, style?: SaraImageStyle, seed?: number) => void;
   onTopQualityGeneratedImage?: (prompt: string, style?: SaraImageStyle, seed?: number) => void;
   onUseGeneratedImageAsProfile?: (imageUrl: string) => Promise<void> | void;
+  onExpandCenteredFigure?: (figure: CenteredTechnicalFigureData) => void;
 }
 
 export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
@@ -896,6 +907,7 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
   onRegenerateGeneratedImage,
   onTopQualityGeneratedImage,
   onUseGeneratedImageAsProfile,
+  onExpandCenteredFigure,
 }) => {
   const [svgZoom, setSvgZoom] = useState(false);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
@@ -1015,26 +1027,64 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
     }
   };
 
-  const svgValidation = useMemo(
-    () => (content.kind === 'svg' ? sanitizeAndFixSvgMarkup(content.svgCode) : null),
-    [content]
-  );
-  const mathSvgValidation = useMemo(
-    () => (content.kind === 'math' && content.svgCode ? sanitizeAndFixSvgMarkup(content.svgCode) : null),
-    [content]
-  );
-  const explanationSvgValidation = useMemo(
-    () =>
-      content.kind === 'explanation' && content.visualSvg
-        ? sanitizeAndFixSvgMarkup(content.visualSvg)
-        : null,
-    [content]
-  );
+  const svgValidation = useMemo(() => {
+    if (content.kind !== 'svg') return null;
+    const raw = String(content.svgCode || '');
+    const contextText = `${content.title || ''} ${content.subtitle || ''} ${content.description || ''}`;
+    if (raw && isSvgComplexEnough(raw)) {
+      return sanitizeAndFixSvgMarkup(raw);
+    }
+    const kind = inferDetailedDiagramSubject(contextText);
+    const complexSvg = resolveComplexSvgForDiagram(
+      { kind, title: content.title, caption: content.subtitle, nodes: [] },
+      contextText
+    );
+    return sanitizeAndFixSvgMarkup(complexSvg);
+  }, [content]);
+
+  const mathSvgValidation = useMemo(() => {
+    if (content.kind !== 'math' || !content.svgCode) return null;
+    const raw = String(content.svgCode);
+    if (isSvgComplexEnough(raw)) {
+      return sanitizeAndFixSvgMarkup(raw);
+    }
+    const contextText = `${content.title || ''} ${content.problem || ''}`;
+    const kind = inferDetailedDiagramSubject(contextText);
+    const complexSvg = resolveComplexSvgForDiagram(
+      { kind, title: content.title, caption: content.problem, nodes: [] },
+      contextText
+    );
+    return sanitizeAndFixSvgMarkup(complexSvg);
+  }, [content]);
+
+  const explanationSvgValidation = useMemo(() => {
+    if (content.kind !== 'explanation' || !content.visualSvg) return null;
+    const raw = String(content.visualSvg);
+    const contextText = `${content.title || ''} ${content.summary || ''}`;
+    if (isSvgComplexEnough(raw)) {
+      return sanitizeAndFixSvgMarkup(raw);
+    }
+    const kind = inferDetailedDiagramSubject(contextText);
+    const complexSvg = resolveComplexSvgForDiagram(
+      { kind, title: content.title, caption: content.summary, nodes: [] },
+      contextText
+    );
+    return sanitizeAndFixSvgMarkup(complexSvg);
+  }, [content]);
+
+  const activeSvgForModal =
+    svgValidation?.isRenderable
+      ? svgValidation.html
+      : mathSvgValidation?.isRenderable
+      ? mathSvgValidation.html
+      : explanationSvgValidation?.isRenderable
+      ? explanationSvgValidation.html
+      : '';
 
   const svgFallback3DShape = useMemo(() => {
     if (content.kind !== 'svg') return null;
     if (svgValidation?.isRenderable) return null;
-    return detect3DShapeFromTitle(`${content.title} ${content.description || ''}`) || 'cube';
+    return detect3DShapeFromTitle(`${content.title} ${content.description || ''}`);
   }, [content, svgValidation]);
 
   const canExportPng =
@@ -1084,8 +1134,39 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
             </button>
           )}
 
-          {content.kind === 'svg' && svgValidation?.isRenderable && (
+          {activeSvgForModal && (
             <>
+              {onExpandCenteredFigure && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onExpandCenteredFigure({
+                      id: content.id,
+                      title: content.title,
+                      subtitle:
+                        content.kind === 'svg'
+                          ? content.subtitle
+                          : content.kind === 'math'
+                          ? content.problem
+                          : content.kind === 'explanation'
+                          ? content.summary
+                          : undefined,
+                      svgMarkup: activeSvgForModal,
+                      description:
+                        content.kind === 'svg'
+                          ? content.description
+                          : content.kind === 'explanation'
+                          ? content.summary
+                          : undefined,
+                    })
+                  }
+                  className="px-2.5 py-1 rounded-lg bg-cyan-500/20 border border-cyan-400/55 text-[11px] font-bold text-cyan-100 hover:bg-cyan-500/30 transition flex items-center gap-1 cursor-pointer"
+                  title="Abrir figura ampliada no centro do ecrã"
+                >
+                  <Maximize2 className="w-3 h-3" />
+                  <span>Abrir no Centro</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setSvgZoom((z) => !z)}
@@ -1098,7 +1179,7 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
               <button
                 type="button"
                 onClick={() =>
-                  downloadTextFile(`${content.title || 'arte-sara'}.svg`, svgValidation.html, 'image/svg+xml')
+                  downloadTextFile(`${content.title || 'arte-sara'}.svg`, activeSvgForModal, 'image/svg+xml')
                 }
                 className="px-2.5 py-1 rounded-lg bg-[#0A162C] border border-cyan-500/35 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/20 transition flex items-center gap-1 cursor-pointer"
                 title="Descarregar ficheiro vetorial SVG"
@@ -1185,9 +1266,19 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
 
             {svgValidation?.isRenderable ? (
               <div
-                className={`w-full min-h-[290px] max-h-[390px] rounded-xl bg-[#040914] border border-cyan-500/30 flex items-center justify-center p-4 overflow-hidden transition-transform duration-200 ${
-                  svgZoom ? 'scale-[1.06]' : ''
+                onClick={() =>
+                  onExpandCenteredFigure?.({
+                    id: content.id,
+                    title: content.title,
+                    subtitle: content.subtitle,
+                    svgMarkup: svgValidation.html,
+                    description: content.description,
+                  })
+                }
+                className={`w-full aspect-[16/9] min-h-[260px] rounded-xl bg-[#040914] border border-cyan-500/30 flex items-center justify-center p-4 transition-transform duration-200 cursor-pointer ${
+                  svgZoom ? 'scale-[1.04]' : ''
                 }`}
+                title="Clica para ampliar no centro do ecrã"
                 dangerouslySetInnerHTML={{ __html: svgValidation.html }}
               />
             ) : (
@@ -1250,7 +1341,17 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
 
               {mathSvgValidation?.isRenderable && (
                 <div
-                  className="w-full min-h-[220px] max-h-[300px] rounded-xl bg-[#040914] border border-cyan-500/25 flex items-center justify-center p-3 overflow-hidden"
+                  onClick={() =>
+                    onExpandCenteredFigure?.({
+                      id: content.id,
+                      title: content.title,
+                      subtitle: content.problem,
+                      svgMarkup: mathSvgValidation.html,
+                      description: content.notes || content.finalAnswer,
+                    })
+                  }
+                  className="w-full aspect-[16/9] min-h-[240px] rounded-xl bg-[#040914] border border-cyan-500/25 flex items-center justify-center p-3 cursor-pointer"
+                  title="Clica para ampliar no centro do ecrã"
                   dangerouslySetInnerHTML={{ __html: mathSvgValidation.html }}
                 />
               )}
@@ -1349,7 +1450,17 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
 
             {explanationSvgValidation?.isRenderable && (
               <div
-                className="w-full min-h-[220px] max-h-[300px] rounded-xl bg-[#040914] border border-cyan-500/25 flex items-center justify-center p-4 overflow-hidden"
+                onClick={() =>
+                  onExpandCenteredFigure?.({
+                    id: content.id,
+                    title: content.title,
+                    subtitle: content.summary,
+                    svgMarkup: explanationSvgValidation.html,
+                    description: content.summary,
+                  })
+                }
+                className="w-full aspect-[16/9] min-h-[240px] rounded-xl bg-[#040914] border border-cyan-500/25 flex items-center justify-center p-4 cursor-pointer"
+                title="Clica para ampliar no centro do ecrã"
                 dangerouslySetInnerHTML={{ __html: explanationSvgValidation.html }}
               />
             )}

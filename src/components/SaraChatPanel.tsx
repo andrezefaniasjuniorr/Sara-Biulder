@@ -668,7 +668,7 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
               {isSaraSpeaking
                 ? 'Voz em 2.º plano · Sara a falar'
                 : isVoiceProcessing
-                ? 'Voz em 2.º plano · A executar comando...'
+                ? 'A processar...'
                 : 'Voz em 2.º plano · Microfone ligado ✅'}
             </span>
           </div>

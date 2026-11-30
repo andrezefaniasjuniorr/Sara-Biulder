@@ -205,6 +205,15 @@ import {
   ProfileAndFindPhonePanel,
   type ProfileSubTab,
 } from '../profile/ProfileAndFindPhonePanel';
+import {
+  CenteredTechnicalFigureModal,
+  type CenteredTechnicalFigureData,
+} from '../CenteredTechnicalFigureModal';
+import {
+  inferDetailedDiagramSubject,
+  isSvgComplexEnough,
+  resolveComplexSvgForDiagram,
+} from '../../services/technicalSvgEngine';
 
 interface JarvisWorkspaceProps {
   session: SaraSession;
@@ -215,6 +224,7 @@ interface JarvisWorkspaceProps {
   isListening: boolean;
   isSaraSpeaking: boolean;
   isSaraSilenced: boolean;
+  isVoiceProcessing?: boolean;
   isCallMode?: boolean;
   firebaseUserUid?: string;
   activeBuilderProjectName?: string;
@@ -444,6 +454,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   isListening,
   isSaraSpeaking,
   isSaraSilenced,
+  isVoiceProcessing = false,
   isCallMode = false,
   activeBuilderProjectName,
   activeBuilderFiles,
@@ -540,6 +551,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   const [currentTrackIndex, setCurrentTrackIndex] = useState(0);
 
   const [stageContent, setStageContent] = useState<JarvisStageContent | null>(null);
+  const [centeredFigure, setCenteredFigure] = useState<CenteredTechnicalFigureData | null>(null);
   const [stageLayout, setStageLayout] = useState<'split' | 'focus'>('split');
   const [mediaPaused, setMediaPaused] = useState(false);
   const [mediaVolume, setMediaVolume] = useState(80);
@@ -2818,6 +2830,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           }
           case 'close_stage': {
             setStageContent(null);
+            setCenteredFigure(null);
             setMediaPaused(false);
             onNotify('Palco fechado');
             break;
@@ -2849,48 +2862,114 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             break;
           }
           case 'show_svg': {
-            if (act.svgCode) {
-              setStageContent({
-                id: `stg_svg_${Date.now()}`,
-                kind: 'svg',
-                title: act.title || 'Ilustração Vetorial SARA',
-                subtitle: act.notes,
-                svgCode: act.svgCode,
-                description: act.description,
-                formulas: Array.isArray(act.formulas) ? act.formulas : undefined,
-                steps: Array.isArray(act.steps) ? act.steps : undefined,
-                finalAnswer: act.finalAnswer,
-              });
-            }
+            const rawSvg = String(act.svgCode || '');
+            const ctxText = `${act.title || ''} ${act.notes || ''} ${act.description || ''}`;
+            const finalSvg =
+              rawSvg && isSvgComplexEnough(rawSvg)
+                ? rawSvg
+                : resolveComplexSvgForDiagram(
+                    {
+                      kind: inferDetailedDiagramSubject(ctxText),
+                      title: act.title || 'Esquema Técnico SARA',
+                      caption: act.notes || act.description,
+                      nodes: [],
+                    },
+                    ctxText
+                  );
+            const stgId = `stg_svg_${Date.now()}`;
+            setStageContent({
+              id: stgId,
+              kind: 'svg',
+              title: act.title || 'Ilustração Vetorial SARA',
+              subtitle: act.notes,
+              svgCode: finalSvg,
+              description: act.description,
+              formulas: Array.isArray(act.formulas) ? act.formulas : undefined,
+              steps: Array.isArray(act.steps) ? act.steps : undefined,
+              finalAnswer: act.finalAnswer,
+            });
+            setCenteredFigure({
+              id: stgId,
+              title: act.title || 'Ilustração Vetorial SARA',
+              subtitle: act.notes,
+              svgMarkup: finalSvg,
+              description: act.description,
+            });
             break;
           }
           case 'show_math': {
             onUserActivity?.('calc');
+            let finalMathSvg = act.svgCode;
+            if (finalMathSvg && !isSvgComplexEnough(finalMathSvg)) {
+              const ctxText = `${act.title || ''} ${act.problem || ''}`;
+              finalMathSvg = resolveComplexSvgForDiagram(
+                {
+                  kind: inferDetailedDiagramSubject(ctxText),
+                  title: act.title || 'Resolução Matemática',
+                  caption: act.problem,
+                  nodes: [],
+                },
+                ctxText
+              );
+            }
+            const mathId = `stg_math_${Date.now()}`;
             setStageContent({
-              id: `stg_math_${Date.now()}`,
+              id: mathId,
               kind: 'math',
               title: act.title || 'Resolução Passo a Passo',
               problem: act.problem,
-              svgCode: act.svgCode,
+              svgCode: finalMathSvg,
               formulas: Array.isArray(act.formulas) ? act.formulas : undefined,
               steps: Array.isArray(act.steps) ? act.steps : [],
               finalAnswer: act.finalAnswer || '',
               notes: act.notes,
             });
+            if (finalMathSvg) {
+              setCenteredFigure({
+                id: mathId,
+                title: act.title || 'Diagrama de Apoio',
+                subtitle: act.problem,
+                svgMarkup: finalMathSvg,
+                description: act.notes || act.finalAnswer,
+              });
+            }
             break;
           }
           case 'show_explanation': {
+            let finalExpSvg = act.visualSvg;
+            if (finalExpSvg && !isSvgComplexEnough(finalExpSvg)) {
+              const ctxText = `${act.title || ''} ${act.summary || act.description || ''}`;
+              finalExpSvg = resolveComplexSvgForDiagram(
+                {
+                  kind: inferDetailedDiagramSubject(ctxText),
+                  title: act.title || 'Explicação Técnica',
+                  caption: act.summary || act.description,
+                  nodes: [],
+                },
+                ctxText
+              );
+            }
+            const expId = `stg_exp_${Date.now()}`;
             setStageContent({
-              id: `stg_exp_${Date.now()}`,
+              id: expId,
               kind: 'explanation',
               title: act.title || 'Explicação Visual',
               summary: act.summary || act.description || '',
-              visualSvg: act.visualSvg,
+              visualSvg: finalExpSvg,
               formula: act.formula,
               sections: Array.isArray(act.sections) ? act.sections : [],
               exampleTitle: act.exampleTitle,
               exampleBody: act.exampleBody,
             });
+            if (finalExpSvg) {
+              setCenteredFigure({
+                id: expId,
+                title: act.title || 'Explicação Visual',
+                subtitle: act.summary || act.description,
+                svgMarkup: finalExpSvg,
+                description: act.summary || act.description,
+              });
+            }
             break;
           }
           case 'show_chart': {
@@ -5775,6 +5854,13 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     </div>
                   )}
 
+                  {(isVoiceProcessing || isThinking) && (
+                    <div className="mt-2 px-4 py-1.5 rounded-xl bg-cyan-500/20 border border-cyan-400/60 text-xs font-bold text-cyan-100 flex items-center gap-2 shadow-[0_0_20px_rgba(0,229,255,0.25)]">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-300" />
+                      <span>A processar...</span>
+                    </div>
+                  )}
+
                   {/* Identidade limpa e não clicável por baixo do holograma */}
                   <div className="mt-3 flex flex-col items-center text-center pointer-events-none select-none">
                     <div className="text-base sm:text-lg font-extrabold tracking-[0.28em] uppercase text-white drop-shadow-[0_0_12px_rgba(0,229,255,0.5)]">
@@ -6012,6 +6098,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     await saveUserProfilePhoto(session.userId, imgUrl);
                     onNotify('Foto de perfil atualizada!');
                   }}
+                  onExpandCenteredFigure={setCenteredFigure}
                 />
               </div>
             ) : (
@@ -6112,6 +6199,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     await saveUserProfilePhoto(session.userId, imgUrl);
                     onNotify('Foto de perfil atualizada!');
                   }}
+                  onExpandCenteredFigure={setCenteredFigure}
                 />
                 {/* Cabeça 3D encolhida no canto inferior esquerdo (sem backdrop-filter sobre WebGL) */}
                 <div
@@ -6559,6 +6647,12 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           </button>
         </nav>
       )}
+
+      <CenteredTechnicalFigureModal
+        figure={centeredFigure}
+        onClose={() => setCenteredFigure(null)}
+        onNotify={onNotify}
+      />
     </div>
   );
 };

@@ -520,34 +520,42 @@ function buildHighDensityExpansionChapters(
   while (accumulatedWords < requiredWords && loopIdx < 10) {
     const tpl = chapterTemplates[loopIdx % chapterTemplates.length];
     const suffixNum = loopIdx >= chapterTemplates.length ? ` (Análise Aprofundada ${Math.floor(loopIdx / chapterTemplates.length) + 1})` : '';
+    const remainingBeforeChapter = requiredWords - accumulatedWords;
     const chapterBlocks: DocumentBlock[] = [
       { type: 'heading', title: `${tpl.heading}${suffixNum}` },
       { type: 'paragraph', text: tpl.p1 },
-      { type: 'paragraph', text: tpl.p2 },
-      { type: 'subheading', title: tpl.exampleTitle },
-      { type: 'callout', title: 'Estudo de Caso Aplicado', text: tpl.exampleText },
     ];
 
-    if (loopIdx % 2 === 0) {
-      figSeq += 1;
-      const diagKind = secondaryKindsPool[loopIdx % secondaryKindsPool.length];
-      const diagBlk = createDomainDiagramBlock(`${topic} — ${tpl.heading}`, figSeq, palette, diagKind);
-      chapterBlocks.push({
-        type: 'paragraph',
-        text: `Como se observa na Figura ${figSeq} (${diagBlk.title}), a disposição coordenada dos subconjuntos, proteções e fluxos de energia ou sinal permite identificar rapidamente os pontos críticos de inspeção e garantir operação fiável dentro dos limites de projeto.`,
-      });
-      chapterBlocks.push(diagBlk);
+    if (remainingBeforeChapter > 240) {
+      chapterBlocks.push({ type: 'paragraph', text: tpl.p2 });
+    }
+    if (remainingBeforeChapter > 140) {
+      chapterBlocks.push({ type: 'subheading', title: tpl.exampleTitle });
+      chapterBlocks.push({ type: 'callout', title: 'Estudo de Caso Aplicado', text: tpl.exampleText });
     }
 
-    chapterBlocks.push({
-      type: 'table',
-      title: `Tabela ${loopIdx + 2} — ${tpl.tableTitle}`,
-      table: {
-        title: tpl.tableTitle,
-        columns: tpl.columns,
-        rows: tpl.rows,
-      },
-    });
+    if (loopIdx % 2 === 0 || accumulatedWords + countBlueprintWords(chapterBlocks) < requiredWords) {
+      if (loopIdx % 2 === 0) {
+        figSeq += 1;
+        const diagKind = secondaryKindsPool[loopIdx % secondaryKindsPool.length];
+        const diagBlk = createDomainDiagramBlock(`${topic} — ${tpl.heading}`, figSeq, palette, diagKind);
+        chapterBlocks.push({
+          type: 'paragraph',
+          text: `Como se observa na Figura ${figSeq} (${diagBlk.title}), a disposição coordenada dos subconjuntos, proteções e fluxos de energia ou sinal permite identificar rapidamente os pontos críticos de inspeção e garantir operação fiável dentro dos limites de projeto.`,
+        });
+        chapterBlocks.push(diagBlk);
+      }
+
+      chapterBlocks.push({
+        type: 'table',
+        title: `Tabela ${loopIdx + 2} — ${tpl.tableTitle}`,
+        table: {
+          title: tpl.tableTitle,
+          columns: tpl.columns,
+          rows: tpl.rows,
+        },
+      });
+    }
 
     extraBlocks.push(...chapterBlocks);
     accumulatedWords += countBlueprintWords(chapterBlocks);

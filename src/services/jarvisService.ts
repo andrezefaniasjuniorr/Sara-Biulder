@@ -37,6 +37,24 @@ import {
   sanitizeOutgoingFormalText,
   SARA_ALARMS_SYNC_EVENT,
 } from './saraPrefsService';
+import type { DocumentDiagramKind } from '../types/builder';
+import {
+  inferDetailedDiagramSubject,
+  isSvgComplexEnough,
+  resolveComplexSvgForDiagram,
+} from './technicalSvgEngine';
+
+const ENGINEERING_DIAGRAM_KINDS = new Set<DocumentDiagramKind>([
+  'coil',
+  'magnet',
+  'pneumatic_cylinder',
+  'electric_motor',
+  'transformer',
+  'circuit_breaker',
+  'grounding_schema',
+  'electrical_panel',
+  'overload_curve',
+]);
 
 const JARVIS_STORAGE_KEYS = {
   agenda: 'sara_jarvis_agenda_v1',
@@ -588,8 +606,24 @@ export function buildQuickElectricalCalcStageAction(params: {
   };
 }
 
+function isEngineeringSvgSubject(text: string): DocumentDiagramKind | null {
+  const inferred = inferDetailedDiagramSubject(text);
+  return ENGINEERING_DIAGRAM_KINDS.has(inferred) ? inferred : null;
+}
+
 function detect3DShapeIntent(text: string): JarvisActionPayload['shape'] | null {
   const s = String(text || '').toLowerCase();
+  const sNorm = s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+  // Objetos e componentes técnicos/engenharia devem ir para SVG complexo, nunca sólido 3D pobre
+  if (
+    /\b(pneumatic|simples acao|dupla acao|hidraulic|valvula|embolo|pistao|mola|ar comprimido|bobina|enrolamento|espiras|solenoide|indutor|iman|magneto|ferradura|campo magnetico|motor eletric|transformador|disjuntor|quadro eletric|aterramento)\b/.test(
+      sNorm
+    )
+  ) {
+    return null;
+  }
+
   if (/\b(carro|viatura|autom[oó]vel|ve[ií]culo|desportivo|carrinha)\b/.test(s)) return 'car';
   if (/\b(mol[eé]cula|h2o|co2|ch4|[aá]gua qu[ií]mica)\b/.test(s)) return 'molecule';
   if (/\b(vetores?|for[çc]as? 3d|resultante 3d)\b/.test(s)) return 'vectors';
@@ -598,7 +632,9 @@ function detect3DShapeIntent(text: string): JarvisActionPayload['shape'] | null 
   if (/\b(cubo|hexaedro)\b/.test(s)) return 'cube';
   if (/\b(paralelep[ií]pedo|bloco retangular)\b/.test(s)) return 'cuboid';
   if (/\b(esfera|globo)\b/.test(s)) return 'sphere';
-  if (/\b(cilindro)\b/.test(s)) return 'cylinder';
+  if (/\b(cilindro)\b/.test(s) && /\b(volume|area|superficie|raio|altura|diametro|geometria|solido|3d|cm|dm|mm)\b/.test(sNorm)) {
+    return 'cylinder';
+  }
   if (/\b(cone)\b/.test(s)) return 'cone';
   if (/\b(pir[aâ]mide)\b/.test(s)) return 'pyramid';
   if (/\b(prisma)\b/.test(s)) return 'prism';
@@ -725,14 +761,71 @@ function buildAuto3DAction(
   };
 }
 
-function maybeExtractVisualActions(
+export function maybeExtractVisualActions(
   prompt: string,
   reply: string,
   actions: JarvisActionPayload[]
 ): JarvisActionPayload[] {
   let list = [...actions];
+  const engSubject = isEngineeringSvgSubject(prompt);
 
-  // 1) Se já existe show_3d, garante dimensões e cálculos preenchidos
+  // 0) Valida e eleva qualquer show_svg / show_explanation com SVG pobre (<18 elementos ou sem <defs>)
+  list = list.map((act) => {
+    if (act.type === 'show_svg') {
+      const ctx = `${prompt} ${act.title || ''}`;
+      if (!isSvgComplexEnough(act.svgCode)) {
+        const inferred = inferDetailedDiagramSubject(ctx, act.title);
+        const complexSvg = resolveComplexSvgForDiagram(
+          { kind: inferred, title: act.title || prompt.slice(0, 64), svgMarkup: act.svgCode, nodes: [] },
+          ctx
+        );
+        return {
+          ...act,
+          title: act.title || 'Esquema Técnico Vetorial SARA',
+          svgCode: complexSvg,
+        };
+      }
+      return act;
+    }
+
+    if (act.type === 'show_explanation') {
+      const ctx = `${prompt} ${act.title || ''} ${act.summary || ''}`;
+      const subj = isEngineeringSvgSubject(ctx);
+      if ((act.visualSvg && !isSvgComplexEnough(act.visualSvg)) || (subj && !act.visualSvg)) {
+        const inferred = subj || inferDetailedDiagramSubject(ctx, act.title);
+        const complexSvg = resolveComplexSvgForDiagram(
+          { kind: inferred, title: act.title || prompt.slice(0, 64), svgMarkup: act.visualSvg, nodes: [] },
+          ctx
+        );
+        return {
+          ...act,
+          visualSvg: complexSvg,
+        };
+      }
+      return act;
+    }
+
+    if (act.type === 'show_3d' && engSubject && act.shape === 'cylinder') {
+      const complexSvg = resolveComplexSvgForDiagram(
+        { kind: engSubject, title: act.title || prompt.slice(0, 64), nodes: [] },
+        prompt
+      );
+      return {
+        type: 'show_svg',
+        title: act.title || 'Esquema Técnico em Corte Longitudinal',
+        description: act.simpleExplanation || act.description,
+        svgCode: complexSvg,
+        formulas: act.formulas,
+        steps: act.steps,
+        finalAnswer: act.finalAnswer,
+        studyTip: act.studyTip,
+      };
+    }
+
+    return act;
+  });
+
+  // 1) Se já existe show_3d (geometria/veículo/molécula), garante dimensões e cálculos preenchidos
   const idx3d = list.findIndex((a) => a.type === 'show_3d');
   if (idx3d !== -1) {
     const act = list[idx3d];
@@ -740,10 +833,9 @@ function maybeExtractVisualActions(
     return list;
   }
 
-  // 2) Se o utilizador pediu desenho/figura 3D (cubo, esfera, cone, cilindro, pirâmide, etc.)
-  //    e veio show_svg ou show_math (ou nenhum visual), promove para 3D interativo real mantendo fórmulas/passos!
+  // 2) Se o utilizador pediu desenho/figura 3D puramente geométrico
   const requested3DShape = detect3DShapeIntent(prompt);
-  const asksToDrawOrShow = /(desenh|mostr|faz|cria|calcul|volume|[aá]rea|figura|3d|no preview|preview)/i.test(prompt);
+  const asksToDrawOrShow = /(desenh|mostr|faz|cria|calcul|volume|[aá]rea|figura|3d|explic|como funciona|no preview|preview)/i.test(prompt);
   if (requested3DShape && asksToDrawOrShow) {
     const existingSvgIdx = list.findIndex((a) => a.type === 'show_svg');
     const existingMathIdx = list.findIndex((a) => a.type === 'show_math');
@@ -759,18 +851,50 @@ function maybeExtractVisualActions(
     return list;
   }
 
-  // 3) Se houver <svg> no texto sem show_svg, extrai como show_svg
-  const hasSvgAction = list.some((a) => a.type === 'show_svg' && a.svgCode);
+  // 3) Se houver <svg> no texto sem show_svg, extrai e garante complexidade mínima
+  const hasSvgAction = list.some(
+    (a) => (a.type === 'show_svg' && a.svgCode) || (a.type === 'show_explanation' && a.visualSvg)
+  );
   if (!hasSvgAction) {
     const svgMatch = reply.match(/<svg\b[\s\S]*?<\/svg>/i);
     if (svgMatch?.[0]) {
+      const ctx = prompt || reply;
+      const inferred = inferDetailedDiagramSubject(ctx);
+      const complexSvg = isSvgComplexEnough(svgMatch[0])
+        ? svgMatch[0]
+        : resolveComplexSvgForDiagram(
+            { kind: inferred, title: prompt.slice(0, 60), svgMarkup: svgMatch[0], nodes: [] },
+            ctx
+          );
       list.push({
         type: 'show_svg',
-        title: prompt.slice(0, 52) || 'Ilustração Vetorial SARA',
-        svgCode: svgMatch[0],
+        title: prompt.slice(0, 60) || 'Ilustração Vetorial SARA',
+        svgCode: complexSvg,
       });
+      return list;
     }
   }
+
+  // 4) Se pediu explicação/desenho de componente técnico (bobina, íman, cilindro pneumático, motor, transformador, disjuntor)
+  //    e ainda não há figura SVG complexa, injeta automaticamente o esquema técnico detalhado
+  const stillMissingVisual = !list.some(
+    (a) =>
+      (a.type === 'show_svg' && isSvgComplexEnough(a.svgCode)) ||
+      (a.type === 'show_explanation' && isSvgComplexEnough(a.visualSvg))
+  );
+  if (engSubject && asksToDrawOrShow && stillMissingVisual) {
+    const complexSvg = resolveComplexSvgForDiagram(
+      { kind: engSubject, title: prompt.slice(0, 64), nodes: [] },
+      prompt
+    );
+    list.push({
+      type: 'show_svg',
+      title: prompt.slice(0, 64) || 'Esquema Técnico Detalhado',
+      description: reply ? reply.slice(0, 240) : undefined,
+      svgCode: complexSvg,
+    });
+  }
+
   return list;
 }
 
@@ -1014,13 +1138,24 @@ async function runSingleJarvisAttempt(
             isOwner
           )
         );
-        const cleanSpeak =
+        const cleanSpeakBase =
           sanitizeOutgoingFormalText(
             sanitizeNonOwnerAiReply(
               sanitizeAssistantPlainText(finalParsed.speak || cleanReply),
               isOwner
             )
           ) || cleanReply;
+
+        const hasCenteredFigureAction = finalActions.some(
+          (a) =>
+            (a.type === 'show_svg' && Boolean(a.svgCode)) ||
+            (a.type === 'show_explanation' && Boolean(a.visualSvg))
+        );
+        const figureAck = 'Gerei a figura, já abri aqui no centro para veres todos os detalhes.';
+        const cleanSpeak =
+          hasCenteredFigureAction && !/gerei a figura/i.test(cleanSpeakBase)
+            ? `${cleanSpeakBase} ${figureAck}`.trim()
+            : cleanSpeakBase;
 
         // Flush qualquer última frase pendente de <JARVIS_SPEAK> (ou fallback se não usou tags)
         if (callbacks?.onSpeakSentence) {
@@ -1035,6 +1170,11 @@ async function runSingleJarvisAttempt(
                 speakEmitted = true;
                 callbacks.onSpeakSentence(cleanSent);
               }
+            }
+            if (hasCenteredFigureAction && !/gerei a figura/i.test(finalParsed.speak)) {
+              sentenceCountEmitted += 1;
+              speakEmitted = true;
+              callbacks.onSpeakSentence(figureAck);
             }
           } else if (sentenceCountEmitted === 0 && cleanSpeak) {
             const { sentences } = extractReadySentences(cleanSpeak, 0, true);
@@ -1208,13 +1348,22 @@ async function askJarvisAssistantFallbackJson(
             isOwner
           )
         );
-        const spoken =
+        const spokenBase =
           sanitizeOutgoingFormalText(
             sanitizeNonOwnerAiReply(
               sanitizeAssistantPlainText(data.voiceSummary || cleanReply),
               isOwner
             )
           ) || cleanReply;
+        const hasCenteredFigureAction = extractedActions.some(
+          (a) =>
+            (a.type === 'show_svg' && Boolean(a.svgCode)) ||
+            (a.type === 'show_explanation' && Boolean(a.visualSvg))
+        );
+        const spoken =
+          hasCenteredFigureAction && !/gerei a figura/i.test(spokenBase)
+            ? `${spokenBase} Gerei a figura, já abri aqui no centro para veres todos os detalhes.`.trim()
+            : spokenBase;
         callbacks?.onSpeakReady?.(spoken);
         return {
           ok: true,

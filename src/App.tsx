@@ -4089,19 +4089,10 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
   }, []);
 
   const dispatchVoiceCommandTextRef = useRef<((text: string) => void) | null>(null);
-  const wakeSilenceFollowUpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const clearWakeSilenceFollowUpTimer = useCallback(() => {
-    if (wakeSilenceFollowUpTimerRef.current) {
-      clearTimeout(wakeSilenceFollowUpTimerRef.current);
-      wakeSilenceFollowUpTimerRef.current = null;
-    }
-  }, []);
 
   const handleBargeInAndListen = useCallback(
-    (speakAck = true, trailingCommand?: string, fromWakeWord = false) => {
-      // Para imediatamente a voz (< 300ms), limpa fila/leitura/buffer e espera comando
-      clearWakeSilenceFollowUpTimer();
+    (speakAck = true, trailingCommand?: string) => {
+      // Para imediatamente a voz (< 300ms), limpa fila/leitura/buffer e espera comando (ESPAÇO)
       interruptSaraAndListen();
       stopVoiceReading();
       isCallModeRef.current = false;
@@ -4149,30 +4140,10 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
           forceSpeak: true,
           bypassSilence: true,
           isBargeInAck: true,
-          onFinished: () => {
-            if (!fromWakeWord) return;
-            clearWakeSilenceFollowUpTimer();
-            wakeSilenceFollowUpTimerRef.current = setTimeout(() => {
-              wakeSilenceFollowUpTimerRef.current = null;
-              if (
-                shouldKeepListeningRef.current &&
-                !isSaraSilencedRef.current &&
-                !isCallModeRef.current &&
-                !isSaraActivelySpeaking()
-              ) {
-                speakAsSara('Estou a ouvir, diz.', voiceEnabledRef.current, {
-                  level: 'short',
-                  forceSpeak: true,
-                  bypassSilence: true,
-                  isBargeInAck: true,
-                });
-              }
-            }, 4200);
-          },
         });
       }
     },
-    [clearWakeSilenceFollowUpTimer]
+    []
   );
 
   const handleListenMessageDetail = useCallback((msgText: string) => {
@@ -9401,11 +9372,17 @@ Pedido do utilizador: ${activePrompt}`
     stopMicRef.current = startContinuousVoiceRecognition({
       shouldKeepListening: () => shouldKeepListeningRef.current,
       getParseContext: () => voiceContextRef.current,
-      onBargeInStop: (trailingCommand, reason) => {
-        handleBargeInAndListen(true, trailingCommand, reason === 'wake_word');
+      onProcessingStart: () => {
+        setIsVoiceProcessing(true);
+      },
+      onProcessingCancel: () => {
+        setIsVoiceProcessing(false);
+      },
+      onBargeInStop: (trailingCommand) => {
+        handleBargeInAndListen(true, trailingCommand);
       },
       onClarify: (clarifierSpeech) => {
-        clearWakeSilenceFollowUpTimer();
+        setIsVoiceProcessing(false);
         if (
           isCallModeRef.current ||
           isSaraSilencedRef.current ||
@@ -9428,24 +9405,17 @@ Pedido do utilizador: ${activePrompt}`
         speakAsSara(clarifierSpeech, voiceEnabledRef.current, { level: 'short', forceSpeak: true });
       },
       onResult: (transcript) => {
-        clearWakeSilenceFollowUpTimer();
         const silencedNow =
           isCallModeRef.current || isSaraSilencedRef.current || isSaraCallModeFlag() || isSaraSilencedFlag();
 
-        // Prioridade máxima: comandos instantâneos de interrupção / paragem ("SARA PARA") / calar / modo chamada
+        // Comandos explícitos de modo chamada / silêncio / retoma
         const immediateBarge = detectBargeInCommand(transcript, {
           ...voiceContextRef.current,
           isSilenced: silencedNow,
           isCallMode: isCallModeRef.current || isSaraCallModeFlag(),
         });
         if (immediateBarge) {
-          if (immediateBarge.type === 'interrupt_sara') {
-            if (isWithinStopCooldown()) {
-              return;
-            }
-            handleBargeInAndListen(true, immediateBarge.trailingCommand);
-            return;
-          }
+          setIsVoiceProcessing(false);
           if (immediateBarge.type === 'silence_sara') {
             handleForceSilenceSara();
             return;
@@ -9461,6 +9431,7 @@ Pedido do utilizador: ${activePrompt}`
 
         // Quando está SILENCIADA ou em MODO CHAMADA, ignora conversa de fundo até retoma explícita
         if (silencedNow) {
+          setIsVoiceProcessing(false);
           const quickCmd = parseVoiceCommand(transcript, {
             ...voiceContextRef.current,
             isSilenced: true,
@@ -9478,8 +9449,13 @@ Pedido do utilizador: ${activePrompt}`
           return;
         }
 
-        // Despertar automático ao dizer "SARA" ou "Ei SARA" (acorda de Modo Vigia em < 1s)
-        if (/^sara[.!?]*$/i.test(transcript.trim())) {
+        // "Estou aqui" SÓ quando o utilizador disser APENAS "SARA" (ou "Ei SARA") sem nenhum pedido depois
+        const trimmedWake = transcript.trim();
+        if (
+          /^sara[.!?]*$/i.test(trimmedWake) ||
+          (bgSettingsRef.current.eiSaraEnabled && /^(ei|hey|eh|oi)\s+sara[.!?]*$/i.test(trimmedWake))
+        ) {
+          setIsVoiceProcessing(false);
           touchInteractiveActivity('wake_word_sara');
           setBubbleDismissed(false);
           if (isSaraSilencedRef.current && !isCallModeRef.current) {
@@ -9488,7 +9464,7 @@ Pedido do utilizador: ${activePrompt}`
             setIsSaraSilencedState(false);
           }
           setIsListeningAfterBargeIn(true);
-          speakAsSara('Estou aqui. O que queres?', voiceEnabledRef.current, {
+          speakAsSara('Estou aqui.', voiceEnabledRef.current, {
             level: 'short',
             forceSpeak: true,
             bypassSilence: true,
@@ -9497,29 +9473,9 @@ Pedido do utilizador: ${activePrompt}`
           return;
         }
 
-        // Comando de despertar "Ei SARA" configurável nas definições de Segundo Plano
-        if (bgSettingsRef.current.eiSaraEnabled && isEiSaraWakePhrase(transcript)) {
-          touchInteractiveActivity('wake_word_sara');
-          setBubbleDismissed(false);
-          if (isSaraSilencedRef.current && !isCallModeRef.current) {
-            isSaraSilencedRef.current = false;
-            setSaraSilenced(false);
-            setIsSaraSilencedState(false);
-          }
-          const stripped = transcript.replace(/^(ei|hey|eh|oi)\s+sara[\s,.:!?-]*/i, '').trim();
-          if (!stripped) {
-            setIsListeningAfterBargeIn(true);
-            speakAsSara('Estou a ouvir.', voiceEnabledRef.current, {
-              level: 'short',
-              forceSpeak: true,
-              isBargeInAck: true,
-            });
-            return;
-          }
-        }
-
-        // Bloqueio extra anti-eco: nunca despacha prompts normais enquanto a Sara fala (exceto durante ack já interrompido)
+        // Bloqueio extra anti-eco: nunca despacha prompts normais enquanto a Sara fala
         if (isSaraSpeakingRef.current || isSaraActivelySpeaking() || isProbableSaraEcho(transcript)) {
+          setIsVoiceProcessing(false);
           return;
         }
 
@@ -9903,6 +9859,7 @@ Pedido do utilizador: ${activePrompt}`
           onRequestAdmin={() => session.isOwner && setShowAdminModal(true)}
           voiceEnabled={voiceEnabled}
           isListening={isListening}
+          isVoiceProcessing={isVoiceProcessing}
           isSaraSpeaking={isSaraSpeaking}
           isSaraSilenced={isSaraSilenced}
           isCallMode={isCallMode}
@@ -10321,7 +10278,12 @@ Pedido do utilizador: ${activePrompt}`
               )}
               {isListeningAfterBargeIn && <span className="hidden sm:inline">Ativo</span>}
             </button>
-            {isVoiceProcessing && <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin" />}
+            {isVoiceProcessing && (
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-mono font-semibold text-cyan-200 px-1.5">
+                <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin" />
+                <span>A processar...</span>
+              </span>
+            )}
           </div>
         </div>
       )}

@@ -1168,8 +1168,14 @@ Tudo o que o utilizador diz pertence a 3 tipos:
    - Se houver dúvida real entre abrir algo do sistema ou criar no site, pergunta primeiro e nunca adivinhes.
 2. TIPO B - [CONTEÚDO] (Verbos: cria, desenha, mostra, gera, faz uma figura, calcula):
    - REGRA DE OURO DO PREVIEW: TUDO o que pedirem para gerar, mostrar, calcular, desenhar ou explicar VISUALMENTE tem de aparecer NO PREVIEW (através de ações), NUNCA vazio e NUNCA só no chat!
-   - MODELOS & SÓLIDOS 3D (carro/veículo, molécula/água/H2O/CO2/metano, vetores, gráfico 3D/função z=f(x,y), plano cartesiano, cubo, paralelepípedo, esfera, cilindro, cone, pirâmide, prisma, octaedro, toro, átomo) -> OBRIGATÓRIO emitir "show_3d" COM "shape" ("car"|"molecule"|"vectors"|"chart3d"|"cartesian"|"cube"|"cuboid"|"sphere"|"cylinder"|"cone"|"pyramid"|"prism"|"octahedron"|"torus"|"atom"), "dimensions" numéricas reais, "unit", "simpleExplanation", e quando envolver matemática/medidas emite "formulas", "steps" (cada passo com "step", "expression", "explanation", "partialResult"), "finalAnswer" e "studyTip"!
-   - Figuras 2D / Diagramas / Desenhos vetoriais -> emite "show_svg" COM "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 500'>..." completo com formas visíveis coloridas (NUNCA <svg> vazio) + "formulas", "steps", "finalAnswer" e "studyTip" se houver medidas/cálculos!
+   - PROIBIDO DESENHAR CILINDROS PNEUMÁTICOS, BOBINAS OU ÍMANES COMO SÓLIDOS 3D SIMPLES OU QUADRADOS/CÍRCULOS POBRES:
+     * Para objetos e equipamentos de engenharia (bobina, íman, cilindro pneumático de simples/dupla ação, motor elétrico, transformador, disjuntor, quadro elétrico, aterramento): emite "show_svg" (ou "show_explanation" com "visualSvg") usando SVG COMPLEXO E PROFISSIONAL com <defs> (linearGradient/radialGradient), sombras, mínimo 18 elementos vetoriais e etiquetas claras:
+       - Bobina: 15-20 espiras de cobre em enrolamento 3D, núcleo ferromagnético central, terminais/bornes, sentido da corrente I e linhas de fluxo magnético B.
+       - Íman: formato em U ou barra metálica graduada, polo Norte vermelho e polo Sul azul, setas e linhas de campo magnético curvas.
+       - Cilindro Pneumático: corpo/camisa em corte longitudinal, êmbolo/pistão, vedações/anéis O-ring, haste cromada, mola de retorno helicoidal (simples ação), válvula 3/2 ISO e setas de ar comprimido.
+     * Sempre que emitires uma figura ("show_svg" ou "show_explanation" com "visualSvg"), confirma em <JARVIS_SPEAK>: "Gerei a figura, já abri aqui no centro para veres todos os detalhes."
+   - MODELOS & SÓLIDOS 3D PURAMENTE GEOMÉTRICOS (carro/veículo, molécula/água/H2O/CO2/metano, vetores, gráfico 3D/função z=f(x,y), plano cartesiano, cubo, paralelepípedo, esfera, cilindro geométrico com raio/altura, cone, pirâmide, prisma, octaedro, toro, átomo) -> emite "show_3d" COM "shape", "dimensions" numéricas reais, "unit", "simpleExplanation", "formulas", "steps", "finalAnswer" e "studyTip"!
+   - Figuras 2D / Diagramas / Desenhos vetoriais -> emite "show_svg" COM "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 920 520'>...</svg>" completo e complexo (NUNCA 1 quadrado ou 1 círculo isolado) + "formulas", "steps", "finalAnswer" e "studyTip" se houver medidas/cálculos!
    - Matemática / Equação / Limite / Derivada / Integral -> emite "show_math" SEMPRE com estrutura didática em 6 partes: "title", "simpleExplanation" (explicação simples em português limpo), "formulas" (fórmula principal), "steps" (mínimo 2 passos completos, cada um com "step", "explanation", "expression" em LaTeX puro e "partialResult" — PROIBIDO passo vazio!), "finalAnswer" (resultado final limpo) e "studyTip" (dica de estudo).
    - Vídeo -> emite "play_video" com a pesquisa exata do YouTube (conteúdo da internet).
    - Música -> emite "play_music" com a música/artista exatos do YouTube (conteúdo da internet).
@@ -1177,7 +1183,7 @@ Tudo o que o utilizador diz pertence a 3 tipos:
    - Gráfico -> emite "show_chart".
    - HTML rápido / Planilha / Apresentação -> emite "show_html".
 3. TIPO C - [PERGUNTA] (Verbos: o que é, explica, qual é, como funciona):
-   - Explica de verdade por VOZ em <JARVIS_SPEAK> com exemplos claros E, sempre que for uma explicação conceitual, científica, escolar ou técnica, emite também "show_explanation" com diagrama "visualSvg", "sections", "formula" (opcional), "exampleTitle"+"exampleBody" e "studyTip" para aparecer bonito no Preview!
+   - Explica de verdade por VOZ em <JARVIS_SPEAK> com exemplos claros E, sempre que for uma explicação conceitual, científica, escolar ou técnica, emite também "show_explanation" com diagrama complexo "visualSvg", "sections", "formula" (opcional), "exampleTitle"+"exampleBody" e "studyTip" para abrir no centro do ecrã!
 
 REGRA ABSOLUTA DE TEXTO LIMPO E SEGREDO TOTAL NA ASSISTENTE:
 - Em <JARVIS_SPEAK>, <JARVIS_CHAT> e <JARVIS_REPLY> (ou "reply"): PROIBIDO TOTAL usar asteriscos (* ou **), underscores (_), hashtags (#), crases (\`), blocos de código (\`\`\`), colchetes de link ([]), ou cifrões LaTeX ($...$).
@@ -1735,7 +1741,7 @@ function parseJarvisJsonResponse(rawText) {
       }
     }
     return {
-      reply: cleaned || 'Estou aqui contigo.',
+      reply: cleaned || 'Resposta concluída.',
       voiceSummary: cleaned.slice(0, 180) || 'Pronta para avançar.',
       mood: 'speaking',
       actions: [],
@@ -1770,7 +1776,7 @@ export async function runJarvisAssistant(ai, body) {
   const actions = await enrichJarvisActionsNode(parsed.actions);
 
   return {
-    reply: String(parsed.reply || 'Estou aqui contigo.'),
+    reply: String(parsed.reply || 'Resposta concluída.'),
     voiceSummary: String(parsed.voiceSummary || parsed.reply || 'Feito.'),
     mood: parsed.mood || 'speaking',
     actions,

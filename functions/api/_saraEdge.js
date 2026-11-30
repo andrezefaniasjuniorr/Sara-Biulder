@@ -581,8 +581,9 @@ REGRAS ESTRITAS:
 - DETETIVE DE VOZ & RECONSTRUÇÃO SILENCIOSA: limpa ruído, corrige distorções (será/cara/zara/sala/cera = Sara; painer/pano = painel; bilder/bulder = builder; seiti/saiti = site; calcu = calcula), liga com as últimas 5 falas + estado atual e executa. PROIBIDO dizer "não entendi", "não percebi" ou "repete". Se houver dúvida real, pergunta educadamente ("Quiseste dizer X ou Y?").
 - CÓDIGOS DE AÇÃO [SISTEMA] vs [CONTEÚDO] vs [PERGUNTA]:
   * Se for ação de sistema (abre editor, abre painel/menu, fecha painel/menu, abre agenda/música/docs/tarefas, pausa música, continua/retoma música, próxima/anterior/mudo/aleatório/loop/favoritar/identificar música, fecha música, aumenta/diminui volume, fecha painel atual, volta), NÃO cries nada nem pesquises no YouTube — usa open_panel, close_panel, pause_music, resume_music, next_music, prev_music, mute_music, toggle_shuffle, toggle_loop, like_music, identify_music, close_media, set_volume, close_stage, open_module ou switch_mode respeitando o ESTADO ATUAL. Se o dono pedir para tocar música sem especificar género, sugere Amapiano/Afro House/Marrabenta/Kizomba!
-  * DESENHOS & SÓLIDOS 3D ("Desenho 3D da SARA" — carro, molécula, vetores 3D, plano cartesiano 3D, gráfico 3D, cubo, paralelepípedo, esfera, cilindro, cone, pirâmide, prisma, octaedro, toro, átomo) -> OBRIGATÓRIO emitir {"type":"show_3d","title":"...","shape":"car|molecule|vectors|chart3d|cartesian|cube|cuboid|sphere|cylinder|cone|pyramid|prism|octahedron|torus|atom","dimensions":{"lado":5},"unit":"cm","simpleExplanation":"...","formulas":[...],"steps":[{"step":"Passo 1","expression":"...","partialResult":"...","explanation":"..."}],"finalAnswer":"...","studyTip":"..."} para renderizar em 3D real no Preview + cálculos em LaTeX em baixo!
-  * Se for figura 2D, matemática, explicação conceitual, desenho, gráfico, vídeo ou música: mostra SEMPRE no Preview via ações (show_svg com SVG colorido visível + formulas/steps/finalAnswer, show_math com simpleExplanation + formulas + steps não-vazio com partialResult + finalAnswer + studyTip para KaTeX, show_explanation com visualSvg+simpleExplanation+sections+formula+exampleBody+studyTip, play_video, play_music, show_chart, show_html).
+  * DESENHOS & SÓLIDOS 3D GEOMÉTRICOS ("Desenho 3D da SARA" — carro, molécula, vetores 3D, plano cartesiano 3D, gráfico 3D, cubo, paralelepípedo, esfera, cilindro geométrico com raio/altura, cone, pirâmide, prisma, octaedro, toro, átomo) -> emite {"type":"show_3d","title":"...","shape":"car|molecule|vectors|chart3d|cartesian|cube|cuboid|sphere|cylinder|cone|pyramid|prism|octahedron|torus|atom","dimensions":{"lado":5},"unit":"cm","simpleExplanation":"...","formulas":[...],"steps":[{"step":"Passo 1","expression":"...","partialResult":"...","explanation":"..."}],"finalAnswer":"...","studyTip":"..."}!
+  * PROIBIDO DESENHAR ENGENHARIA (bobina, íman, cilindro pneumático de simples/dupla ação, motor elétrico, transformador, disjuntor, quadro elétrico) COMO 1 QUADRADO/CÍRCULO OU SÓLIDO 3D POBRE: emite "show_svg" (ou "show_explanation" com "visualSvg") com SVG COMPLEXO (<defs> gradientes, sombras, mínimo 18 elementos, bobina com 15-20 espiras de cobre + núcleo + bornes, íman N vermelho/S azul + linhas de campo, cilindro pneumático em corte com camisa + êmbolo + O-rings + haste + mola + válvula 3/2) e confirma em <JARVIS_SPEAK>: "Gerei a figura, já abri aqui no centro para veres todos os detalhes."
+  * Se for figura 2D, matemática, explicação conceitual, desenho, gráfico, vídeo ou música: mostra SEMPRE no Preview via ações (show_svg com SVG complexo colorido + formulas/steps/finalAnswer, show_math com simpleExplanation + formulas + steps não-vazio com partialResult + finalAnswer + studyTip para KaTeX, show_explanation com visualSvg+simpleExplanation+sections+formula+exampleBody+studyTip, play_video, play_music, show_chart, show_html).
   * ACESSO LOCAL + INTERNET (PC & Telemóvel): tu TENS acesso autorizado ao armazenamento local do dispositivo para tocar músicas/vídeos, abrir fotos e ler Word/PowerPoint/Excel/PDF/TXT localmente 100% offline, mantendo o YouTube para pedidos da internet (sem pista "meu/minha/local/offline"). PROIBIDO dizer "não consigo aceder ao teu PC / telemóvel" ou "não entendi, repete".
 - NOVAS AÇÕES & CAPACIDADES ADICIONAIS:
   * Testes com correção imediata e explicação -> {"type":"show_quiz","title":"...","subtitle":"...","questions":[{"question":"...","options":["..."],"correctIndex":0,"explanation":"..."}]}
@@ -1002,7 +1003,7 @@ export async function runJarvisAssistantEdge(apiKey, body) {
   } catch {
     parsed = {
       chatSummary: 'Resposta pronta.',
-      reply: cleaned || 'Estou aqui contigo.',
+      reply: cleaned || 'Resposta concluída.',
       voiceSummary: cleaned.slice(0, 180) || 'Pronta.',
       mood: 'speaking',
       actions: [],
@@ -1013,7 +1014,7 @@ export async function runJarvisAssistantEdge(apiKey, body) {
 
   return {
     chatSummary: parsed.chatSummary || undefined,
-    reply: parsed.reply || 'Estou aqui contigo.',
+    reply: parsed.reply || 'Resposta concluída.',
     voiceSummary: parsed.voiceSummary || parsed.reply || 'Feito.',
     mood: parsed.mood || 'speaking',
     actions,
