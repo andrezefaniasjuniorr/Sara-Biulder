@@ -1,0 +1,963 @@
+import type { DocumentDiagramKind, DocumentDiagramSpec, DocumentPalette } from '../types/builder';
+
+const DEFAULT_PALETTE: DocumentPalette = {
+  primary: '#1D4ED8',
+  secondary: '#0F172A',
+  accent: '#0284C7',
+  background: '#FFFFFF',
+  surface: '#F8FAFC',
+  text: '#0F172A',
+  mutedText: '#475569',
+};
+
+function escXml(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/**
+ * Valida se um SVG tem complexidade técnica real (gradientes, sombras, múltiplos elementos e etiquetas).
+ * Rejeita desenhos pobres como 1 quadrado ou 1 círculo isolado.
+ */
+export function isSvgComplexEnough(svg: string | undefined | null): boolean {
+  if (!svg || typeof svg !== 'string') return false;
+  const trimmed = svg.trim();
+  if (!/<svg[\s>]/i.test(trimmed) || !/<\/svg>/i.test(trimmed)) return false;
+
+  const hasDefs = /<defs[\s>]/i.test(trimmed) && /<(linearGradient|radialGradient)[\s>]/i.test(trimmed);
+  const primitiveMatches = trimmed.match(/<(path|circle|ellipse|polygon|polyline|rect|line)\b/gi) || [];
+  const textMatches = trimmed.match(/<text\b/gi) || [];
+
+  return hasDefs && primitiveMatches.length >= 18 && textMatches.length >= 5;
+}
+
+/**
+ * Identifica o equipamento ou esquema técnico exato com base no título/tópico.
+ */
+export function inferDetailedDiagramSubject(
+  topicText: string,
+  titleHint?: string,
+  kindHint?: DocumentDiagramKind
+): DocumentDiagramKind {
+  const combined = `${topicText || ''} ${titleHint || ''}`
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  if (/\b(cilindro|pneumatic|atuador|simples acao|valvula\s*3\/2|ar comprimido|mola de retorno)\b/.test(combined)) {
+    return 'pneumatic_cylinder';
+  }
+  if (/\b(bobina|enrolamento|indutor|solenoide|espiras|eletroiman|eletroima)\b/.test(combined)) {
+    return 'coil';
+  }
+  if (/\b(iman|ima|magneto|campo magnetico|polo norte|polo sul|ferradura)\b/.test(combined)) {
+    return 'magnet';
+  }
+  if (/\b(transformador|trafo|nucleo magnetico|primario|secundario|relacao de transformacao)\b/.test(combined)) {
+    return 'transformer';
+  }
+  if (/\b(disjuntor|termomagnetico|camara de extincao|bimetal|curto[- ]?circuito)\b/.test(combined)) {
+    return 'circuit_breaker';
+  }
+  if (/\b(motor eletrico|estator|rotor|gaiola de esquilo|trifasico|inducao|rolamento|veio|eixo)\b/.test(combined)) {
+    return 'electric_motor';
+  }
+  if (/\b(aterramento|haste de terra|bep|equipotencial|eletrodo de terra)\b/.test(combined)) {
+    return 'grounding_schema';
+  }
+  if (/\b(quadro eletrico|quadro de distribuicao|barramento|dps|diferencial|din)\b/.test(combined)) {
+    return 'electrical_panel';
+  }
+  if (/\b(curva|sobrecarga|tempo[- ]?corrente|disparo|curva b|curva c|curva d)\b/.test(combined)) {
+    return 'overload_curve';
+  }
+  if (kindHint) return kindHint;
+  if (/\b(arquitetura|servidor|api|cloud|microsservico|rede|dados)\b/.test(combined)) return 'architecture';
+  if (/\b(ciclo|pdca|melhoria continua|fases)\b/.test(combined)) return 'cycle';
+  return 'flowchart';
+}
+
+function buildSvgShell(
+  title: string,
+  subtitle: string,
+  legendItems: string[],
+  innerContent: string,
+  palette: DocumentPalette
+): string {
+  const safeLegend = legendItems.slice(0, 6);
+  const cols = safeLegend.length <= 4 ? 2 : 3;
+  const legendMarkup = safeLegend
+    .map((item, idx) => {
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      const x = 32 + col * (cols === 2 ? 430 : 288);
+      const y = 456 + row * 24;
+      return `<g>
+        <circle cx="${x}" cy="${y - 4}" r="9" fill="#0F172A" />
+        <text x="${x}" y="${y}" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" font-weight="700" fill="#FFFFFF">${idx + 1}</text>
+        <text x="${x + 15}" y="${y}" font-family="Arial, sans-serif" font-size="11" font-weight="600" fill="#1E293B">${escXml(item.slice(0, cols === 2 ? 52 : 36))}</text>
+      </g>`;
+    })
+    .join('\n');
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 520" width="920" height="520">
+  <defs>
+    <filter id="shadowSoft" x="-10%" y="-10%" width="125%" height="125%">
+      <feDropShadow dx="2" dy="4" stdDeviation="4" flood-color="#0F172A" flood-opacity="0.18"/>
+    </filter>
+    <linearGradient id="bgCanvas" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
+    </linearGradient>
+    <linearGradient id="metalSilver" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F1F5F9"/>
+      <stop offset="35%" stop-color="#CBD5E1"/>
+      <stop offset="70%" stop-color="#94A3B8"/>
+      <stop offset="100%" stop-color="#64748B"/>
+    </linearGradient>
+    <linearGradient id="metalDark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="50%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="chromeRod" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#94A3B8"/>
+      <stop offset="35%" stop-color="#FFFFFF"/>
+      <stop offset="65%" stop-color="#E2E8F0"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <linearGradient id="copperCoil" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="35%" stop-color="#D97706"/>
+      <stop offset="75%" stop-color="#B45309"/>
+      <stop offset="100%" stop-color="#78350F"/>
+    </linearGradient>
+    <linearGradient id="brassGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FEF08A"/>
+      <stop offset="50%" stop-color="#EAB308"/>
+      <stop offset="100%" stop-color="#A16207"/>
+    </linearGradient>
+    <linearGradient id="redPole" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F87171"/>
+      <stop offset="50%" stop-color="#DC2626"/>
+      <stop offset="100%" stop-color="#991B1B"/>
+    </linearGradient>
+    <linearGradient id="bluePole" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="50%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+    <linearGradient id="headerBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="${escXml(palette.secondary || '#0F172A')}"/>
+      <stop offset="100%" stop-color="${escXml(palette.primary || '#1D4ED8')}"/>
+    </linearGradient>
+    <pattern id="hatchCut" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#64748B" stroke-width="1.5" opacity="0.45"/>
+    </pattern>
+    <pattern id="techGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#E2E8F0" stroke-width="0.7"/>
+    </pattern>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0284C7"/>
+    </marker>
+    <marker id="arrowRed" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#DC2626"/>
+    </marker>
+    <marker id="arrowDark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0F172A"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="918" height="518" rx="10" fill="url(#bgCanvas)" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="20" y="72" width="880" height="352" rx="8" fill="url(#techGrid)" stroke="#E2E8F0" stroke-width="1"/>
+
+  <path d="M 1 10 Q 1 1 10 1 L 910 1 Q 919 1 919 10 L 919 58 L 1 58 Z" fill="url(#headerBar)"/>
+  <text x="24" y="29" font-family="Arial, sans-serif" font-size="17" font-weight="800" fill="#FFFFFF">${escXml(title.slice(0, 70))}</text>
+  <text x="24" y="48" font-family="Arial, sans-serif" font-size="11" font-weight="500" fill="#CBD5E1">${escXml(subtitle.slice(0, 92))}</text>
+  <rect x="752" y="14" width="144" height="28" rx="5" fill="#FFFFFF" fill-opacity="0.14" stroke="#FFFFFF" stroke-opacity="0.3"/>
+  <text x="824" y="32" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#F8FAFC">ESQUEMA TÉCNICO</text>
+
+  ${innerContent}
+
+  <rect x="20" y="432" width="880" height="76" rx="6" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="32" y="446" font-family="Arial, sans-serif" font-size="10" font-weight="800" fill="#475569" letter-spacing="0.8">LEGENDA DE COMPONENTES</text>
+  ${legendMarkup}
+</svg>`;
+}
+
+function calloutPin(cx: number, cy: number, num: number, tx: number, ty: number): string {
+  return `<g>
+    <line x1="${tx}" y1="${ty}" x2="${cx}" y2="${cy}" stroke="#0F172A" stroke-width="1.6" stroke-dasharray="3,2"/>
+    <circle cx="${tx}" cy="${ty}" r="3.2" fill="#DC2626"/>
+    <circle cx="${cx}" cy="${cy}" r="11" fill="#0F172A" stroke="#FFFFFF" stroke-width="1.8" filter="url(#shadowSoft)"/>
+    <text x="${cx}" y="${cy + 3.8}" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#FFFFFF">${num}</text>
+  </g>`;
+}
+
+function screwHead(cx: number, cy: number, r = 5.5): string {
+  return `<g>
+    <circle cx="${cx}" cy="${cy}" r="${r}" fill="url(#metalSilver)" stroke="#334155" stroke-width="1.2"/>
+    <line x1="${cx - r * 0.65}" y1="${cy - r * 0.35}" x2="${cx + r * 0.65}" y2="${cy + r * 0.35}" stroke="#1E293B" stroke-width="1.3"/>
+  </g>`;
+}
+
+function buildCoilSvg(title: string, palette: DocumentPalette): string {
+  // 18 espiras 3D individuais em cobre sobre carretel isolante e núcleo laminado
+  const turns = 18;
+  const startX = 270;
+  const stepX = 21;
+  const backLoops: string[] = [];
+  const frontLoops: string[] = [];
+  for (let i = 0; i < turns; i++) {
+    const x = startX + i * stepX;
+    backLoops.push(
+      `<path d="M ${x - 4} 185 C ${x - 10} 158, ${x + 12} 158, ${x + 12} 185 L ${x + 12} 312 C ${x + 12} 336, ${x - 4} 336, ${x - 4} 312 Z" fill="#78350F" stroke="#451A03" stroke-width="1"/>`
+    );
+    frontLoops.push(
+      `<path d="M ${x} 178 C ${x + 6} 178, ${x + 11} 195, ${x + 11} 248 C ${x + 11} 302, ${x + 6} 322, ${x} 322 C ${x - 5} 322, ${x - 7} 302, ${x - 7} 248 C ${x - 7} 195, ${x - 5} 178, ${x} 178 Z" fill="url(#copperCoil)" stroke="#78350F" stroke-width="1.2"/>`
+    );
+  }
+  const corePlates = Array.from({ length: 7 }, (_, i) => {
+    const y = 205 + i * 12;
+    return `<line x1="150" y1="${y}" x2="770" y2="${y}" stroke="#64748B" stroke-width="1.1"/>`;
+  }).join('\n');
+
+  const body = `
+    <!-- Linhas de campo magnético B -->
+    <path d="M 150 230 C 80 120, 840 120, 770 230" fill="none" stroke="#0284C7" stroke-width="2" stroke-dasharray="7,5" marker-end="url(#arrowBlue)"/>
+    <path d="M 150 268 C 70 385, 850 385, 770 268" fill="none" stroke="#0284C7" stroke-width="2" stroke-dasharray="7,5" marker-end="url(#arrowBlue)"/>
+    <text x="460" y="128" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="700" fill="#0369A1">Fluxo Magnético Induzido (Φ / B)</text>
+
+    <!-- Núcleo ferromagnético laminado -->
+    <rect x="145" y="198" width="630" height="100" rx="6" fill="url(#metalSilver)" stroke="#334155" stroke-width="2.2" filter="url(#shadowSoft)"/>
+    <rect x="145" y="198" width="630" height="100" rx="6" fill="url(#hatchCut)" opacity="0.25"/>
+    ${corePlates}
+    ${screwHead(170, 218, 6)}
+    ${screwHead(170, 278, 6)}
+    ${screwHead(750, 218, 6)}
+    ${screwHead(750, 278, 6)}
+
+    <!-- Espiras traseiras -->
+    ${backLoops.join('\n')}
+
+    <!-- Flanges isolantes do carretel -->
+    <rect x="242" y="164" width="18" height="168" rx="4" fill="url(#metalDark)" stroke="#0F172A" stroke-width="1.5"/>
+    <rect x="658" y="164" width="18" height="168" rx="4" fill="url(#metalDark)" stroke="#0F172A" stroke-width="1.5"/>
+
+    <!-- 18 Espiras frontais de cobre esmaltado -->
+    ${frontLoops.join('\n')}
+
+    <!-- Cabos de entrada / saída e bornes de latão -->
+    <path d="M 270 320 L 270 374 L 185 374" fill="none" stroke="#DC2626" stroke-width="5" stroke-linecap="round"/>
+    <path d="M 642 320 L 642 374 L 735 374" fill="none" stroke="#0F172A" stroke-width="5" stroke-linecap="round"/>
+    <rect x="155" y="356" width="38" height="34" rx="5" fill="url(#brassGrad)" stroke="#713F12" stroke-width="1.5"/>
+    <rect x="726" y="356" width="38" height="34" rx="5" fill="url(#brassGrad)" stroke="#713F12" stroke-width="1.5"/>
+    ${screwHead(174, 373, 6.5)}
+    ${screwHead(745, 373, 6.5)}
+    <text x="142" y="377" text-anchor="end" font-family="monospace" font-size="12" font-weight="800" fill="#DC2626">+I (A1)</text>
+    <text x="776" y="377" font-family="monospace" font-size="12" font-weight="800" fill="#0F172A">-I (A2)</text>
+
+    <!-- Setas de corrente I -->
+    <line x1="205" y1="358" x2="252" y2="358" stroke="#DC2626" stroke-width="2.4" marker-end="url(#arrowRed)"/>
+    <line x1="665" y1="358" x2="712" y2="358" stroke="#0F172A" stroke-width="2.4" marker-end="url(#arrowDark)"/>
+
+    ${calloutPin(112, 178, 1, 165, 224)}
+    ${calloutPin(460, 95, 2, 460, 184)}
+    ${calloutPin(212, 128, 3, 250, 168)}
+    ${calloutPin(112, 336, 4, 174, 362)}
+    ${calloutPin(812, 162, 5, 760, 146)}
+  `;
+
+  return buildSvgShell(
+    title || 'Bobina Eletromagnética com Núcleo Laminado',
+    'Enrolamento multi-espira em cobre esmaltado, núcleo em aço-silício laminado e fluxo magnético',
+    [
+      'Núcleo de aço-silício laminado',
+      'Enrolamento de cobre (18 espiras 3D)',
+      'Flange isolante do carretel',
+      'Bornes de ligação A1 / A2 com parafusos',
+      'Linhas de fluxo magnético induzido (B)',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildMagnetSvg(title: string, palette: DocumentPalette): string {
+  const fluxLines = [1, 2, 3, 4].map((n) => {
+    const gap = 12 + n * 17;
+    return `
+      <path d="M 605 ${182 - n * 6} C ${660 + gap} ${182 - gap}, ${660 + gap} ${318 + gap}, 605 ${318 + n * 6}" fill="none" stroke="#0284C7" stroke-width="1.8" stroke-dasharray="6,4" marker-end="url(#arrowBlue)"/>
+      <path d="M 555 204 L 555 294" fill="none" stroke="#0284C7" stroke-width="1.8" stroke-dasharray="4,3" marker-end="url(#arrowBlue)"/>
+    `;
+  });
+
+  const body = `
+    <!-- Íman em U / Ferradura de alta definição -->
+    <g filter="url(#shadowSoft)">
+      <!-- Corpo curvo metálico traseiro -->
+      <path d="M 380 140 L 285 140 C 175 140, 175 358, 285 358 L 380 358 L 380 296 L 295 296 C 242 296, 242 202, 295 202 L 380 202 Z" fill="url(#metalSilver)" stroke="#334155" stroke-width="2.2"/>
+      <!-- Braço Norte (Vermelho) -->
+      <rect x="380" y="140" width="215" height="62" rx="4" fill="url(#redPole)" stroke="#7F1D1D" stroke-width="2"/>
+      <rect x="535" y="136" width="66" height="70" rx="5" fill="url(#metalDark)" fill-opacity="0.22" stroke="#7F1D1D" stroke-width="1.5"/>
+      <!-- Braço Sul (Azul) -->
+      <rect x="380" y="296" width="215" height="62" rx="4" fill="url(#bluePole)" stroke="#1E3A8A" stroke-width="2"/>
+      <rect x="535" y="292" width="66" height="70" rx="5" fill="url(#metalDark)" fill-opacity="0.22" stroke="#1E3A8A" stroke-width="1.5"/>
+      <!-- Parafusos de fixação das sapatas polares -->
+      ${screwHead(404, 171, 6.5)}
+      ${screwHead(404, 327, 6.5)}
+      ${screwHead(232, 249, 7)}
+    </g>
+
+    <text x="565" y="179" text-anchor="middle" font-family="Arial, sans-serif" font-size="26" font-weight="900" fill="#FFFFFF">N</text>
+    <text x="565" y="335" text-anchor="middle" font-family="Arial, sans-serif" font-size="26" font-weight="900" fill="#FFFFFF">S</text>
+    <text x="455" y="176" text-anchor="middle" font-family="Arial, sans-serif" font-size="13" font-weight="700" fill="#FEE2E2">POLO NORTE</text>
+    <text x="455" y="332" text-anchor="middle" font-family="Arial, sans-serif" font-size="13" font-weight="700" fill="#DBEAFE">POLO SUL</text>
+
+    <!-- Campo magnético interno e externo (N -> S) -->
+    <line x1="485" y1="204" x2="485" y2="294" stroke="#0284C7" stroke-width="2.2" marker-end="url(#arrowBlue)"/>
+    <line x1="520" y1="204" x2="520" y2="294" stroke="#0284C7" stroke-width="2.2" marker-end="url(#arrowBlue)"/>
+    ${fluxLines.join('\n')}
+    <text x="748" y="248" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="800" fill="#0369A1">Entreferro / Fluxo B</text>
+    <text x="748" y="266" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" fill="#475569">(Sentido N → S)</text>
+
+    <!-- Barra de aço ferromagnética atraída -->
+    <rect x="705" y="198" width="128" height="24" rx="4" fill="url(#metalDark)" stroke="#0F172A" stroke-width="1.5" filter="url(#shadowSoft)"/>
+    <text x="769" y="214" text-anchor="middle" font-family="Arial, sans-serif" font-size="10.5" font-weight="700" fill="#F8FAFC">Armadura Ferro</text>
+    <line x1="700" y1="210" x2="624" y2="210" stroke="#DC2626" stroke-width="2.4" marker-end="url(#arrowRed)"/>
+
+    ${calloutPin(158, 175, 1, 212, 224)}
+    ${calloutPin(482, 102, 2, 540, 148)}
+    ${calloutPin(482, 394, 3, 540, 350)}
+    ${calloutPin(662, 118, 4, 650, 178)}
+    ${calloutPin(832, 152, 5, 780, 198)}
+  `;
+
+  return buildSvgShell(
+    title || 'Íman Permanente e Linhas de Campo Magnético',
+    'Polaridade Norte/Sul, sapatas polares metálicas e distribuição do campo magnético',
+    [
+      'Culassa ferromagnética laminada',
+      'Polo Norte (N) em vermelho com parafusos',
+      'Polo Sul (S) em azul com sapata polar',
+      'Linhas de campo magnético (N → S)',
+      'Elemento ferromagnético sob atração',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildPneumaticCylinderSvg(title: string, palette: DocumentPalette): string {
+  // 10 espirais da mola helicoidal de retorno no interior do cilindro
+  const springCoils = Array.from({ length: 10 }, (_, i) => {
+    const x = 355 + i * 20;
+    return `<path d="M ${x} 162 L ${x + 10} 266 M ${x + 10} 266 L ${x + 20} 162" stroke="#334155" stroke-width="3.4" stroke-linecap="round" fill="none"/>`;
+  }).join('\n');
+
+  const body = `
+    <!-- Corpo do Cilindro Pneumático em Corte Seccional -->
+    <g filter="url(#shadowSoft)">
+      <!-- Parede externa & tampas extremas com tirantes -->
+      <rect x="170" y="138" width="420" height="152" rx="6" fill="url(#metalSilver)" stroke="#334155" stroke-width="2.2"/>
+      <!-- Corte superior e inferior com hachura técnica -->
+      <rect x="196" y="138" width="368" height="18" fill="url(#hatchCut)" stroke="#475569" stroke-width="1.2"/>
+      <rect x="196" y="272" width="368" height="18" fill="url(#hatchCut)" stroke="#475569" stroke-width="1.2"/>
+      <!-- Câmara interna -->
+      <rect x="196" y="156" width="368" height="116" fill="#F8FAFC" stroke="#64748B" stroke-width="1.5"/>
+      <!-- Câmara de pressão de ar (azul claro à esquerda do êmbolo) -->
+      <rect x="196" y="156" width="106" height="116" fill="#BAE6FD" opacity="0.65"/>
+
+      <!-- Tampas aparafusadas -->
+      <rect x="166" y="132" width="32" height="164" rx="4" fill="url(#metalDark)" stroke="#0F172A" stroke-width="1.8"/>
+      <rect x="562" y="132" width="34" height="164" rx="4" fill="url(#metalDark)" stroke="#0F172A" stroke-width="1.8"/>
+      ${screwHead(182, 146, 5.5)}
+      ${screwHead(182, 282, 5.5)}
+      ${screwHead(579, 146, 5.5)}
+      ${screwHead(579, 282, 5.5)}
+
+      <!-- Bucha guia em bronze -->
+      <rect x="558" y="191" width="44" height="46" rx="3" fill="url(#brassGrad)" stroke="#713F12" stroke-width="1.4"/>
+
+      <!-- Haste cromada espelhada -->
+      <rect x="330" y="198" width="430" height="32" rx="4" fill="url(#chromeRod)" stroke="#475569" stroke-width="1.8"/>
+      <!-- Rosca na ponta da haste -->
+      <path d="M 730 202 L 730 226 M 737 202 L 737 226 M 744 202 L 744 226 M 751 202 L 751 226" stroke="#334155" stroke-width="1.5"/>
+
+      <!-- Êmbolo / Pistão com anéis O-ring -->
+      <rect x="302" y="158" width="38" height="112" rx="4" fill="url(#metalSilver)" stroke="#1E293B" stroke-width="2"/>
+      <rect x="308" y="154" width="9" height="8" rx="3" fill="#0F172A"/>
+      <rect x="325" y="154" width="9" height="8" rx="3" fill="#0F172A"/>
+      <rect x="308" y="266" width="9" height="8" rx="3" fill="#0F172A"/>
+      <rect x="325" y="266" width="9" height="8" rx="3" fill="#0F172A"/>
+    </g>
+
+    <!-- Mola helicoidal de retorno (simples ação) -->
+    ${springCoils}
+
+    <!-- Orifício de escape/respiro com filtro na tampa dianteira -->
+    <rect x="524" y="114" width="22" height="24" rx="3" fill="url(#brassGrad)" stroke="#78350F" stroke-width="1.2"/>
+    <text x="535" y="108" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" font-weight="700" fill="#475569">Escape Ar</text>
+
+    <!-- Conexão de ar comprimido e tubagem até a válvula 3/2 -->
+    <rect x="210" y="286" width="24" height="22" rx="3" fill="url(#brassGrad)" stroke="#713F12" stroke-width="1.4"/>
+    <path d="M 222 308 L 222 362 L 152 362" fill="none" stroke="#0284C7" stroke-width="4.5" stroke-linecap="round"/>
+    <line x1="234" y1="242" x2="294" y2="214" stroke="#0284C7" stroke-width="2.5" marker-end="url(#arrowBlue)"/>
+    <line x1="772" y1="214" x2="842" y2="214" stroke="#DC2626" stroke-width="3" marker-end="url(#arrowRed)"/>
+    <text x="807" y="198" text-anchor="middle" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#DC2626">Avanço (F)</text>
+
+    <!-- Símbolo Real Norma ISO 1219: Válvula Direcional 3/2 Vias (NF) -->
+    <g transform="translate(56, 326)" filter="url(#shadowSoft)">
+      <rect x="0" y="0" width="96" height="48" rx="3" fill="#FFFFFF" stroke="#0F172A" stroke-width="2"/>
+      <line x1="48" y1="0" x2="48" y2="48" stroke="#0F172A" stroke-width="1.8"/>
+      <!-- Câmara esquerda (acionada: 1 -> 2, 3 bloqueado) -->
+      <line x1="16" y1="44" x2="16" y2="8" stroke="#0284C7" stroke-width="2" marker-end="url(#arrowBlue)"/>
+      <line x1="34" y1="44" x2="34" y2="33" stroke="#0F172A" stroke-width="2"/>
+      <line x1="27" y1="33" x2="41" y2="33" stroke="#0F172A" stroke-width="2"/>
+      <!-- Câmara direita (repouso: 2 -> 3, 1 bloqueado) -->
+      <line x1="64" y1="44" x2="64" y2="33" stroke="#0F172A" stroke-width="2"/>
+      <line x1="57" y1="33" x2="71" y2="33" stroke="#0F172A" stroke-width="2"/>
+      <line x1="64" y1="6" x2="82" y2="44" stroke="#0F172A" stroke-width="1.8" marker-end="url(#arrowDark)"/>
+      <!-- Acionamento manual + Mola -->
+      <path d="M -22 16 L 0 16 M -22 32 L 0 32 M -22 10 L -22 38" stroke="#0F172A" stroke-width="2" fill="none"/>
+      <path d="M 96 24 L 103 16 L 109 32 L 115 16 L 121 32 L 126 24" stroke="#0F172A" stroke-width="1.8" fill="none"/>
+      <text x="16" y="62" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" fill="#0369A1">1(P)</text>
+      <text x="82" y="62" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" fill="#475569">3(R)</text>
+      <text x="48" y="-8" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" font-weight="800" fill="#0F172A">Válvula 3/2 NF</text>
+    </g>
+
+    ${calloutPin(130, 146, 1, 178, 174)}
+    ${calloutPin(318, 102, 2, 320, 158)}
+    ${calloutPin(452, 102, 3, 448, 180)}
+    ${calloutPin(676, 152, 4, 665, 200)}
+    ${calloutPin(310, 344, 5, 224, 298)}
+    ${calloutPin(112, 405, 6, 105, 374)}
+  `;
+
+  return buildSvgShell(
+    title || 'Cilindro Pneumático de Simples Ação + Válvula 3/2 Vias',
+    'Corte longitudinal com êmbolo, anéis de vedação, mola helicoidal de retorno e comando ISO 1219',
+    [
+      'Camisa em aço com tampas aparafusadas',
+      'Êmbolo metálico com anéis O-ring',
+      'Mola helicoidal de retorno (10 espiras)',
+      'Haste cromada e bucha de bronze',
+      'Entrada de ar comprimido (P)',
+      'Válvula direcional 3/2 vias NF',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildElectricMotorSvg(title: string, palette: DocumentPalette): string {
+  const coolingFins = Array.from({ length: 8 }, (_, i) => {
+    const y = 132 + i * 28;
+    return `<line x1="250" y1="${y}" x2="625" y2="${y}" stroke="#334155" stroke-width="2" opacity="0.55"/>`;
+  }).join('\n');
+
+  const body = `
+    <g filter="url(#shadowSoft)">
+      <!-- Caixa de bornes superior -->
+      <rect x="372" y="92" width="122" height="44" rx="5" fill="url(#metalDark)" stroke="#0F172A" stroke-width="2"/>
+      <rect x="386" y="102" width="94" height="24" rx="3" fill="#F8FAFC"/>
+      <circle cx="406" cy="114" r="6" fill="url(#brassGrad)" stroke="#713F12"/>
+      <circle cx="433" cy="114" r="6" fill="url(#brassGrad)" stroke="#713F12"/>
+      <circle cx="460" cy="114" r="6" fill="url(#brassGrad)" stroke="#713F12"/>
+      <text x="433" y="85" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="800" fill="#0F172A">BORNES U1 · V1 · W1</text>
+
+      <!-- Pés de fixação com parafusos -->
+      <rect x="260" y="346" width="76" height="24" rx="3" fill="url(#metalDark)"/>
+      <rect x="536" y="346" width="76" height="24" rx="3" fill="url(#metalDark)"/>
+      ${screwHead(282, 358, 6)}
+      ${screwHead(590, 358, 6)}
+
+      <!-- Carcaça com alhetas e cobertura traseira do ventilador -->
+      <path d="M 168 158 C 145 158, 145 316, 168 316 L 235 326 L 235 148 Z" fill="url(#metalDark)" stroke="#0F172A" stroke-width="2"/>
+      <rect x="235" y="128" width="405" height="222" rx="14" fill="url(#metalSilver)" stroke="#1E293B" stroke-width="2.2"/>
+      ${coolingFins}
+
+      <!-- Janela de corte seccional mostrando estator, enrolamentos e rotor -->
+      <rect x="285" y="152" width="305" height="174" rx="8" fill="#F8FAFC" stroke="#334155" stroke-width="2"/>
+      <!-- Estator laminado + bobinas de cobre nas extremidades -->
+      <rect x="305" y="160" width="265" height="28" fill="url(#hatchCut)" stroke="#475569" stroke-width="1.3"/>
+      <rect x="305" y="290" width="265" height="28" fill="url(#hatchCut)" stroke="#475569" stroke-width="1.3"/>
+      <ellipse cx="304" cy="174" rx="16" ry="18" fill="url(#copperCoil)" stroke="#78350F" stroke-width="1.5"/>
+      <ellipse cx="571" cy="174" rx="16" ry="18" fill="url(#copperCoil)" stroke="#78350F" stroke-width="1.5"/>
+      <ellipse cx="304" cy="304" rx="16" ry="18" fill="url(#copperCoil)" stroke="#78350F" stroke-width="1.5"/>
+      <ellipse cx="571" cy="304" rx="16" ry="18" fill="url(#copperCoil)" stroke="#78350F" stroke-width="1.5"/>
+
+      <!-- Rotor Gaiola de Esquilo -->
+      <rect x="330" y="198" width="215" height="82" rx="5" fill="url(#metalDark)" stroke="#0F172A" stroke-width="1.8"/>
+      <line x1="336" y1="214" x2="538" y2="220" stroke="#E2E8F0" stroke-width="3"/>
+      <line x1="336" y1="238" x2="538" y2="244" stroke="#E2E8F0" stroke-width="3"/>
+      <line x1="336" y1="262" x2="538" y2="268" stroke="#E2E8F0" stroke-width="3"/>
+
+      <!-- Rolamentos e veio / eixo em aço cromado -->
+      <rect x="246" y="218" width="26" height="42" rx="3" fill="url(#brassGrad)" stroke="#78350F" stroke-width="1.4"/>
+      <rect x="598" y="218" width="26" height="42" rx="3" fill="url(#brassGrad)" stroke="#78350F" stroke-width="1.4"/>
+      <rect x="195" y="226" width="585" height="26" rx="3" fill="url(#chromeRod)" stroke="#334155" stroke-width="1.6"/>
+      <!-- Chaveta do eixo -->
+      <rect x="705" y="222" width="56" height="7" fill="#334155"/>
+
+      <!-- Ventoinha traseira -->
+      <rect x="184" y="176" width="16" height="126" rx="4" fill="url(#bluePole)" stroke="#1E3A8A"/>
+    </g>
+
+    <!-- Seta de rotação e fluxo de ar -->
+    <path d="M 795 204 C 818 220, 818 258, 795 274" fill="none" stroke="#DC2626" stroke-width="2.6" marker-end="url(#arrowRed)"/>
+    <line x1="120" y1="210" x2="152" y2="210" stroke="#0284C7" stroke-width="2.2" marker-end="url(#arrowBlue)"/>
+    <line x1="120" y1="268" x2="152" y2="268" stroke="#0284C7" stroke-width="2.2" marker-end="url(#arrowBlue)"/>
+
+    ${calloutPin(112, 134, 1, 192, 184)}
+    ${calloutPin(318, 108, 2, 305, 174)}
+    ${calloutPin(562, 108, 3, 470, 114)}
+    ${calloutPin(690, 128, 4, 575, 224)}
+    ${calloutPin(832, 304, 5, 745, 250)}
+  `;
+
+  return buildSvgShell(
+    title || 'Motor Elétrico Trifásico de Indução (Corte)',
+    'Carcaça ventilada, estator bobinado em cobre, rotor gaiola de esquilo, rolamentos e veio',
+    [
+      'Ventoinha de arrefecimento traseira',
+      'Enrolamento do estator em cobre',
+      'Caixa de bornes trifásicos (U1-V1-W1)',
+      'Rotor em gaiola de esquilo e rolamento',
+      'Veio/eixo cromado com chaveta',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildTransformerSvg(title: string, palette: DocumentPalette): string {
+  const priTurns = Array.from({ length: 12 }, (_, i) => {
+    const y = 174 + i * 15;
+    return `<rect x="262" y="${y}" width="84" height="11" rx="4" fill="url(#copperCoil)" stroke="#78350F" stroke-width="1"/>`;
+  }).join('\n');
+  const secTurns = Array.from({ length: 8 }, (_, i) => {
+    const y = 180 + i * 21;
+    return `<rect x="574" y="${y}" width="84" height="15" rx="4" fill="url(#copperCoil)" stroke="#78350F" stroke-width="1"/>`;
+  }).join('\n');
+
+  const body = `
+    <g filter="url(#shadowSoft)">
+      <!-- Núcleo magnético laminado fechado (janela retangular) -->
+      <rect x="275" y="136" width="370" height="244" rx="8" fill="url(#metalSilver)" stroke="#334155" stroke-width="2.4"/>
+      <rect x="336" y="188" width="248" height="140" rx="4" fill="#F8FAFC" stroke="#475569" stroke-width="2"/>
+      ${screwHead(296, 156, 5.5)}
+      ${screwHead(624, 156, 5.5)}
+      ${screwHead(296, 360, 5.5)}
+      ${screwHead(624, 360, 5.5)}
+
+      <!-- Enrolamento Primário (Alta Tensão) e Secundário (Baixa Tensão) -->
+      ${priTurns}
+      ${secTurns}
+    </g>
+
+    <!-- Fluxo magnético Φ dentro do núcleo -->
+    <rect x="306" y="162" width="308" height="192" rx="6" fill="none" stroke="#0284C7" stroke-width="2.4" stroke-dasharray="8,5" marker-end="url(#arrowBlue)"/>
+    <text x="460" y="155" text-anchor="middle" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#0369A1">Fluxo Magnético Comum (Φ)</text>
+
+    <!-- Terminais e cabos Primário / Secundário -->
+    <path d="M 262 180 L 188 180 M 262 344 L 188 344" stroke="#DC2626" stroke-width="4.5" stroke-linecap="round"/>
+    <path d="M 658 188 L 734 188 M 658 334 L 734 334" stroke="#1D4ED8" stroke-width="5.5" stroke-linecap="round"/>
+    <rect x="160" y="166" width="30" height="28" rx="4" fill="url(#brassGrad)" stroke="#713F12"/>
+    <rect x="160" y="330" width="30" height="28" rx="4" fill="url(#brassGrad)" stroke="#713F12"/>
+    <rect x="732" y="174" width="30" height="28" rx="4" fill="url(#brassGrad)" stroke="#713F12"/>
+    <rect x="732" y="320" width="30" height="28" rx="4" fill="url(#brassGrad)" stroke="#713F12"/>
+    <text x="150" y="264" text-anchor="end" font-family="Arial, sans-serif" font-size="13" font-weight="800" fill="#DC2626">V1 / N1</text>
+    <text x="772" y="264" font-family="Arial, sans-serif" font-size="13" font-weight="800" fill="#1D4ED8">V2 / N2</text>
+
+    ${calloutPin(460, 106, 1, 460, 138)}
+    ${calloutPin(158, 124, 2, 268, 224)}
+    ${calloutPin(762, 124, 3, 646, 224)}
+    ${calloutPin(460, 260, 4, 460, 162)}
+  `;
+
+  return buildSvgShell(
+    title || 'Transformador Elétrico — Núcleo Laminado e Enrolamentos',
+    'Indução mútua entre enrolamento primário (N1) e secundário (N2) através do núcleo ferromagnético',
+    [
+      'Núcleo laminado em aço-silício com tirantes',
+      'Enrolamento primário em cobre (N1 espiras)',
+      'Enrolamento secundário em cobre (N2 espiras)',
+      'Circuito de fluxo magnético alternado (Φ)',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildCircuitBreakerSvg(title: string, palette: DocumentPalette): string {
+  const arcPlates = Array.from({ length: 8 }, (_, i) => {
+    const x = 515 + i * 14;
+    return `<rect x="${x}" y="294" width="6" height="58" rx="1.5" fill="url(#metalSilver)" stroke="#334155" stroke-width="1"/>`;
+  }).join('\n');
+
+  const solenoidTurns = Array.from({ length: 8 }, (_, i) => {
+    const x = 350 + i * 11;
+    return `<rect x="${x}" y="220" width="8" height="44" rx="3" fill="url(#copperCoil)" stroke="#78350F" stroke-width="1"/>`;
+  }).join('\n');
+
+  const body = `
+    <g filter="url(#shadowSoft)">
+      <!-- Invólucro isolante DIN -->
+      <rect x="200" y="114" width="520" height="282" rx="12" fill="#F1F5F9" stroke="#1E293B" stroke-width="2.5"/>
+      <rect x="218" y="132" width="484" height="246" rx="8" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2"/>
+
+      <!-- Manípulo / Alavanca externa -->
+      <path d="M 412 114 L 424 78 L 490 78 L 498 114 Z" fill="url(#bluePole)" stroke="#1E3A8A" stroke-width="1.8"/>
+      <text x="456" y="102" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#FFFFFF">ON</text>
+
+      <!-- Bornes de ligação superior e inferior com parafusos -->
+      <rect x="225" y="160" width="48" height="42" rx="4" fill="url(#brassGrad)" stroke="#713F12" stroke-width="1.5"/>
+      <rect x="646" y="160" width="48" height="42" rx="4" fill="url(#brassGrad)" stroke="#713F12" stroke-width="1.5"/>
+      ${screwHead(249, 181, 7)}
+      ${screwHead(670, 181, 7)}
+
+      <!-- Cabos de entrada e saída -->
+      <path d="M 135 181 L 225 181" stroke="#DC2626" stroke-width="6" stroke-linecap="round"/>
+      <path d="M 694 181 L 785 181" stroke="#0F172A" stroke-width="6" stroke-linecap="round"/>
+
+      <!-- Lâmina bimetálica (Disparo Térmico) -->
+      <rect x="278" y="218" width="14" height="106" rx="2" fill="url(#redPole)" stroke="#7F1D1D" stroke-width="1.2"/>
+      <rect x="292" y="218" width="10" height="106" rx="2" fill="url(#metalSilver)" stroke="#334155" stroke-width="1.2"/>
+
+      <!-- Bobina magnética + núcleo móvel (Disparo Magnético) -->
+      <rect x="342" y="232" width="104" height="20" rx="3" fill="url(#metalDark)"/>
+      ${solenoidTurns}
+
+      <!-- Contactos de prata -->
+      <line x1="454" y1="242" x2="510" y2="278" stroke="#475569" stroke-width="5" stroke-linecap="round"/>
+      <circle cx="512" cy="280" r="7" fill="url(#metalSilver)" stroke="#0F172A" stroke-width="1.5"/>
+
+      <!-- Câmara de extinção de arco voltaico (8 placas metálicas) -->
+      <rect x="504" y="286" width="132" height="74" rx="4" fill="#E2E8F0" stroke="#475569" stroke-width="1.5"/>
+      ${arcPlates}
+    </g>
+
+    ${calloutPin(158, 124, 1, 249, 162)}
+    ${calloutPin(248, 392, 2, 286, 322)}
+    ${calloutPin(396, 152, 3, 396, 220)}
+    ${calloutPin(572, 146, 4, 495, 266)}
+    ${calloutPin(748, 344, 5, 628, 324)}
+  `;
+
+  return buildSvgShell(
+    title || 'Disjuntor Termomagnético DIN — Corte Técnico Interno',
+    'Proteção dupla: lâmina bimetálica contra sobrecarga térmica e solenoide contra curto-circuito',
+    [
+      'Bornes de entrada/saída com parafusos',
+      'Lâmina bimetálica (proteção térmica)',
+      'Bobina magnética em cobre (curto-circuito)',
+      'Contactos móveis e fixos em prata',
+      'Câmara de extinção de arco (8 placas)',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildGroundingSvg(title: string, palette: DocumentPalette): string {
+  const body = `
+    <!-- Camadas do solo -->
+    <rect x="24" y="274" width="872" height="146" rx="4" fill="#E7E5E4" stroke="#A8A29E"/>
+    <rect x="24" y="330" width="872" height="90" fill="#D6D3D1"/>
+    <rect x="24" y="274" width="872" height="18" fill="#86EFAC" opacity="0.7"/>
+
+    <!-- Quadro + Equipamento metálico protegido -->
+    <g filter="url(#shadowSoft)">
+      <rect x="65" y="102" width="210" height="154" rx="6" fill="url(#metalSilver)" stroke="#334155" stroke-width="2"/>
+      <rect x="85" y="122" width="76" height="92" rx="4" fill="#FFFFFF" stroke="#475569"/>
+      <rect x="96" y="136" width="54" height="28" rx="3" fill="url(#bluePole)"/>
+      <text x="123" y="154" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#FFFFFF">DR 30mA</text>
+      <!-- Barramento BEP em cobre -->
+      <rect x="176" y="184" width="84" height="24" rx="3" fill="url(#copperCoil)" stroke="#78350F" stroke-width="1.5"/>
+      ${screwHead(192, 196, 4.5)}
+      ${screwHead(218, 196, 4.5)}
+      ${screwHead(244, 196, 4.5)}
+
+      <!-- Máquina / Massa Metálica -->
+      <rect x="355" y="124" width="190" height="132" rx="6" fill="url(#metalDark)" stroke="#0F172A" stroke-width="2"/>
+      <rect x="375" y="144" width="150" height="72" rx="4" fill="#334155"/>
+      <text x="450" y="185" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="700" fill="#F8FAFC">Massa Metálica</text>
+      ${screwHead(370, 240, 5)}
+
+      <!-- Caixa de inspeção e Haste Copperweld enterrada -->
+      <rect x="676" y="246" width="124" height="50" rx="3" fill="#CBD5E1" stroke="#475569" stroke-width="2"/>
+      <rect x="731" y="256" width="14" height="154" rx="3" fill="url(#copperCoil)" stroke="#78350F" stroke-width="1.6"/>
+      <rect x="720" y="264" width="36" height="14" rx="2" fill="url(#brassGrad)" stroke="#713F12"/>
+    </g>
+
+    <!-- Condutor de Proteção PE (Verde/Amarelo tracejado) -->
+    <path d="M 370 240 L 218 240 L 218 208" fill="none" stroke="#16A34A" stroke-width="5"/>
+    <path d="M 244 208 L 244 268 L 722 268" fill="none" stroke="#16A34A" stroke-width="5"/>
+    <path d="M 244 268 L 722 268" fill="none" stroke="#FACC15" stroke-width="2.5" stroke-dasharray="10,10"/>
+
+    ${calloutPin(122, 92, 1, 122, 136)}
+    ${calloutPin(282, 102, 2, 224, 184)}
+    ${calloutPin(450, 96, 3, 450, 144)}
+    ${calloutPin(612, 232, 4, 595, 268)}
+    ${calloutPin(832, 324, 5, 745, 344)}
+  `;
+
+  return buildSvgShell(
+    title || 'Esquema Técnico de Aterramento e Equipotencialização (TN-S / TT)',
+    'Dispositivo diferencial residual (DR), barramento BEP em cobre, condutor PE e elétrodo de terra',
+    [
+      'Interruptor Diferencial Residual (DR 30mA)',
+      'Barramento Equipotencial Principal (BEP)',
+      'Carcaça / massa metálica ligada à terra',
+      'Condutor de proteção PE (Verde/Amarelo)',
+      'Haste de cobre em caixa de inspeção (<10 Ω)',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildPanelSvg(title: string, palette: DocumentPalette): string {
+  const breakers = [0, 1, 2, 3, 4].map((i) => {
+    const x = 135 + i * 110;
+    const isMain = i === 0;
+    const isDr = i === 2;
+    const lbl = isMain ? 'GERAL 40A' : isDr ? 'DR 30mA' : `C${i} ${i === 1 ? '16A' : '20A'}`;
+    const color = isMain ? '#DC2626' : isDr ? '#0284C7' : '#1E293B';
+    return `<g>
+      <rect x="${x}" y="138" width="88" height="128" rx="5" fill="#FFFFFF" stroke="#475569" stroke-width="1.6"/>
+      <rect x="${x + 12}" y="150" width="64" height="22" rx="3" fill="${color}"/>
+      <text x="${x + 44}" y="165" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" font-weight="800" fill="#FFFFFF">${lbl}</text>
+      <rect x="${x + 28}" y="186" width="32" height="24" rx="3" fill="#0F172A"/>
+      ${screwHead(x + 44, 246, 5)}
+    </g>`;
+  }).join('\n');
+
+  const body = `
+    <g filter="url(#shadowSoft)">
+      <rect x="85" y="96" width="750" height="306" rx="10" fill="url(#metalSilver)" stroke="#334155" stroke-width="2.4"/>
+      <rect x="106" y="116" width="708" height="266" rx="6" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.5"/>
+      <!-- Calha DIN -->
+      <rect x="118" y="188" width="684" height="24" fill="url(#metalDark)"/>
+      ${breakers}
+      <!-- Barramento pente de cobre -->
+      <rect x="150" y="122" width="540" height="14" rx="2" fill="url(#copperCoil)" stroke="#78350F"/>
+      <!-- Barramento Neutro (Azul) e Terra PE (Verde) -->
+      <rect x="150" y="328" width="270" height="24" rx="3" fill="url(#bluePole)" stroke="#1E3A8A"/>
+      <rect x="460" y="328" width="270" height="24" rx="3" fill="#16A34A" stroke="#14532D"/>
+      ${screwHead(190, 340, 5)}
+      ${screwHead(245, 340, 5)}
+      ${screwHead(300, 340, 5)}
+      ${screwHead(500, 340, 5)}
+      ${screwHead(555, 340, 5)}
+      ${screwHead(610, 340, 5)}
+      <text x="285" y="368" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#1E3A8A">Barramento Neutro (N)</text>
+      <text x="595" y="368" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#14532D">Barramento Terra (PE)</text>
+    </g>
+
+    ${calloutPin(112, 92, 1, 178, 154)}
+    ${calloutPin(422, 90, 2, 422, 128)}
+    ${calloutPin(776, 152, 3, 710, 200)}
+    ${calloutPin(120, 340, 4, 155, 340)}
+  `;
+
+  return buildSvgShell(
+    title || 'Quadro Elétrico de Distribuição em Calha DIN',
+    'Disjuntor geral, proteção diferencial (DR), disjuntores parciais, barramento pente e bornes N/PE',
+    [
+      'Disjuntor Geral de corte e proteção',
+      'Barramento pente em cobre',
+      'Calha DIN com disjuntores parciais e DR',
+      'Barramentos separados Neutro (N) e Terra (PE)',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildOverloadCurveSvg(title: string, palette: DocumentPalette): string {
+  const gridX = Array.from({ length: 7 }, (_, i) => {
+    const x = 130 + i * 95;
+    return `<line x1="${x}" y1="104" x2="${x}" y2="366" stroke="#CBD5E1" stroke-width="1"/>
+      <text x="${x}" y="384" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#475569">${[1, 1.45, 3, 5, 10, 14, 20][i]}×In</text>`;
+  }).join('\n');
+
+  const body = `
+    <rect x="130" y="104" width="210" height="262" fill="#FEF3C7" opacity="0.55"/>
+    <rect x="340" y="104" width="360" height="262" fill="#FEE2E2" opacity="0.45"/>
+    ${gridX}
+    <line x1="130" y1="366" x2="720" y2="366" stroke="#0F172A" stroke-width="2.4" marker-end="url(#arrowDark)"/>
+    <line x1="130" y1="366" x2="130" y2="96" stroke="#0F172A" stroke-width="2.4" marker-end="url(#arrowDark)"/>
+    <text x="122" y="114" text-anchor="end" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#0F172A">Tempo t (s)</text>
+    <text x="728" y="370" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#0F172A">Corrente I / In</text>
+
+    <!-- Curva Térmica e Magnética B, C, D -->
+    <path d="M 152 120 Q 220 220, 320 284 L 332 342 L 700 342" fill="none" stroke="#16A34A" stroke-width="3.5"/>
+    <path d="M 164 120 Q 250 225, 415 284 L 430 348 L 700 348" fill="none" stroke="#0284C7" stroke-width="3.5"/>
+    <path d="M 178 120 Q 285 232, 510 284 L 526 354 L 700 354" fill="none" stroke="#DC2626" stroke-width="3.5"/>
+
+    <text x="235" y="128" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#B45309">ZONA TÉRMICA (SOBRECARGA)</text>
+    <text x="530" y="128" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#991B1B">ZONA MAGNÉTICA (CURTO-CIRCUITO)</text>
+
+    <!-- Painel lateral das curvas -->
+    <rect x="742" y="114" width="144" height="148" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5" filter="url(#shadowSoft)"/>
+    <line x1="756" y1="142" x2="788" y2="142" stroke="#16A34A" stroke-width="3.5"/>
+    <text x="796" y="146" font-family="Arial, sans-serif" font-size="11" font-weight="700" fill="#0F172A">Curva B (3–5×In)</text>
+    <line x1="756" y1="184" x2="788" y2="184" stroke="#0284C7" stroke-width="3.5"/>
+    <text x="796" y="188" font-family="Arial, sans-serif" font-size="11" font-weight="700" fill="#0F172A">Curva C (5–10×In)</text>
+    <line x1="756" y1="226" x2="788" y2="226" stroke="#DC2626" stroke-width="3.5"/>
+    <text x="796" y="230" font-family="Arial, sans-serif" font-size="11" font-weight="700" fill="#0F172A">Curva D (10–20×In)</text>
+  `;
+
+  return buildSvgShell(
+    title || 'Curvas Características de Disparo Tempo × Corrente',
+    'Atuação térmica lenta na sobrecarga e disparo magnético instantâneo no curto-circuito',
+    [
+      'Zona térmica (lâmina bimetálica)',
+      'Zona magnética (bobina de corte rápido)',
+      'Curva B — cargas resistivas',
+      'Curva C — uso geral e tomadas',
+      'Curva D — motores e transformadores',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildDetailedFlowSvg(diagram: DocumentDiagramSpec, palette: DocumentPalette): string {
+  const nodes = (diagram.nodes || []).slice(0, 5);
+  const safeNodes =
+    nodes.length > 0
+      ? nodes
+      : [
+          { badge: '01', title: 'Entrada & Análise', detail: 'Levantamento de parâmetros' },
+          { badge: '02', title: 'Processamento', detail: 'Aplicação técnica controlada' },
+          { badge: '03', title: 'Controlo', detail: 'Inspeção de conformidade' },
+          { badge: '04', title: 'Entrega Final', detail: 'Operação validada' },
+        ];
+
+  const count = safeNodes.length;
+  const startX = 48;
+  const gap = 26;
+  const boxW = Math.floor((824 - gap * (count - 1)) / count);
+
+  const cards = safeNodes
+    .map((nd, i) => {
+      const x = startX + i * (boxW + gap);
+      const y = 148 + (i % 2 === 1 && diagram.kind === 'cycle' ? 32 : 0);
+      const arrow =
+        i < count - 1
+          ? `<line x1="${x + boxW}" y1="${y + 84}" x2="${x + boxW + gap - 4}" y2="${y + 84}" stroke="#0284C7" stroke-width="3" marker-end="url(#arrowBlue)"/>`
+          : '';
+      return `<g filter="url(#shadowSoft)">
+        <rect x="${x}" y="${y}" width="${boxW}" height="176" rx="10" fill="#FFFFFF" stroke="${i === 0 ? '#0284C7' : '#334155'}" stroke-width="2"/>
+        <rect x="${x}" y="${y}" width="${boxW}" height="40" rx="10" fill="${i % 2 === 0 ? 'url(#headerBar)' : 'url(#metalDark)'}"/>
+        <circle cx="${x + 22}" cy="${y + 20}" r="12" fill="#FFFFFF" fill-opacity="0.22"/>
+        <text x="${x + 22}" y="${y + 24}" text-anchor="middle" font-family="monospace" font-size="11" font-weight="800" fill="#FFFFFF">${escXml(String(nd.badge || `0${i + 1}`).slice(0, 5))}</text>
+        <text x="${x + 42}" y="${y + 24}" font-family="Arial, sans-serif" font-size="11.5" font-weight="700" fill="#FFFFFF">${escXml(String(nd.title).slice(0, 18))}</text>
+        <rect x="${x + 12}" y="${y + 52}" width="${boxW - 24}" height="82" rx="6" fill="#F8FAFC" stroke="#E2E8F0"/>
+        <text x="${x + 18}" y="${y + 74}" font-family="Arial, sans-serif" font-size="11" font-weight="700" fill="#0F172A">${escXml(String(nd.title).slice(0, 22))}</text>
+        <text x="${x + 18}" y="${y + 98}" font-family="Arial, sans-serif" font-size="10" fill="#475569">${escXml(String(nd.detail || 'Etapa estruturada').slice(0, 28))}</text>
+        ${screwHead(x + boxW - 14, y + 158, 4.5)}
+      </g>
+      ${arrow}`;
+    })
+    .join('\n');
+
+  const returnLine =
+    diagram.kind === 'cycle'
+      ? `<path d="M 850 356 C 850 404, 68 404, 68 336" fill="none" stroke="#DC2626" stroke-width="2.2" stroke-dasharray="6,4" marker-end="url(#arrowRed)"/>`
+      : '';
+
+  return buildSvgShell(
+    diagram.title || 'Diagrama Técnico Estruturado',
+    diagram.caption || 'Arquitetura modular e fluxo operacional em etapas validadas',
+    safeNodes.map((n) => `${n.title}${n.detail ? ` — ${n.detail}` : ''}`),
+    `${cards}\n${returnLine}`,
+    palette
+  );
+}
+
+/**
+ * Gera ou valida SVG complexo para qualquer diagrama técnico pedido.
+ */
+export function resolveComplexSvgForDiagram(
+  diagram: DocumentDiagramSpec,
+  topicContext = '',
+  palette: DocumentPalette = DEFAULT_PALETTE
+): string {
+  if (isSvgComplexEnough(diagram.svgMarkup)) {
+    return diagram.svgMarkup!.trim();
+  }
+
+  const effectiveKind = inferDetailedDiagramSubject(topicContext, diagram.title, diagram.kind);
+  switch (effectiveKind) {
+    case 'coil':
+      return buildCoilSvg(diagram.title, palette);
+    case 'magnet':
+      return buildMagnetSvg(diagram.title, palette);
+    case 'pneumatic_cylinder':
+      return buildPneumaticCylinderSvg(diagram.title, palette);
+    case 'electric_motor':
+      return buildElectricMotorSvg(diagram.title, palette);
+    case 'transformer':
+      return buildTransformerSvg(diagram.title, palette);
+    case 'circuit_breaker':
+      return buildCircuitBreakerSvg(diagram.title, palette);
+    case 'grounding_schema':
+      return buildGroundingSvg(diagram.title, palette);
+    case 'electrical_panel':
+      return buildPanelSvg(diagram.title, palette);
+    case 'overload_curve':
+      return buildOverloadCurveSvg(diagram.title, palette);
+    default:
+      return buildDetailedFlowSvg({ ...diagram, kind: effectiveKind }, palette);
+  }
+}
+
+export function svgMarkupToDataUrl(svg: string): string {
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+/**
+ * Converte SVG vetorial complexo para PNG de alta resolução (1280x724) para PDF, PowerPoint e Word.
+ */
+export async function svgMarkupToPngDataUrlAsync(
+  svg: string,
+  width = 1280,
+  height = 724
+): Promise<string | null> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return null;
+  }
+
+  const dataUrl = svgMarkupToDataUrl(svg);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/png'));
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}

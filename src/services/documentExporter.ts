@@ -30,6 +30,40 @@ import type {
   DocumentSlideSpec,
   DocumentThemeCategory,
 } from '../types/builder';
+import {
+  resolveComplexSvgForDiagram,
+  svgMarkupToPngDataUrlAsync,
+} from './technicalSvgEngine';
+
+async function preRasterizeBlueprintDiagrams(
+  blueprint: AdaptiveDocumentBlueprint
+): Promise<Map<DocumentDiagramSpec, string>> {
+  const map = new Map<DocumentDiagramSpec, string>();
+  const specs: Array<{ spec: DocumentDiagramSpec; ctx: string }> = [];
+
+  for (const blk of blueprint.blocks || []) {
+    if (blk.type === 'diagram' && blk.diagram) {
+      specs.push({ spec: blk.diagram, ctx: `${blueprint.title} ${blk.title || ''}` });
+    }
+  }
+  for (const sl of blueprint.slides || []) {
+    if (sl.diagram) {
+      specs.push({ spec: sl.diagram, ctx: `${blueprint.title} ${sl.title || ''}` });
+    }
+  }
+
+  await Promise.all(
+    specs.map(async ({ spec, ctx }) => {
+      const svg = resolveComplexSvgForDiagram(spec, ctx, blueprint.palette);
+      const png = await svgMarkupToPngDataUrlAsync(svg, 1280, 724);
+      if (png) {
+        map.set(spec, png);
+      }
+    })
+  );
+
+  return map;
+}
 
 export interface GeneratedExportArtifact {
   blob: Blob;
@@ -538,7 +572,8 @@ export function renderVisualBannerPngDataUrl(
 
 function renderPdfSinglePass(
   blueprint: AdaptiveDocumentBlueprint,
-  compactMode: boolean
+  compactMode: boolean,
+  diagramPngMap?: Map<DocumentDiagramSpec, string>
 ): { doc: jsPDF; generatedImages: Array<{ caption: string; dataUrl: string }> } {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageW = 210;
@@ -1011,7 +1046,7 @@ function renderPdfSinglePass(
         blk.type === 'chart' && blk.chart
           ? renderChartToPngDataUrl(blk.chart, p)
           : blk.type === 'diagram' && blk.diagram
-          ? renderDiagramToPngDataUrl(blk.diagram, p)
+          ? diagramPngMap?.get(blk.diagram) || renderDiagramToPngDataUrl(blk.diagram, p)
           : renderVisualBannerPngDataUrl(
               blk.title || blueprint.title,
               blk.text || blueprint.subtitle || '',
@@ -1029,7 +1064,7 @@ function renderPdfSinglePass(
         generatedImages.push({ caption: finalCap, dataUrl: png });
 
         const imgW = contentW;
-        const imgH = blk.type === 'visual_banner' ? 48 : 74;
+        const imgH = blk.type === 'visual_banner' ? 48 : blk.type === 'diagram' ? 88 : 74;
         ensureSpace(imgH + 16);
         doc.addImage(png, 'PNG', margin, y, imgW, imgH);
         y += imgH + 5;
@@ -1220,35 +1255,59 @@ function renderPdfSinglePass(
     });
   }
 
-  // Calibração exata apenas quando utilizador especificou N páginas explicitamente
+  // Calibração de páginas completas quando utilizador especificou N páginas explicitamente
   const targetPages = blueprint.requestedCount;
   if (targetPages && targetPages > 0) {
-    while (doc.getNumberOfPages() < targetPages) {
+    let extIdx = 0;
+    while (doc.getNumberOfPages() < targetPages && extIdx < 16) {
+      extIdx += 1;
       addNewBodyPage();
       const pn = doc.getNumberOfPages();
       doc.setFont(fontName, 'bold');
       doc.setFontSize(titleSizePt);
       doc.setTextColor(...primaryRgb);
-      doc.text(`Anexo Técnico Complementar (${pn}/${targetPages})`, margin, y + 6);
-      y += 14;
+      doc.text(`Estudo Complementar Aplicado ${extIdx} — ${blueprint.title.slice(0, 40)}`, margin, y + 4);
+      y += 12;
       drawWrappedParagraph(
-        `Notas técnicas e critérios de acompanhamento complementares para "${blueprint.title}". ${blueprint.thinkingSummary}`,
+        `No acompanhamento técnico de "${blueprint.title}", a verificação sistemática de campo garante que todos os parâmetros operacionais permanecem dentro das tolerâncias de projeto ao longo do tempo. Nesta secção (${pn} de ${targetPages}), detalham-se procedimentos de ensaio, controlo de qualidade e medidas preventivas que evitam paragens não programadas e prolongam a vida útil dos componentes instalados.`,
         4
       );
+      drawWrappedParagraph(
+        `Exemplo Prático de Inspeção ${extIdx}: Durante a revisão periódica programada, o técnico responsável confirma a ausência de aquecimento anómalo, valida o aperto mecânico dos terminais ou fixações, regista os valores nominais em comparação com a linha de base de comissionamento e emite recomendações imediatas caso qualquer indicador se desvie em mais de 10% do valor nominal de referência.`,
+        4
+      );
+      renderBlock({
+        type: 'table',
+        title: `Quadro de Inspeção Técnica ${extIdx}`,
+        table: {
+          title: `Verificações de Campo (${pn}/${targetPages})`,
+          columns: ['Ponto de Controlo', 'Critério de Aceitação', 'Periodicidade', 'Registo'],
+          rows: [
+            ['Integridade Física e Limpeza', 'Sem oxidação, fissuras ou fugas visíveis', 'Mensal', 'Obrigatório'],
+            ['Grandezas Nominais em Carga', 'Dentro de ±5% do valor nominal de placa', 'Trimestral', 'Obrigatório'],
+            ['Proteções e Segurança', 'Atuação confirmada dentro da curva especificada', 'Semestral', 'Auditado'],
+          ],
+        },
+      });
     }
-    while (doc.getNumberOfPages() > targetPages && doc.getNumberOfPages() > 1) {
-      doc.deletePage(doc.getNumberOfPages());
+    if (compactMode) {
+      while (doc.getNumberOfPages() > targetPages && doc.getNumberOfPages() > 1) {
+        doc.deletePage(doc.getNumberOfPages());
+      }
     }
   }
 
   return { doc, generatedImages };
 }
 
-export function buildPdfArtifact(blueprint: AdaptiveDocumentBlueprint): GeneratedExportArtifact {
+export async function buildPdfArtifact(
+  blueprint: AdaptiveDocumentBlueprint
+): Promise<GeneratedExportArtifact> {
+  const diagramPngMap = await preRasterizeBlueprintDiagrams(blueprint);
   const shortForced = Boolean(blueprint.requestedCount && blueprint.requestedCount <= 2);
-  let result = renderPdfSinglePass(blueprint, shortForced);
+  let result = renderPdfSinglePass(blueprint, shortForced, diagramPngMap);
   if (shortForced && blueprint.requestedCount && result.doc.getNumberOfPages() > blueprint.requestedCount) {
-    result = renderPdfSinglePass(blueprint, true);
+    result = renderPdfSinglePass(blueprint, true, diagramPngMap);
   }
   const blob = result.doc.output('blob');
   return {
@@ -1259,8 +1318,10 @@ export function buildPdfArtifact(blueprint: AdaptiveDocumentBlueprint): Generate
   };
 }
 
-export function exportDocumentToPdf(blueprint: AdaptiveDocumentBlueprint): GeneratedExportArtifact {
-  const artifact = buildPdfArtifact(blueprint);
+export async function exportDocumentToPdf(
+  blueprint: AdaptiveDocumentBlueprint
+): Promise<GeneratedExportArtifact> {
+  const artifact = await buildPdfArtifact(blueprint);
   saveBlob(artifact.blob, artifact.filename);
   return artifact;
 }
@@ -1300,7 +1361,8 @@ function renderSinglePptxSlide(
   s: DocumentSlideSpec,
   total: number,
   blueprint: AdaptiveDocumentBlueprint,
-  generatedImages: Array<{ caption: string; dataUrl: string }>
+  generatedImages: Array<{ caption: string; dataUrl: string }>,
+  diagramPngMap?: Map<DocumentDiagramSpec, string>
 ) {
   const slide = pptx.addSlide();
   const p = blueprint.palette;
@@ -1504,7 +1566,7 @@ function renderSinglePptxSlide(
     return;
   }
 
-  // L4: Diagrama / Fluxograma central
+  // L4: Diagrama / Esquema Técnico Complexo central
   if (s.layout === 'diagram_flow' || s.diagram) {
     const diagSpec = s.diagram || {
       kind: 'flowchart' as const,
@@ -1515,7 +1577,7 @@ function renderSinglePptxSlide(
         { badge: '03', title: 'Resultado', detail: 'Valor entregue' },
       ],
     };
-    const diagPng = renderDiagramToPngDataUrl(diagSpec, p);
+    const diagPng = diagramPngMap?.get(diagSpec) || renderDiagramToPngDataUrl(diagSpec, p);
     if (diagPng) {
       generatedImages.push({ caption: `Slide ${s.slideNumber} - ${diagSpec.title}`, dataUrl: diagPng });
       slide.addImage({ data: diagPng, x: 0.65, y: 1.75, w: 12.0, h: 4.9 });
@@ -1655,8 +1717,9 @@ export async function buildPowerPointArtifact(
           },
         ];
 
+  const diagramPngMap = await preRasterizeBlueprintDiagrams(blueprint);
   const generatedImages: Array<{ caption: string; dataUrl: string }> = [];
-  slides.forEach((s) => renderSinglePptxSlide(pptx, s, slides.length, blueprint, generatedImages));
+  slides.forEach((s) => renderSinglePptxSlide(pptx, s, slides.length, blueprint, generatedImages, diagramPngMap));
   const blob = (await pptx.write({ outputType: 'blob' })) as Blob;
   return {
     blob,
@@ -1697,6 +1760,7 @@ export async function buildWordArtifact(
   const lineSpacingTwip = Math.round((typo?.lineSpacing || 1.5) * 240);
   const marginTwips = Math.round((typo?.marginCm || 2.5) * 567);
   const generatedImages: Array<{ caption: string; dataUrl: string }> = [];
+  const diagramPngMap = await preRasterizeBlueprintDiagrams(blueprint);
 
   const children: Array<Paragraph | Table> = [];
 
@@ -1938,7 +2002,7 @@ export async function buildWordArtifact(
         blk.type === 'chart' && blk.chart
           ? renderChartToPngDataUrl(blk.chart, p)
           : blk.diagram
-          ? renderDiagramToPngDataUrl(blk.diagram, p)
+          ? diagramPngMap.get(blk.diagram) || renderDiagramToPngDataUrl(blk.diagram, p)
           : null;
       if (pngUrl) {
         figCount += 1;

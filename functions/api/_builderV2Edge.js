@@ -964,16 +964,23 @@ Gera código completo em português, zero TODOs, nomes claros, zero pastas ou fu
         ? `ESTILOS ANTERIORES (PROIBIDO REPETIR): ${previousSignatures.slice(-5).join(' | ')}`
         : 'Escolhe uma estrutura original e única.';
 
+    const targetPages =
+      requestedCount && Number(requestedCount) > 0
+        ? Number(requestedCount)
+        : fmt === 'pdf'
+        ? 8
+        : null;
+
     const countRule =
       requestedCount && Number(requestedCount) > 0
         ? fmt === 'slides'
           ? `Gera EXATAMENTE ${Number(requestedCount)} slides no array "slides".`
-          : `Calibra o conteúdo para gerar EXATAMENTE ${Number(requestedCount)} páginas (estimatedPages: ${Number(requestedCount)}).`
+          : `REGRA INVIOLÁVEL SARA v5.1: Calibra o conteúdo para gerar EXATAMENTE ${Number(requestedCount)} páginas cheias (estimatedPages: ${Number(requestedCount)}). MÍNIMO OBRIGATÓRIO: ${Number(requestedCount) * 450} PALAVRAS REAIS + ${Number(requestedCount)} tabelas/figuras! Nunca só tópicos nem 1 página.`
         : fmt === 'slides'
         ? 'Simples: 4-5 slides. Médio: 6-8 slides. Complexo: 10-16 slides divididos por temas.'
         : fmt === 'excel'
         ? 'Simples: 1 folha. Complexo: 2-4 folhas com colunas reais específicas do tema.'
-        : 'Se pediu "resumo rápido"/"1 página": 1-2 páginas diretas. Caso contrário: PDF COMPLETO (6-12 páginas, Capa + Sumário + Introdução real + Capítulos densos + >= 3 figuras/tabelas/diagramas + Conclusão + Referências).';
+        : 'Se pediu "resumo rápido"/"1 página": 1-2 páginas diretas. Caso contrário: PDF COMPLETO (6-12 páginas, mínimo 450 palavras + 1 figura/tabela por página, Capa + Sumário + Introdução real + Capítulos densos com casos reais + >= 3 figuras/tabelas/diagramas + Conclusão + Referências).';
 
     const siteRule = siteContextText
       ? `\nCONTEÚDO REAL DO SITE ATUAL:\n${String(siteContextText).slice(0, 14000)}\n${siteColorsHint ? `CORES: ${siteColorsHint}` : ''}`
@@ -984,7 +991,7 @@ Gera código completo em português, zero TODOs, nomes claros, zero pastas ou fu
         ? 'PROIBIDO colocar slide de Índice a menos que tenha > 12 slides.'
         : '';
 
-    const docPrompt = `És a SARA v4.0 — Assistente Profissional de Documentos e Apresentações.
+    const docPrompt = `És a SARA v5.1 — Assistente Profissional de Documentos e Apresentações.
 Utilizador: ${userName}
 Formato: ${fmt.toUpperCase()}
 Pedido: "${prompt}"
@@ -997,9 +1004,10 @@ ${slideIndexRule}
 ${prevSigText}
 ${siteRule}
 
-REGRAS OBRIGATÓRIAS:
+REGRAS OBRIGATÓRIAS (SARA v5.1 — CUMPRIR 100%):
 - ANTI-PADRONIZAÇÃO: Escolhe editorialStyle (tecnico_profissional|executivo_moderno|academico_formal|criativo_visual), coverVariant (band_top|split_left|centered_formal|full_dark_accent) e conclusionVariant (checklist|perguntas_chave|plano_acao|resumo_visual) distintos. Nunca comeces a Introdução por "Neste documento vamos abordar...".
-- PDF/WORD: Capítulos numerados densos com exemplos práticos, tabelas formatadas, diagramas ("diagram" / "chart") com "caption": "Figura N - ..." citados no texto, e "references".
+- PDF/WORD: MÍNIMO 450 palavras + 1 figura ou tabela por página (${targetPages ? `${targetPages} páginas = mínimo ${targetPages * 450} palavras` : 'mínimo 2700 palavras'}). Cada capítulo TEM de ter prosa explicativa densa + exemplo real / caso prático + tabela ou diagrama/gráfico numerado ("caption": "Figura N - ...") citado no texto, e "references". NUNCA entregues só tópicos nem 1 página!
+- SVG TÉCNICO COMPLEXO: Para diagramas ("diagram"), é PROIBIDO usar formas pobres (1 quadrado ou 1 círculo). Usa "kind": "coil"|"magnet"|"pneumatic_cylinder"|"electric_motor"|"transformer"|"circuit_breaker"|"electrical_panel"|"grounding_schema"|"overload_curve"|"flowchart"|"architecture"|"cycle". Só envies "svgMarkup" se tiver <defs> gradientes, sombras, >= 18 formas, peças numeradas e legenda; caso contrário omite "svgMarkup" para o motor SVG da SARA gerar o desenho técnico detalhado.
 - SLIDES (16:9): Regra 1 ideia por slide, "title" máx 6 palavras, "bullets" máx 3 curtos (sem parágrafos longos), 1 visual por slide alternando layouts (hero_cover, split_visual, two_column, comparison_table, diagram_flow, big_number, full_image_quote, chart_focus, closing_cta), "speakerNotes" (3-4 frases) em cada slide.
 
 Devolve APENAS JSON válido com:
@@ -1014,7 +1022,7 @@ Devolve APENAS JSON válido com:
   "complexity": "simple|moderate|complex",
   "thinkingSummary": "Explicação em pt-PT do porquê desta estrutura.",
   "structureSignature": "assinatura-unica",
-  "estimatedPages": 6,
+  "estimatedPages": ${targetPages || 8},
   "includeCover": true,
   "includeToc": true,
   "palette": { "primary": "${colorOverrideHex || '#1D4ED8'}", "secondary": "#0F172A", "accent": "#0EA5E9", "background": "#FFFFFF", "surface": "#F8FAFC", "text": "#0F172A", "mutedText": "#475569" },
@@ -1023,7 +1031,7 @@ Devolve APENAS JSON válido com:
   "sheets": [],
   "references": []
 }
-Preenche os blocos/slides/sheets completos com dados reais, tabelas, kpis, diagramas ("diagram"), gráficos ("chart") e referências em pt-PT.`;
+Preenche os blocos/slides/sheets completos com dados reais, tabelas, kpis, diagramas ("diagram" com kind exato), gráficos ("chart") e referências em pt-PT.`;
 
     const res = await callRoleEdgeWithFailover(
       keys,
@@ -1032,17 +1040,18 @@ Preenche os blocos/slides/sheets completos com dados reais, tabelas, kpis, diagr
         system_instruction: {
           parts: [
             {
-              text: `${PT_BASE_RULE}\nÉs especialista em arquitetura documental e design visual adaptativo. Nunca uses estrutura fixa.`,
+              text: `${PT_BASE_RULE}\nÉs especialista em arquitetura documental, engenharia técnica e design visual adaptativo. Nunca uses estrutura fixa nem entregues PDFs pobres ou resumidos.`,
             },
           ],
         },
         contents: [{ role: 'user', parts: [{ text: docPrompt }] }],
         generationConfig: {
           ...(model.startsWith('gemini-4') ? { thinkingConfig: { thinkingLevel: 'LOW' } } : {}),
+          maxOutputTokens: 32768,
           responseMimeType: 'application/json',
         },
       }),
-      30000
+      45000
     );
 
     const parsed = safeParseJson(res.text);

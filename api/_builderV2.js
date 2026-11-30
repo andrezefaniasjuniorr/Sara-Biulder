@@ -1032,11 +1032,18 @@ function buildDocumentPlanningInstruction(params) {
       ? `ESTILOS E ESTRUTURAS ANTERIORES (PROIBIDO REPETIR A MESMA SEQUÊNCIA): ${previousSignatures.slice(-5).join(' | ')}`
       : 'Sem documentos anteriores ainda — escolhe uma estrutura original e única.';
 
+  const targetPages =
+    requestedCount && Number(requestedCount) > 0
+      ? Number(requestedCount)
+      : format === 'pdf'
+      ? 8
+      : null;
+
   const countRule =
     requestedCount && Number(requestedCount) > 0
       ? format === 'slides'
         ? `QUANTIDADE OBRIGATÓRIA PEDIDA PELO UTILIZADOR: Gera EXATAMENTE ${Number(requestedCount)} slides no array "slides" (do slide 1 ao ${Number(requestedCount)}).`
-        : `QUANTIDADE OBRIGATÓRIA PEDIDA PELO UTILIZADOR: Calibra a densidade de conteúdo para gerar EXATAMENTE ${Number(requestedCount)} páginas (estimatedPages: ${Number(requestedCount)}).`
+        : `QUANTIDADE OBRIGATÓRIA PEDIDA PELO UTILIZADOR (REGRA INVIOLÁVEL SARA v5.1): Gera conteúdo para EXATAMENTE ${Number(requestedCount)} páginas cheias (estimatedPages: ${Number(requestedCount)}). MÍNIMO OBRIGATÓRIO: ${Number(requestedCount) * 450} PALAVRAS REAIS no corpo do texto + pelo menos ${Number(requestedCount)} tabelas/figuras! É PROIBIDO entregar 1 página só com tópicos ou resumir.`
       : format === 'slides'
       ? `QUANTIDADE INTELIGENTE DE SLIDES (NUNCA FIXA):
    - Se for tema simples / resumo rápido -> 4 a 5 slides objetivos.
@@ -1046,9 +1053,9 @@ function buildDocumentPlanningInstruction(params) {
       ? `QUANTIDADE INTELIGENTE DE FOLHAS (SHEETS):
    - Simples -> 1 folha limpa com colunas exatas do tema.
    - Complexo -> 2 a 4 folhas temáticas.`
-      : `QUANTIDADE INTELIGENTE DE PÁGINAS/SECÇÕES PARA PDF/WORD:
+      : `QUANTIDADE INTELIGENTE DE PÁGINAS/SECÇÕES PARA PDF/WORD (SARA v5.1):
    - Se o utilizador pediu explicitamente "resumo rápido" ou "1 página" -> 1-2 páginas diretas.
-   - Caso contrário -> PDF COMPLETO e PROFISSIONAL (6 a 12 páginas, includeCover: true, includeToc: true) com Introdução real, múltiplos Capítulos numerados densos, tabelas, figuras/diagramas numerados, Conclusão prática e Referências.`;
+   - Caso contrário -> PDF COMPLETO e PROFISSIONAL (6 a 12 páginas, mínimo 450 palavras + 1 figura/tabela por página, includeCover: true, includeToc: true). Nunca entregues só tópicos ou 1 página!`;
 
   const slideIndexRule =
     format === 'slides'
@@ -1063,7 +1070,7 @@ function buildDocumentPlanningInstruction(params) {
       }`
     : '';
 
-  return `És a SARA v4.0 — Assistente Profissional de Documentos e Apresentações. Analisa o pedido e cria conteúdo com QUALIDADE PROFISSIONAL REAL.
+  return `És a SARA v5.1 — Assistente Profissional de Documentos e Apresentações. Analisa o pedido e cria conteúdo com QUALIDADE PROFISSIONAL REAL.
 Utilizador: ${userName}
 Formato pedido: ${format.toUpperCase()}
 Pedido: "${prompt}"
@@ -1076,16 +1083,24 @@ ${slideIndexRule}
 ${prevSigText}
 ${siteRule}
 
-REGRAS OBRIGATÓRIAS DE QUALIDADE (SARA v4.0):
+REGRAS OBRIGATÓRIAS DE QUALIDADE (SARA v5.1 — CUMPRIR 100%):
 1. ANTI-PADRONIZAÇÃO:
    - Escolhe "editorialStyle" (tecnico_profissional|executivo_moderno|academico_formal|criativo_visual), "coverVariant" (band_top|split_left|centered_formal|full_dark_accent) e "conclusionVariant" (checklist|perguntas_chave|plano_acao|resumo_visual) diferentes dos documentos anteriores!
    - PROIBIDO começar a Introdução com "Neste documento vamos abordar..." ou frases genéricas iguais. Começa com um PROBLEMA REAL, um DADO CONCRETO, uma PERGUNTA PERTINENTE ou um CASO PRÁTICO!
 
-2. PARA PDF / WORD (qualidade editorial real, nunca resumo pobre salvo se pedido "resumo rápido"):
-   - Estrutura: Capa -> Sumário -> Introdução com Contexto Real -> Capítulos Numerados (1., 2., 3., ...) densos com explicações completas, casos práticos, exemplos reais, vantagens/desvantagens -> Conclusão prática (checklist / perguntas / plano de ação) -> "references" (3 a 6 referências técnicas/bibliográficas reais).
-   - FIGURAS & TABELAS OBRIGATÓRIAS: Inclui PELO MENOS 3 elementos visuais distribuídos pelos capítulos (blocos "table", "chart" e/ou "diagram").
-   - Todo "chart" e "diagram" DEVE ter "caption": "Figura N - Descrição clara" (ex: "Figura 1 - Esquema de Aterramento e Proteção") e ser citado explicitamente no texto do capítulo (ex: "Conforme ilustrado na Figura 1...").
-   - Para temas técnicos/elétricos/engenharia/sistemas, usa blocos "diagram" com "kind": "electrical_panel"|"grounding_schema"|"overload_curve"|"flowchart"|"architecture"|"cycle" e 3 a 5 nós claros.
+2. PARA PDF / WORD (NUNCA SÓ TÓPICOS, NUNCA 1 PÁGINA — MÍNIMO 450 PALAVRAS/PÁGINA):
+   - Estrutura obrigatória: Capa -> Sumário -> Introdução com Contexto Real -> Múltiplos Capítulos Numerados (1., 2., 3., ...) densos -> Conclusão prática -> "references" (3 a 6 referências reais).
+   - DENSIDADE REAL: ${targetPages ? `Para ${targetPages} páginas, escreve PELO MENOS ${targetPages * 450} palavras distribuídas pelos capítulos.` : 'Mínimo 450 palavras por página.'}
+   - CADA CAPÍTULO TEM DE CONTER:
+     (a) Texto explicativo longo e detalhado (múltiplos parágrafos de prosa técnica, nunca só bullets);
+     (b) Pelo menos 1 Exemplo Real / Caso Prático de campo com valores, equipamentos ou cálculos;
+     (c) Pelo menos 1 "table" ou 1 "diagram"/"chart" numerado e citado no texto!
+   - FIGURAS TÉCNICAS & SVG COMPLEXO (NUNCA QUADRADOS POBRES):
+     * É PROIBIDO explicar bobina com 1 círculo, íman com 1 retângulo ou cilindro com 2 quadrados.
+     * Escolhe o "kind" exato do tema em "diagram":
+       "coil" (bobina), "magnet" (íman), "pneumatic_cylinder" (cilindro pneumático + válvula 3/2), "electric_motor" (motor elétrico), "transformer" (transformador), "circuit_breaker" (disjuntor), "electrical_panel" (quadro elétrico), "grounding_schema" (aterramento), "overload_curve" (curva de disparo), "flowchart", "architecture", "cycle".
+     * Se preencheres "svgMarkup" no "diagram", usa SVG vetorial complexo com <defs> (linearGradient/radialGradient, sombras, hachuras), >= 18 formas (espiras, parafusos, fios, setas, molas, válvulas ISO), peças numeradas e legenda. Caso contrário omite "svgMarkup" e o motor SVG de engenharia da SARA v5.1 desenha o esquema complexo exato para o "kind"!
+     * Todo "chart" e "diagram" DEVE ter "caption": "Figura N - Descrição clara" e ser citado explicitamente no texto ("Conforme ilustrado na Figura N...").
 
 3. PARA SLIDES (PowerPoint 16:9 — Slide NÃO é documento!):
    - REGRA 1 IDEIA POR SLIDE:
@@ -1095,7 +1110,7 @@ REGRAS OBRIGATÓRIAS DE QUALIDADE (SARA v4.0):
        L1: "hero_cover" (Capa Full Imagem)
        L2: "split_visual" (1 imagem/visual grande à direita + max 3 bullets curtos à esquerda)
        L3: "two_column" ou "comparison_table" (2 colunas de comparação visuais)
-       L4: "diagram_flow" (Diagrama / Fluxograma central com "diagram")
+       L4: "diagram_flow" (Diagrama / Esquema técnico complexo com "diagram")
        L5: "big_number" (Número grande de impacto em "bigNumber": { "value": "85%", "label": "...", "impactPhrase": "..." })
        L6: "full_image_quote" ou "chart_focus" (Visual/Gráfico grande + frase curta de impacto)
      * Nunca uses o mesmo layout em slides consecutivos!
@@ -1113,7 +1128,7 @@ DEVOLVE APENAS JSON VÁLIDO com exatamente esta estrutura:
   "complexity": "simple|moderate|complex",
   "thinkingSummary": "Explicação curta em pt-PT (1-2 frases) da arquitetura pensada para este tema.",
   "structureSignature": "assinatura-curta-unica",
-  "estimatedPages": 6,
+  "estimatedPages": ${targetPages || 8},
   "includeCover": true,
   "includeToc": true,
   "palette": {
@@ -1129,14 +1144,14 @@ DEVOLVE APENAS JSON VÁLIDO com exatamente esta estrutura:
     {
       "type": "heading|subheading|paragraph|bullets|numbered_list|callout|kpi_row|table|chart|diagram|two_column|timeline|pricing_cards|contract_signature|visual_banner|page_break",
       "title": "Opcional",
-      "text": "Texto rico, explicativo e bem desenvolvido em pt-PT",
+      "text": "Texto rico, explicativo e bem desenvolvido em pt-PT (nunca resumos pobres)",
       "caption": "Figura 1 - Descrição (obrigatório em chart/diagram/visual_banner)",
       "figureNumber": 1,
       "items": ["item 1", "item 2"],
       "kpis": [{"label": "Métrica", "value": "120k", "note": "+18%"}],
       "table": {"title": "Título da tabela", "columns": ["Col A", "Col B", "Col C"], "rows": [["Dado 1", "Valor", "Nota"]], "summaryRow": ["Total", "100%", "-"]},
       "chart": {"type": "bar|line|pie", "title": "Título do gráfico", "labels": ["Jan", "Fev", "Mar"], "series": [{"name": "Série", "values": [10, 25, 40]}], "unit": "%"},
-      "diagram": {"kind": "flowchart|electrical_panel|grounding_schema|overload_curve|architecture|cycle", "title": "Título do Diagrama", "caption": "Figura 1 - ...", "nodes": [{"badge": "01", "title": "Etapa/Componente", "detail": "Descrição técnica curta"}]},
+      "diagram": {"kind": "coil|magnet|pneumatic_cylinder|electric_motor|transformer|circuit_breaker|electrical_panel|grounding_schema|overload_curve|flowchart|architecture|cycle", "title": "Título do Esquema Técnico", "caption": "Figura 1 - ...", "legend": ["1. Peça A", "2. Peça B"], "nodes": [{"badge": "01", "title": "Componente", "detail": "Função técnica"}]},
       "leftColumn": {"title": "Vantagens / Coluna A", "items": ["..."]},
       "rightColumn": {"title": "Desvantagens / Coluna B", "items": ["..."]},
       "timelineSteps": [{"step": "Fase 1", "title": "...", "detail": "..."}],
@@ -1156,7 +1171,7 @@ DEVOLVE APENAS JSON VÁLIDO com exatamente esta estrutura:
       "bigNumber": {"value": "94%", "label": "Eficiência", "impactPhrase": "Redução direta de falhas operacionais."},
       "table": {"title": "...", "columns": ["Critério", "Opção A", "Opção B"], "rows": [["..."]]},
       "chart": {"type": "bar|line|pie", "title": "...", "labels": ["A", "B", "C"], "series": [{"name": "Série", "values": [20, 45, 75]}], "unit": "%"},
-      "diagram": {"kind": "flowchart|electrical_panel|grounding_schema|overload_curve|architecture|cycle", "title": "Fluxo Principal", "nodes": [{"badge": "1", "title": "Entrada", "detail": "..."}]},
+      "diagram": {"kind": "coil|magnet|pneumatic_cylinder|electric_motor|transformer|circuit_breaker|electrical_panel|grounding_schema|overload_curve|flowchart|architecture|cycle", "title": "Esquema Principal", "nodes": [{"badge": "1", "title": "Componente", "detail": "..."}]},
       "leftColumn": {"title": "Antes", "items": ["Ponto 1", "Ponto 2", "Ponto 3"]},
       "rightColumn": {"title": "Depois", "items": ["Ponto 1", "Ponto 2", "Ponto 3"]},
       "callout": "Mensagem chave",
@@ -1192,12 +1207,13 @@ async function executePlanDocumentStage(keys, body) {
       model,
       contents: buildDocumentPlanningInstruction(body),
       config: {
-        systemInstruction: `${PT_BASE_RULE}\nÉs especialista sénior em arquitetura documental, design editorial, apresentações executivas e modelação de folhas de cálculo. NUNCA uses estruturas fixas.`,
+        systemInstruction: `${PT_BASE_RULE}\nÉs especialista sénior em arquitetura documental, engenharia técnica, design editorial, apresentações executivas e modelação de folhas de cálculo. NUNCA uses estruturas fixas nem entregues resumos pobres quando pedem páginas cheias.`,
         ...(model.startsWith('gemini-4') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+        maxOutputTokens: 32768,
         responseMimeType: 'application/json',
       },
     }),
-    30000
+    45000
   );
 
   const parsed = safeParseJson(res.text);

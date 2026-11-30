@@ -24,6 +24,7 @@ import {
   renderDiagramToPngDataUrl,
   renderVisualBannerPngDataUrl,
 } from '../services/documentExporter';
+import { resolveComplexSvgForDiagram, svgMarkupToDataUrl } from '../services/technicalSvgEngine';
 
 interface DocumentPreviewViewerProps {
   doc: AdaptiveDocumentBlueprint;
@@ -51,24 +52,20 @@ const SlideCanvasView: React.FC<{
     () => (slide.chart ? renderChartToPngDataUrl(slide.chart, p) : null),
     [slide.chart, p]
   );
-  const diagramUrl = useMemo(
-    () =>
-      slide.diagram || slide.layout === 'diagram_flow'
-        ? renderDiagramToPngDataUrl(
-            slide.diagram || {
-              kind: 'flowchart',
-              title: slide.title,
-              nodes: [
-                { badge: '01', title: 'Entrada', detail: 'Contexto inicial' },
-                { badge: '02', title: 'Execução', detail: 'Aplicação prática' },
-                { badge: '03', title: 'Resultado', detail: 'Valor gerado' },
-              ],
-            },
-            p
-          )
-        : null,
-    [slide.diagram, slide.layout, slide.title, p]
-  );
+  const diagramUrl = useMemo(() => {
+    if (!slide.diagram && slide.layout !== 'diagram_flow') return null;
+    const spec = slide.diagram || {
+      kind: 'flowchart' as const,
+      title: slide.title,
+      nodes: [
+        { badge: '01', title: 'Entrada', detail: 'Contexto inicial' },
+        { badge: '02', title: 'Execução', detail: 'Aplicação prática' },
+        { badge: '03', title: 'Resultado', detail: 'Valor gerado' },
+      ],
+    };
+    const svg = resolveComplexSvgForDiagram(spec, `${doc.title} ${slide.title}`, p);
+    return svgMarkupToDataUrl(svg) || renderDiagramToPngDataUrl(spec, p);
+  }, [slide.diagram, slide.layout, slide.title, doc.title, p]);
   const bannerUrl = useMemo(
     () =>
       slide.layout === 'split_visual' ||
@@ -430,10 +427,11 @@ const DocumentBlockView: React.FC<{
     () => (blk.type === 'chart' && blk.chart ? renderChartToPngDataUrl(blk.chart, p) : null),
     [blk, p]
   );
-  const diagramUrl = useMemo(
-    () => (blk.type === 'diagram' && blk.diagram ? renderDiagramToPngDataUrl(blk.diagram, p) : null),
-    [blk, p]
-  );
+  const diagramUrl = useMemo(() => {
+    if (blk.type !== 'diagram' || !blk.diagram) return null;
+    const svg = resolveComplexSvgForDiagram(blk.diagram, `${doc.title} ${blk.title || ''}`, p);
+    return svgMarkupToDataUrl(svg) || renderDiagramToPngDataUrl(blk.diagram, p);
+  }, [blk, doc.title, p]);
 
   if (blk.type === 'page_break') {
     return (
@@ -785,7 +783,7 @@ export const DocumentPreviewViewer: React.FC<DocumentPreviewViewerProps> = ({
       if (isSlides) await exportDocumentToPowerPoint(doc);
       else if (isExcel) exportDocumentToExcel(doc);
       else if (isWord) await exportDocumentToWord(doc);
-      else exportDocumentToPdf(doc);
+      else await exportDocumentToPdf(doc);
     } finally {
       setDownloading(false);
     }

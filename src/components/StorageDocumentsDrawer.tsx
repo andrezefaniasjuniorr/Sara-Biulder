@@ -114,7 +114,7 @@ export const StorageDocumentsDrawer: React.FC<StorageDocumentsDrawerProps> = ({
       if (item.blueprint.format === 'slides') await exportDocumentToPowerPoint(item.blueprint);
       else if (item.blueprint.format === 'word') await exportDocumentToWord(item.blueprint);
       else if (item.blueprint.format === 'excel') exportDocumentToExcel(item.blueprint);
-      else exportDocumentToPdf(item.blueprint);
+      else await exportDocumentToPdf(item.blueprint);
     }
   };
 

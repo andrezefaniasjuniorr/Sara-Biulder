@@ -82,7 +82,7 @@ export const GeneratedDocumentCard: React.FC<GeneratedDocumentCardProps> = ({
       } else if (isWord) {
         await exportDocumentToWord(doc);
       } else {
-        exportDocumentToPdf(doc);
+        await exportDocumentToPdf(doc);
       }
     } finally {
       setDownloading(false);

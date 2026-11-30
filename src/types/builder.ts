@@ -249,6 +249,12 @@ export type DocumentDiagramKind =
   | 'electrical_panel'
   | 'grounding_schema'
   | 'overload_curve'
+  | 'coil'
+  | 'magnet'
+  | 'pneumatic_cylinder'
+  | 'electric_motor'
+  | 'transformer'
+  | 'circuit_breaker'
   | 'architecture'
   | 'cycle';
 
@@ -256,6 +262,8 @@ export interface DocumentDiagramSpec {
   kind: DocumentDiagramKind;
   title: string;
   caption?: string;
+  svgMarkup?: string;
+  legend?: string[];
   nodes: Array<{
     title: string;
     detail?: string;

@@ -4089,10 +4089,19 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
   }, []);
 
   const dispatchVoiceCommandTextRef = useRef<((text: string) => void) | null>(null);
+  const wakeSilenceFollowUpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearWakeSilenceFollowUpTimer = useCallback(() => {
+    if (wakeSilenceFollowUpTimerRef.current) {
+      clearTimeout(wakeSilenceFollowUpTimerRef.current);
+      wakeSilenceFollowUpTimerRef.current = null;
+    }
+  }, []);
 
   const handleBargeInAndListen = useCallback(
-    (speakAck = true, trailingCommand?: string) => {
-      // Para imediatamente a voz (< 200ms), limpa fila/leitura/buffer e espera comando
+    (speakAck = true, trailingCommand?: string, fromWakeWord = false) => {
+      // Para imediatamente a voz (< 300ms), limpa fila/leitura/buffer e espera comando
+      clearWakeSilenceFollowUpTimer();
       interruptSaraAndListen();
       stopVoiceReading();
       isCallModeRef.current = false;
@@ -4140,10 +4149,30 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
           forceSpeak: true,
           bypassSilence: true,
           isBargeInAck: true,
+          onFinished: () => {
+            if (!fromWakeWord) return;
+            clearWakeSilenceFollowUpTimer();
+            wakeSilenceFollowUpTimerRef.current = setTimeout(() => {
+              wakeSilenceFollowUpTimerRef.current = null;
+              if (
+                shouldKeepListeningRef.current &&
+                !isSaraSilencedRef.current &&
+                !isCallModeRef.current &&
+                !isSaraActivelySpeaking()
+              ) {
+                speakAsSara('Estou a ouvir, diz.', voiceEnabledRef.current, {
+                  level: 'short',
+                  forceSpeak: true,
+                  bypassSilence: true,
+                  isBargeInAck: true,
+                });
+              }
+            }, 4200);
+          },
         });
       }
     },
-    []
+    [clearWakeSilenceFollowUpTimer]
   );
 
   const handleListenMessageDetail = useCallback((msgText: string) => {
@@ -9372,10 +9401,11 @@ Pedido do utilizador: ${activePrompt}`
     stopMicRef.current = startContinuousVoiceRecognition({
       shouldKeepListening: () => shouldKeepListeningRef.current,
       getParseContext: () => voiceContextRef.current,
-      onBargeInStop: (trailingCommand) => {
-        handleBargeInAndListen(true, trailingCommand);
+      onBargeInStop: (trailingCommand, reason) => {
+        handleBargeInAndListen(true, trailingCommand, reason === 'wake_word');
       },
       onClarify: (clarifierSpeech) => {
+        clearWakeSilenceFollowUpTimer();
         if (
           isCallModeRef.current ||
           isSaraSilencedRef.current ||
@@ -9398,6 +9428,7 @@ Pedido do utilizador: ${activePrompt}`
         speakAsSara(clarifierSpeech, voiceEnabledRef.current, { level: 'short', forceSpeak: true });
       },
       onResult: (transcript) => {
+        clearWakeSilenceFollowUpTimer();
         const silencedNow =
           isCallModeRef.current || isSaraSilencedRef.current || isSaraCallModeFlag() || isSaraSilencedFlag();
 
