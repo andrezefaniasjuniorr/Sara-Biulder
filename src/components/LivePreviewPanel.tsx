@@ -18,7 +18,13 @@ import {
   ExternalLink,
   FolderOpen,
 } from 'lucide-react';
-import type { AdaptiveDocumentBlueprint, BuilderProjectContract, PreviewDevice, ProjectFiles } from '../types/builder';
+import type {
+  AdaptiveDocumentBlueprint,
+  BuilderProjectContract,
+  DocumentVersionSnapshot,
+  PreviewDevice,
+  ProjectFiles,
+} from '../types/builder';
 import { buildPreviewSrcDoc } from '../utils/previewBuilder';
 import { buildExternalStudioExportPrompt } from '../utils/builderScaffolder';
 import { GeneratedChatImageCard } from './GeneratedChatImageCard';
@@ -78,6 +84,8 @@ interface LivePreviewPanelProps {
   onForceRebuildPreview?: () => void;
   previewErrorNotice?: string | null;
   onOpenStorageList?: () => void;
+  documentVersions?: DocumentVersionSnapshot[];
+  onSelectDocumentVersion?: (doc: AdaptiveDocumentBlueprint) => void;
 }
 
 export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
@@ -111,6 +119,8 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
   onForceRebuildPreview,
   previewErrorNotice = null,
   onOpenStorageList,
+  documentVersions,
+  onSelectDocumentVersion,
 }) => {
   const [internalFullscreen, setInternalFullscreen] = useState(false);
   const [showExternalStudioModal, setShowExternalStudioModal] = useState(false);
@@ -454,17 +464,20 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
           </div>
         )}
 
-        {/* Visualizador de Documentos, PDF, Slides e Excel no Painel Direito */}
-        {generatedDocument && !isBuilding && (
+        {/* Visualizador de Documentos, PDF, Slides e Excel no Painel Direito (incluindo pré-visualização em tempo real) */}
+        {generatedDocument && (!isBuilding || generatedDocument.isLiveDraft) && (
           <DocumentPreviewViewer
             doc={generatedDocument}
             onClose={() => onCloseGeneratedDocument?.()}
             onOpenStorageList={onOpenStorageList}
+            versions={documentVersions}
+            onSelectVersion={onSelectDocumentVersion}
+            isLiveDraft={Boolean(generatedDocument.isLiveDraft)}
           />
         )}
 
         {/* Overlay ao vivo durante construção */}
-        {isBuilding && (
+        {isBuilding && !generatedDocument?.isLiveDraft && (
           <div className="absolute inset-0 bg-[#07070B]/80 backdrop-blur-sm flex items-center justify-center p-4 z-20">
             <div className="max-w-sm w-full rounded-2xl bg-[#090D16] border border-cyan-500/40 p-5 shadow-[0_0_30px_rgba(6,182,212,0.18)] space-y-3 text-center">
               <div className="w-11 h-11 mx-auto rounded-xl bg-cyan-500/15 border border-cyan-400/40 flex items-center justify-center">

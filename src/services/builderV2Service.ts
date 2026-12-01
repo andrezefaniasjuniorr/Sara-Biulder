@@ -76,7 +76,10 @@ export interface BuilderV2ScopeCheckResponse {
   agentTelemetry: BuilderAgentTelemetry[];
 }
 
-async function postBuilderV2<T>(payload: Record<string, unknown>): Promise<T> {
+async function postBuilderV2<T>(payload: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
   const customKey = getSavedGeminiKey();
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (customKey) headers['x-gemini-api-key'] = customKey;
@@ -85,6 +88,7 @@ async function postBuilderV2<T>(payload: Record<string, unknown>): Promise<T> {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
+    signal,
   });
 
   const data = await response.json().catch(() => ({}));
@@ -98,13 +102,17 @@ export async function runBuilderV2ImageAnalyze(params: {
   imageBase64: string;
   imageMimeType: string;
   prompt?: string;
+  signal?: AbortSignal;
 }): Promise<BuilderV2ImageAnalyzeResponse> {
-  return postBuilderV2<BuilderV2ImageAnalyzeResponse>({
-    stage: 'analyze_image',
-    imageBase64: params.imageBase64,
-    imageMimeType: params.imageMimeType,
-    prompt: params.prompt || '',
-  });
+  return postBuilderV2<BuilderV2ImageAnalyzeResponse>(
+    {
+      stage: 'analyze_image',
+      imageBase64: params.imageBase64,
+      imageMimeType: params.imageMimeType,
+      prompt: params.prompt || '',
+    },
+    params.signal
+  );
 }
 
 export async function runBuilderV2Briefing(params: {
@@ -112,14 +120,18 @@ export async function runBuilderV2Briefing(params: {
   history: ChatMessage[];
   activeContract?: BuilderProjectContract | null;
   hasExistingCode: boolean;
+  signal?: AbortSignal;
 }): Promise<BuilderV2BriefingResponse> {
-  return postBuilderV2<BuilderV2BriefingResponse>({
-    stage: 'briefing',
-    prompt: params.prompt,
-    history: params.history.slice(-8).map((m) => ({ sender: m.sender, text: m.text })),
-    activeContract: params.activeContract || null,
-    hasExistingCode: params.hasExistingCode,
-  });
+  return postBuilderV2<BuilderV2BriefingResponse>(
+    {
+      stage: 'briefing',
+      prompt: params.prompt,
+      history: params.history.slice(-8).map((m) => ({ sender: m.sender, text: m.text })),
+      activeContract: params.activeContract || null,
+      hasExistingCode: params.hasExistingCode,
+    },
+    params.signal
+  );
 }
 
 export async function runBuilderV2Structure(params: {
@@ -130,16 +142,20 @@ export async function runBuilderV2Structure(params: {
   imageBase64?: string;
   imageMimeType?: string;
   imageAnalysisSummary?: string;
+  signal?: AbortSignal;
 }): Promise<BuilderV2StructureResponse> {
-  return postBuilderV2<BuilderV2StructureResponse>({
-    stage: params.isRefinement ? 'refine_structure' : 'structure',
-    prompt: params.prompt,
-    briefingPrompt: params.briefingPrompt || '',
-    existingContract: params.existingContract || null,
-    imageBase64: params.imageBase64,
-    imageMimeType: params.imageMimeType,
-    imageAnalysisSummary: params.imageAnalysisSummary || '',
-  });
+  return postBuilderV2<BuilderV2StructureResponse>(
+    {
+      stage: params.isRefinement ? 'refine_structure' : 'structure',
+      prompt: params.prompt,
+      briefingPrompt: params.briefingPrompt || '',
+      existingContract: params.existingContract || null,
+      imageBase64: params.imageBase64,
+      imageMimeType: params.imageMimeType,
+      imageAnalysisSummary: params.imageAnalysisSummary || '',
+    },
+    params.signal
+  );
 }
 
 export async function runBuilderV2BuildPart(params: {
@@ -150,17 +166,21 @@ export async function runBuilderV2BuildPart(params: {
   userAdjustment?: string;
   imageBase64?: string;
   imageMimeType?: string;
+  signal?: AbortSignal;
 }): Promise<BuilderV2BuildPartResponse> {
-  const raw = await postBuilderV2<Omit<BuilderV2BuildPartResponse, 'addedDependencies'>>({
-    stage: 'build_part',
-    contract: params.contract,
-    partIndex: params.partIndex,
-    existingFiles: params.existingFiles,
-    attemptNumber: params.attemptNumber || 1,
-    userAdjustment: params.userAdjustment || '',
-    imageBase64: params.imageBase64,
-    imageMimeType: params.imageMimeType,
-  });
+  const raw = await postBuilderV2<Omit<BuilderV2BuildPartResponse, 'addedDependencies'>>(
+    {
+      stage: 'build_part',
+      contract: params.contract,
+      partIndex: params.partIndex,
+      existingFiles: params.existingFiles,
+      attemptNumber: params.attemptNumber || 1,
+      userAdjustment: params.userAdjustment || '',
+      imageBase64: params.imageBase64,
+      imageMimeType: params.imageMimeType,
+    },
+    params.signal
+  );
 
   const merged = { ...params.existingFiles, ...(raw.files || {}) };
   const { files: completeFiles, addedDeps } = ensureCompleteProjectScaffoldAndDeps(
@@ -178,17 +198,22 @@ export async function runBuilderV2BuildPart(params: {
 export async function runBuilderV2ScopeCheck(params: {
   prompt: string;
   contract: BuilderProjectContract;
+  signal?: AbortSignal;
 }): Promise<BuilderV2ScopeCheckResponse> {
-  return postBuilderV2<BuilderV2ScopeCheckResponse>({
-    stage: 'scope_check',
-    prompt: params.prompt,
-    contract: params.contract,
-  });
+  return postBuilderV2<BuilderV2ScopeCheckResponse>(
+    {
+      stage: 'scope_check',
+      prompt: params.prompt,
+      contract: params.contract,
+    },
+    params.signal
+  );
 }
 
 export async function digestLongPromptInParts(
   prompt: string,
-  onProgress?: (completedParts: number, totalParts: number) => void
+  onProgress?: (completedParts: number, totalParts: number) => void,
+  signal?: AbortSignal
 ): Promise<{
   enrichedPrompt: string;
   totalChars: number;
@@ -212,6 +237,9 @@ export async function digestLongPromptInParts(
 
   const batchSize = 3;
   for (let start = 0; start < totalParts; start += batchSize) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
     const batch = parts.slice(start, start + batchSize);
     await Promise.all(
       batch.map(async (chunkText, offset) => {
@@ -222,12 +250,15 @@ export async function digestLongPromptInParts(
             requirements?: string[];
             screensOrModules?: string[];
             colorsOrStyle?: string;
-          }>({
-            stage: 'digest_prompt_part',
-            partIndex,
-            totalParts,
-            chunkText,
-          });
+          }>(
+            {
+              stage: 'digest_prompt_part',
+              partIndex,
+              totalParts,
+              chunkText,
+            },
+            signal
+          );
           digests[partIndex] = {
             partIndex,
             totalParts,
@@ -237,7 +268,10 @@ export async function digestLongPromptInParts(
             screensOrModules: Array.isArray(res.screensOrModules) ? res.screensOrModules : [],
             colorsOrStyle: res.colorsOrStyle || '',
           };
-        } catch {
+        } catch (err: any) {
+          if (err?.name === 'AbortError' || signal?.aborted) {
+            throw err;
+          }
           const fallbackLines = chunkText
             .split(/\n+/)
             .map((l) => l.trim())

@@ -209,6 +209,7 @@ import {
   CenteredTechnicalFigureModal,
   type CenteredTechnicalFigureData,
 } from '../CenteredTechnicalFigureModal';
+import { renderMathLatexToHtml } from '../../utils/richContentRenderer';
 import {
   inferDetailedDiagramSubject,
   isSvgComplexEnough,
@@ -469,6 +470,32 @@ function extractChatVisualFigure(
     }
   }
   return null;
+}
+
+function extractRichExplanationPreview(actions: JarvisActionPayload[] | undefined) {
+  if (!Array.isArray(actions)) return null;
+  const exp = actions.find((a) => a.type === 'show_explanation');
+  if (!exp) return null;
+  const columns = Array.isArray(exp.sections)
+    ? exp.sections.filter((s) => s && (s.heading || s.body)).slice(0, 3)
+    : [];
+  const solvedExample = exp.exampleBody
+    ? {
+        title: exp.exampleTitle || 'Exemplo Numérico Resolvido',
+        body: exp.exampleBody,
+      }
+    : undefined;
+  return {
+    summary: exp.summary || exp.description || undefined,
+    columns: columns.length > 0 ? columns : undefined,
+    formula: exp.formula || undefined,
+    formulaLegend:
+      Array.isArray(exp.formulaLegend) && exp.formulaLegend.length > 0
+        ? exp.formulaLegend
+        : undefined,
+    solvedExample,
+    quickQuestion: exp.quickQuestion || undefined,
+  };
 }
 
 function buildCompactChatSummary(res: {
@@ -3019,20 +3046,23 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             break;
           }
           case 'show_explanation': {
-            // Quando inclui figura visual, renderiza diretamente no chat por baixo da explicação (sem tela cheia/modal automático)
-            if (!act.visualSvg) {
-              const expId = `stg_exp_${Date.now()}`;
-              setStageContent({
-                id: expId,
-                kind: 'explanation',
-                title: act.title || 'Explicação Visual',
-                summary: act.summary || act.description || '',
-                formula: act.formula,
-                sections: Array.isArray(act.sections) ? act.sections : [],
-                exampleTitle: act.exampleTitle,
-                exampleBody: act.exampleBody,
-              });
-            }
+            // Mostra no Preview em modo split (nunca abre modal tela cheia automático; figura clicável amplia sob demanda)
+            const expId = `stg_exp_${Date.now()}`;
+            setStageContent({
+              id: expId,
+              kind: 'explanation',
+              title: act.title || 'Explicação Visual',
+              subtitle: act.subtitle,
+              summary: act.summary || act.description || '',
+              visualSvg: act.visualSvg,
+              formula: act.formula,
+              formulaLegend: Array.isArray(act.formulaLegend) ? act.formulaLegend : undefined,
+              sections: Array.isArray(act.sections) ? act.sections : [],
+              exampleTitle: act.exampleTitle,
+              exampleBody: act.exampleBody,
+              studyTip: act.studyTip,
+              quickQuestion: act.quickQuestion,
+            });
             break;
           }
           case 'show_chart': {
@@ -3787,13 +3817,16 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
 
       const cleanFinalReply = sanitizeAssistantPlainText(res.reply) || 'Feito.';
       const extractedFigure = extractChatVisualFigure(res.actions, userLabel);
+      const richPreview = extractRichExplanationPreview(res.actions);
       const cleanVoiceFallback = sanitizeAssistantPlainText(res.voiceSummary || '');
       const figureExplainFallback =
         extractedFigure && /^(feito\.?|mostrei no preview\.?)$/i.test(cleanFinalReply)
-          ? extractedFigure.description || cleanVoiceFallback || cleanFinalReply
+          ? richPreview?.summary || extractedFigure.description || cleanVoiceFallback || cleanFinalReply
           : cleanFinalReply;
       const chatEntryText = wantsFullTextInChat
         ? cleanFinalReply
+        : richPreview?.summary
+        ? richPreview.summary
         : extractedFigure
         ? figureExplainFallback
         : buildCompactChatSummary({
@@ -3826,6 +3859,16 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                 figureTitle: extractedFigure.title,
                 figureSubtitle: extractedFigure.subtitle,
                 figureDescription: extractedFigure.description || cleanFinalReply,
+              }
+            : {}),
+          ...(richPreview
+            ? {
+                previewSummary: richPreview.summary,
+                previewColumns: richPreview.columns,
+                previewFormula: richPreview.formula,
+                previewFormulaLegend: richPreview.formulaLegend,
+                previewSolvedExample: richPreview.solvedExample,
+                previewQuickQuestion: richPreview.quickQuestion,
               }
             : {}),
         },
@@ -6539,7 +6582,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                       </div>
                       <div className="whitespace-pre-wrap">
                         {entry.sender === 'sara'
-                          ? sanitizeAssistantPlainText(entry.text)
+                          ? sanitizeAssistantPlainText(entry.previewSummary || entry.text)
                           : entry.text}
                       </div>
                       {entry.sender === 'sara' && entry.figureSvg && (
@@ -6559,7 +6602,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                             onClick={() =>
                               setCenteredFigure({
                                 id: entry.id,
-                                title: entry.figureTitle || 'Figura Técnica SARA',
+                                title: entry.figureTitle || 'Figura Técnica',
                                 subtitle: entry.figureSubtitle,
                                 svgMarkup: entry.figureSvg!,
                                 description: entry.figureDescription || entry.text,
@@ -6575,6 +6618,78 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                               }}
                             />
                           </button>
+                        </div>
+                      )}
+                      {entry.sender === 'sara' &&
+                        entry.previewColumns &&
+                        entry.previewColumns.length > 0 && (
+                          <div
+                            className={`mt-2.5 grid grid-cols-1 gap-2 ${
+                              entry.previewColumns.length >= 3 ? 'sm:grid-cols-3' : 'sm:grid-cols-2'
+                            }`}
+                          >
+                            {entry.previewColumns.map((col, cIdx) => (
+                              <div
+                                key={cIdx}
+                                className="p-2.5 rounded-xl bg-[#08152C] border border-cyan-500/25 space-y-1"
+                              >
+                                <div className="text-[11px] font-bold text-cyan-300">
+                                  {col.heading}
+                                </div>
+                                <div className="text-[11px] text-slate-200 leading-relaxed">
+                                  {sanitizeAssistantPlainText(col.body)}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      {entry.sender === 'sara' &&
+                        (entry.previewFormula || entry.previewSolvedExample) && (
+                          <div className="mt-2.5 space-y-2">
+                            {entry.previewFormula && (
+                              <div className="p-2.5 rounded-xl bg-[#071124] border border-cyan-400/35 space-y-1.5">
+                                <div className="text-[10px] font-mono uppercase tracking-wider text-cyan-300 font-bold">
+                                  Fórmula
+                                </div>
+                                <div
+                                  className="overflow-x-auto text-cyan-100 py-0.5 [&_.katex-display]:my-0.5"
+                                  dangerouslySetInnerHTML={{
+                                    __html: renderMathLatexToHtml(entry.previewFormula, true),
+                                  }}
+                                />
+                                {entry.previewFormulaLegend &&
+                                  entry.previewFormulaLegend.length > 0 && (
+                                    <ul className="space-y-0.5 text-[11px] text-slate-300 pt-0.5">
+                                      {entry.previewFormulaLegend.map((leg, lIdx) => (
+                                        <li key={lIdx} className="flex items-start gap-1">
+                                          <span className="text-cyan-400 font-bold">•</span>
+                                          <span>{leg}</span>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  )}
+                              </div>
+                            )}
+                            {entry.previewSolvedExample && (
+                              <div className="p-2.5 rounded-xl bg-emerald-950/45 border border-emerald-400/45 space-y-1">
+                                <div className="text-[10px] font-mono uppercase tracking-wider text-emerald-300 font-bold">
+                                  {entry.previewSolvedExample.title}
+                                </div>
+                                <div className="text-[11px] text-emerald-100 whitespace-pre-wrap leading-relaxed">
+                                  {entry.previewSolvedExample.body}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      {entry.sender === 'sara' && entry.previewQuickQuestion && (
+                        <div className="mt-2.5 p-2.5 rounded-xl bg-[#091830] border border-amber-400/40 space-y-0.5">
+                          <div className="text-[10px] font-mono uppercase tracking-wider text-amber-300 font-bold">
+                            Pergunta Rápida
+                          </div>
+                          <div className="text-[11px] text-amber-100 leading-relaxed">
+                            {entry.previewQuickQuestion}
+                          </div>
                         </div>
                       )}
                       {entry.sender === 'sara' && entry.generatedDocument && (

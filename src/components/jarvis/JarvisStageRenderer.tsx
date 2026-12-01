@@ -1434,20 +1434,22 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
 
         {content.kind === 'explanation' && (
           <div className="space-y-3.5 not-italic">
+            {/* 1. Resumo Direto no Topo */}
             {(content.summary || (content.sections.length === 0 && !explanationSvgValidation?.isRenderable)) && (
               <div className="p-3.5 rounded-xl bg-[#08152C] border border-cyan-400/35">
                 <div className="text-[11px] font-mono font-bold uppercase tracking-widest text-cyan-300 mb-1.5">
-                  Explicação Simples
+                  Resumo Direto
                 </div>
                 <RichMarkdownBlock
                   text={
                     content.summary ||
-                    `Explicação estruturada sobre ${content.title}. Usa o botão Ler para ouvir em voz alta ou faz uma pergunta de seguimento.`
+                    `Explicação estruturada sobre ${content.title}.`
                   }
                 />
               </div>
             )}
 
+            {/* 2. Figura de Cenário Real no Meio (clicável para tela cheia) */}
             {explanationSvgValidation?.isRenderable && (
               <div
                 onClick={() =>
@@ -1459,23 +1461,19 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
                     description: content.summary,
                   })
                 }
-                className="w-full aspect-[16/9] min-h-[240px] rounded-xl bg-[#040914] border border-cyan-500/25 flex items-center justify-center p-4 cursor-pointer"
+                className="w-full aspect-[16/9] min-h-[240px] rounded-xl bg-white border border-cyan-500/35 flex items-center justify-center p-3 cursor-pointer"
                 title="Clica para ampliar no centro do ecrã"
                 dangerouslySetInnerHTML={{ __html: explanationSvgValidation.html }}
               />
             )}
 
-            {content.formula && (
-              <div className="p-3.5 rounded-xl bg-[#061124] border border-cyan-400/35">
-                <div className="text-[11px] font-mono font-bold uppercase tracking-widest text-cyan-300 mb-1">
-                  Fórmula Principal em Destaque
-                </div>
-                <KatexBlock math={content.formula} displayMode />
-              </div>
-            )}
-
+            {/* 3. Cartões em 2 a 3 Colunas */}
             {content.sections.length > 0 && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div
+                className={`grid grid-cols-1 gap-2.5 ${
+                  content.sections.length >= 3 ? 'sm:grid-cols-3' : 'sm:grid-cols-2'
+                }`}
+              >
                 {content.sections.map((sec, idx) => (
                   <div
                     key={idx}
@@ -1488,23 +1486,62 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
               </div>
             )}
 
-            {content.exampleBody && (
-              <div className="p-3.5 rounded-xl bg-emerald-950/50 border border-emerald-400/60 space-y-1.5">
-                <div className="text-[11px] font-mono font-bold uppercase tracking-widest text-emerald-300">
-                  {content.exampleTitle || 'Resultado / Exemplo Prático'}
+            {/* 4. Fórmula em LaTeX + Legenda de Variáveis + 1 Exemplo Numérico Resolvido */}
+            {(content.formula || content.exampleBody) && (
+              <div className="space-y-2.5">
+                {content.formula && (
+                  <div className="p-3.5 rounded-xl bg-[#061124] border border-cyan-400/35 space-y-2">
+                    <div className="text-[11px] font-mono font-bold uppercase tracking-widest text-cyan-300">
+                      Fórmula Principal
+                    </div>
+                    <div className="px-3 py-2 rounded-lg bg-[#030815] border border-cyan-500/25">
+                      <KatexBlock math={content.formula} displayMode />
+                    </div>
+                    {content.formulaLegend && content.formulaLegend.length > 0 && (
+                      <ul className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 pt-1 text-xs text-slate-300">
+                        {content.formulaLegend.map((item, lIdx) => (
+                          <li key={lIdx} className="flex items-start gap-1.5">
+                            <span className="text-cyan-400 font-bold">•</span>
+                            <span>{item}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+
+                {content.exampleBody && (
+                  <div className="p-3.5 rounded-xl bg-emerald-950/50 border border-emerald-400/60 space-y-1.5">
+                    <div className="text-[11px] font-mono font-bold uppercase tracking-widest text-emerald-300">
+                      {content.exampleTitle || 'Exemplo Numérico Resolvido'}
+                    </div>
+                    <RichMarkdownBlock
+                      text={content.exampleBody}
+                      className="text-sm text-emerald-100 leading-[1.6] whitespace-normal break-words not-italic"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 5. 1 Pergunta Prática Rápida no Fim */}
+            {content.quickQuestion && (
+              <div className="p-3.5 rounded-xl bg-[#091830] border border-amber-400/45 space-y-1">
+                <div className="text-[11px] font-mono font-bold uppercase tracking-widest text-amber-300 flex items-center gap-1.5">
+                  <HelpCircle className="w-3.5 h-3.5" />
+                  <span>Pergunta Rápida</span>
                 </div>
-                <RichMarkdownBlock
-                  text={content.exampleBody}
-                  className="text-sm text-emerald-100 leading-[1.6] whitespace-normal break-words not-italic"
-                />
+                <p className="text-xs sm:text-[13px] font-medium text-amber-100 leading-relaxed">
+                  {content.quickQuestion}
+                </p>
               </div>
             )}
 
             {content.studyTip && (
-              <div className="p-3.5 rounded-xl bg-[#0A1428] border border-amber-400/35 space-y-1">
-                <div className="text-[11px] font-mono font-bold uppercase tracking-widest text-amber-300 flex items-center gap-1.5">
+              <div className="p-3.5 rounded-xl bg-[#0A1428] border border-cyan-500/30 space-y-1">
+                <div className="text-[11px] font-mono font-bold uppercase tracking-widest text-cyan-300 flex items-center gap-1.5">
                   <Lightbulb className="w-3.5 h-3.5" />
-                  <span>Dica de Estudo</span>
+                  <span>Nota Técnica</span>
                 </div>
                 <RichMarkdownBlock text={content.studyTip} className="text-xs text-slate-200" />
               </div>

@@ -20,6 +20,7 @@ export type VoiceCommandAction =
     }
   | { type: 'stop_all_and_pause'; raw: string }
   | { type: 'pause_current_activity'; raw: string }
+  | { type: 'resume_project_build'; raw: string }
   | { type: 'show_builder_progress'; raw: string }
   | { type: 'confirm_pending'; raw: string }
   | { type: 'cancel_pending'; raw: string }
@@ -201,6 +202,7 @@ export interface VoiceParseContext {
   availableProjects?: string[];
   isMissionActive?: boolean;
   isMissionPaused?: boolean;
+  isStudioPaused?: boolean;
   recentUserUtterances?: string[];
   lastTopic?: VoiceDomainTopic;
   lastTrackTitle?: string;
@@ -1269,9 +1271,26 @@ export function parseVoiceCommand(
     return { type: 'silence_sara', raw: clean };
   }
 
-  // "Sara, pausa" = Pausa o que está a fazer mas continua a ouvir
-  if (/^(?:sara[,\s]+)?(pausa|pausar)(?:\s+(?:tudo|isso|agora))?$/i.test(lower)) {
+  // "Sara, pausa / pausa a construção / pausa o projeto / para aí" = Pausa o que está a fazer mas continua a ouvir
+  if (
+    /^(?:sara[,\s]+)?(?:pausa|pausar)(?:\s+(?:a\s+construcao|o\s+projeto|a\s+criacao|tudo|isso|agora))?$/i.test(lower) ||
+    /^(?:sara[,\s]+)?(?:para\s+ai|espera\s+ai)$/i.test(lower) ||
+    /\b(?:pausa|pausar)\s+(?:a\s+construcao|o\s+projeto|a\s+criacao)\b/i.test(lower)
+  ) {
     return { type: 'pause_current_activity', raw: clean };
+  }
+
+  // "Sara, continua / pode continuar / continua a construção / retoma o projeto"
+  if (
+    (context?.isStudioPaused ||
+      /\b(?:construcao|projeto|criacao)\b/i.test(lower) ||
+      !context?.hasActiveMedia) &&
+    (/^(?:sara[,\s]+)?(?:(?:pode|podes)\s+)?(?:continuar|continua|retoma|retomar|prossegue|segue)(?:\s+(?:a\s+construcao|o\s+projeto|a\s+criacao|agora|de\s+onde\s+paraste|daqui))?$/i.test(
+      lower
+    ) ||
+      /\b(?:continua|retoma|retomar)\s+(?:a\s+construcao|o\s+projeto|a\s+criacao)\b/i.test(lower))
+  ) {
+    return { type: 'resume_project_build', raw: clean };
   }
 
   // Voltar a falar / Sair do Modo Silêncio ou Modo Chamada (só quando o utilizador chamar explicitamente)
@@ -4614,6 +4633,20 @@ export function extractReadySentences(
     const nextCh = source[i + 1] ?? '';
     const prevCh = source[i - 1] ?? '';
 
+    if (ch === '\n') {
+      const lineSeg = source.slice(cursor, i).trim();
+      const isFirstLine = sentences.length === 0 && cursor === startIndex;
+      if (
+        lineSeg &&
+        /[a-zA-ZÀ-ÿ0-9]/.test(lineSeg) &&
+        ((isFirstLine && lineSeg.length >= 8) || lineSeg.length >= 18)
+      ) {
+        sentences.push(/[.!?]$/.test(lineSeg) ? lineSeg : `${lineSeg}.`);
+        cursor = i + 1;
+      }
+      continue;
+    }
+
     const isEndPunc = ch === '.' || ch === '!' || ch === '?';
     if (!isEndPunc) {
       // Só divide numa vírgula/ponto-e-vírgula se uma única frase passar 240 caracteres sem ponto final
@@ -4638,9 +4671,12 @@ export function extractReadySentences(
     const followedByBoundary = !nextCh || /[\s\n\r"'”’)\]]/.test(nextCh);
     if (!followedByBoundary) continue;
 
-    // Para '.', aguarda próximo caractere se estiver no fim do buffer (evita cortar 3.5 ou ... a meio do chunk); '!' e '?' são imediatos
+    // Para '.', só espera se parecer número/abreviatura curta no fim do buffer; se já há uma frase real, fala logo
     if (!nextCh && !flushRemainder && ch === '.') {
-      continue;
+      const candidateSoFar = source.slice(cursor, i + 1).trim();
+      if (/\d$/.test(prevCh) || candidateSoFar.length < 10) {
+        continue;
+      }
     }
 
     // Evita quebrar abreviaturas comuns (Sr., Dr., Ex., etc.)
@@ -4760,7 +4796,9 @@ export function createStreamingSpeechSession(
       bargeInAckActive = false;
       bargeInAckNormalized = '';
       try {
-        window.speechSynthesis.cancel();
+        if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+          window.speechSynthesis.cancel();
+        }
       } catch {
         // ignore
       }

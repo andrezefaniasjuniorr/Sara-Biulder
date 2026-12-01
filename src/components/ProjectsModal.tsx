@@ -201,6 +201,13 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
 
             {projects.map((proj) => {
               const isCurrent = proj.id === currentProjectId;
+              const statusLabel = proj.status || 'Pronto';
+              const statusClass =
+                statusLabel === 'Em construção'
+                  ? 'bg-cyan-500/15 border-cyan-400/50 text-cyan-200'
+                  : statusLabel === 'Pausado'
+                  ? 'bg-amber-500/15 border-amber-400/50 text-amber-200'
+                  : 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300';
               const dateLabel = new Date(proj.updatedAt).toLocaleDateString('pt-PT', {
                 day: '2-digit',
                 month: 'short',
@@ -239,14 +246,29 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
                         </button>
                       </div>
                     ) : (
-                      <div className="font-semibold text-sm text-white truncate">
-                        {proj.name}
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-semibold text-sm text-white truncate">
+                          {proj.name}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded border text-[10px] font-mono font-bold ${statusClass}`}
+                        >
+                          {statusLabel}
+                        </span>
                       </div>
                     )}
-                    <div className="text-[11px] text-[#A1A1AA] flex items-center gap-2 mt-0.5">
+                    <div className="text-[11px] text-[#A1A1AA] flex items-center gap-2 mt-0.5 flex-wrap">
                       <span>{proj.type}</span>
                       <span>·</span>
                       <span className="font-mono">{dateLabel}</span>
+                      {proj.documentVersions && proj.documentVersions.length > 0 && (
+                        <>
+                          <span>·</span>
+                          <span className="text-cyan-300 font-mono">
+                            {proj.documentVersions.length} versão(ões) doc
+                          </span>
+                        </>
+                      )}
                       {proj.syncedToFirebase && (
                         <>
                           <span>·</span>

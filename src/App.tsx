@@ -34,6 +34,7 @@ import type {
   ChatCodeBlock,
   ChatMessage,
   ConsoleEntry,
+  DocumentVersionSnapshot,
   FileKey,
   FirebaseUserProfile,
   LiveBuildInfo,
@@ -45,6 +46,7 @@ import type {
   PreviewDevice,
   ProjectFiles,
   ProjectRecord,
+  ProjectStatus,
   ProjectType,
   RightPanelTab,
   SaraPlatformAction,
@@ -758,6 +760,8 @@ export default function App() {
   const [projects, setProjects] = useState<ProjectRecord[]>(() =>
     loadInitialProjects(getSavedActiveSession())
   );
+  const projectsRef = useRef<ProjectRecord[]>(projects);
+  projectsRef.current = projects;
   const [currentProjectId, setCurrentProjectId] = useState<string>(() => {
     const initSess = getSavedActiveSession();
     const list = loadInitialProjects(initSess);
@@ -930,6 +934,26 @@ export default function App() {
   const agentModeRef = useRef(agentMode);
   const missionAbortRef = useRef(false);
   const missionPausedRef = useRef(false);
+  const [isStudioPaused, setIsStudioPaused] = useState(false);
+  const isStudioPausedRef = useRef(false);
+  isStudioPausedRef.current = isStudioPaused;
+  const activeBuildAbortRef = useRef<AbortController | null>(null);
+  const pausedResumePayloadRef = useRef<{
+    kind: 'mission' | 'builderV2' | 'stream' | 'document';
+    prompt?: string;
+    contract?: BuilderProjectContract | null;
+    resumeAction?: () => Promise<void>;
+  } | null>(null);
+  const [pendingOverwriteChoice, setPendingOverwriteChoice] = useState<{
+    title: string;
+    message: string;
+    replaceLabel?: string;
+    newVersionLabel?: string;
+    onReplace: () => void;
+    onNewVersion: () => void;
+    onCancel: () => void;
+  } | null>(null);
+  const lastAutosavedStampRef = useRef<string>('');
   const pendingConfirmationRef = useRef<PendingVoiceConfirmation | null>(null);
   const voiceContextRef = useRef<VoiceParseContext>({});
   const jarvisPromptRef = useRef<
@@ -1060,6 +1084,7 @@ export default function App() {
       availableProjects: projects.map((p) => p.name),
       isMissionActive: mission.active,
       isMissionPaused: mission.paused,
+      isStudioPaused,
       hasActiveMedia: jarvisMediaState.hasActiveMedia,
       mediaSource: jarvisMediaState.mediaSource,
       isMediaPaused: jarvisMediaState.isPaused,
@@ -1100,11 +1125,14 @@ export default function App() {
     projects,
     mission.active,
     mission.paused,
+    isStudioPaused,
     jarvisMediaState,
     readingStatus.active,
     readingStatus.paused,
     isOwner,
     callerName,
+    isSaraSilenced,
+    isCallMode,
   ]);
 
   const pushRecentUtterance = useCallback((utterance: string) => {
@@ -2278,6 +2306,42 @@ export default function App() {
     }
   }, [currentProject, effectiveStorageUid]);
 
+  // Autosave periódico de 10s do Estúdio SARA (projetos, status, versões de documentos e estado ativo)
+  useEffect(() => {
+    if (!session || session.isGuest) return;
+    const autosaveTimer = setInterval(() => {
+      try {
+        const proj = currentProjectRef.current;
+        if (!proj) return;
+        const allList = projectsRef.current;
+        if (allList.length > 0) {
+          localStorage.setItem(
+            scopedStorageKey(PROJECTS_STORAGE_KEY, session.userId),
+            JSON.stringify(allList)
+          );
+          localStorage.setItem(
+            scopedStorageKey(ACTIVE_PROJECT_KEY, session.userId),
+            proj.id
+          );
+        }
+        const stamp = `${proj.id}_${proj.updatedAt}_${proj.status || ''}_${proj.documentVersions?.length || 0}`;
+        if (stamp !== lastAutosavedStampRef.current && effectiveStorageUid) {
+          lastAutosavedStampRef.current = stamp;
+          const st = updateProjectStateFromRecord(
+            proj,
+            { contract: activeContractRef.current },
+            effectiveStorageUid
+          );
+          salvarEstadoProjetoFirebase(st, effectiveStorageUid).catch(() => {});
+          salvarProjetoNoFirebase(proj, effectiveStorageUid, callerName).catch(() => {});
+        }
+      } catch {
+        // ignore quota errors
+      }
+    }, 10000);
+    return () => clearInterval(autosaveTimer);
+  }, [session, effectiveStorageUid, callerName]);
+
   useEffect(() => {
     if (!session || session.isGuest) return;
     try {
@@ -2579,6 +2643,43 @@ export default function App() {
     return () => window.removeEventListener('message', handleMessage);
   }, [addConsoleLog, showToast]);
 
+  const updateCurrentProjectStatus = useCallback(
+    (status: ProjectStatus) => {
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === currentProjectId
+            ? { ...p, status, updatedAt: new Date().toISOString() }
+            : p
+        )
+      );
+    },
+    [currentProjectId]
+  );
+
+  const beginBuildAbortSignal = useCallback((): AbortSignal => {
+    if (activeBuildAbortRef.current) {
+      try {
+        activeBuildAbortRef.current.abort();
+      } catch {
+        // ignore
+      }
+    }
+    const ctrl = new AbortController();
+    activeBuildAbortRef.current = ctrl;
+    isStudioPausedRef.current = false;
+    setIsStudioPaused(false);
+    return ctrl.signal;
+  }, []);
+
+  const isAbortLikeError = useCallback((err: unknown): boolean => {
+    if (isStudioPausedRef.current) return true;
+    if (activeBuildAbortRef.current?.signal.aborted) return true;
+    if (err && typeof err === 'object' && 'name' in err && (err as { name?: string }).name === 'AbortError') {
+      return true;
+    }
+    return false;
+  }, []);
+
   const replaceCurrentProjectFiles = useCallback(
     (
       newFiles: ProjectFiles,
@@ -2626,6 +2727,7 @@ export default function App() {
             type: resolvedProjectType,
             files: cleanFiles,
             versions: nextVersions,
+            status: proj.status === 'Pausado' ? 'Pausado' : proj.status || 'Pronto',
             updatedAt: new Date().toISOString(),
           };
         })
@@ -3154,6 +3256,13 @@ export default function App() {
       markUserActivity('builder');
       missionAbortRef.current = false;
       missionPausedRef.current = false;
+      isStudioPausedRef.current = false;
+      setIsStudioPaused(false);
+      updateCurrentProjectStatus('Em construção');
+      pausedResumePayloadRef.current = {
+        kind: 'mission',
+        prompt: cleanGoal,
+      };
       setAgentMode('automatic');
       setManualProposal(EMPTY_MANUAL_PROPOSAL);
       setCompletedBackgroundBuild(null);
@@ -3681,6 +3790,8 @@ Executa apenas esta etapa de forma 100% completa, real e funcional, mantendo os 
             { level: 'short', forceSpeak: true }
           );
         }
+        updateCurrentProjectStatus('Pronto');
+        pausedResumePayloadRef.current = null;
       } catch (err: any) {
         setIsThinking(false);
         setLiveBuild({
@@ -3690,6 +3801,10 @@ Executa apenas esta etapa de forma 100% completa, real e funcional, mantendo os 
           steps: [],
           createdFiles: [],
         });
+        if (isAbortLikeError(err)) {
+          return;
+        }
+        updateCurrentProjectStatus('Pronto');
         setMission((prev) => ({ ...prev, active: false }));
         const errMsg = err?.message || 'Failover automático.';
         console.warn('[Sara Automático - Failover em 2.º plano]:', errMsg);
@@ -3713,6 +3828,8 @@ Executa apenas esta etapa de forma 100% completa, real e funcional, mantendo os 
       session,
       userIdentity,
       markUserActivity,
+      updateCurrentProjectStatus,
+      isAbortLikeError,
       replaceCurrentProjectFiles,
       commitFilesCalmly,
       addConsoleLog,
@@ -4157,12 +4274,106 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
       text: string,
       image?: ConvertedImage | null,
       attachments?: AttachedFile[],
-      source?: 'text' | 'voice'
+      source?: 'text' | 'voice',
+      sendOptions?: { bypassOverwriteCheck?: boolean; docVersionMode?: 'replace' | 'new_version' }
     ) => Promise<void>) | null
   >(null);
   const executePlatformCommandRef = useRef<
     ((cmd: VoiceCommandAction, rawText: string) => Promise<boolean>) | null
   >(null);
+  const handleApproveContractV2Ref = useRef<((autoAllParts: boolean, userMessageText?: string) => Promise<void>) | null>(null);
+  const handleBuildNextPartV2Ref = useRef<(() => Promise<void>) | null>(null);
+
+  const pauseStudioActivity = useCallback(
+    (spokenFeedback = true) => {
+      isStudioPausedRef.current = true;
+      setIsStudioPaused(true);
+      missionPausedRef.current = true;
+      setMission((prev) => (prev.active ? { ...prev, paused: true } : prev));
+      if (activeBuildAbortRef.current) {
+        try {
+          activeBuildAbortRef.current.abort();
+        } catch {
+          // ignore
+        }
+        activeBuildAbortRef.current = null;
+      }
+      setIsThinking(false);
+      setLiveBuild({
+        isBuilding: false,
+        phase: 'idle',
+        elapsedSeconds: 0,
+        steps: [],
+        createdFiles: [],
+      });
+      updateCurrentProjectStatus('Pausado');
+      stopSaraSpeech();
+      if (getVoiceReadingStatus().active && !getVoiceReadingStatus().paused) {
+        pauseVoiceReading();
+      }
+      jarvisMediaControlRef.current?.pause();
+      showToast('⏸️ PAUSADO - à espera');
+      if (spokenFeedback) {
+        speakAsSara('Pausado. Fico à espera do teu comando para continuar.', voiceEnabledRef.current, {
+          level: 'short',
+          forceSpeak: true,
+        });
+      }
+    },
+    [showToast, updateCurrentProjectStatus]
+  );
+
+  const resumeStudioActivity = useCallback(async () => {
+    isStudioPausedRef.current = false;
+    setIsStudioPaused(false);
+    missionPausedRef.current = false;
+
+    const resumePayload = pausedResumePayloadRef.current;
+    if (mission.active && mission.paused) {
+      updateCurrentProjectStatus('Em construção');
+      setMission((prev) => ({ ...prev, paused: false }));
+      showToast('▶️ Construção retomada!');
+      speakAsSara('A retomar exatamente de onde parámos.', voiceEnabledRef.current, {
+        level: 'short',
+        forceSpeak: true,
+      });
+      return;
+    }
+
+    if (resumePayload?.resumeAction) {
+      pausedResumePayloadRef.current = null;
+      updateCurrentProjectStatus('Em construção');
+      showToast('▶️ A continuar...');
+      await resumePayload.resumeAction();
+      return;
+    }
+
+    const contract = activeContractRef.current;
+    if (contract && contract.phase === 'building_parts') {
+      updateCurrentProjectStatus('Em construção');
+      showToast('▶️ A continuar a próxima parte...');
+      await handleBuildNextPartV2Ref.current?.();
+      return;
+    }
+    if (contract && contract.phase === 'awaiting_approval') {
+      updateCurrentProjectStatus('Em construção');
+      await handleApproveContractV2Ref.current?.(agentModeRef.current === 'automatic');
+      return;
+    }
+
+    if (resumePayload?.prompt) {
+      const savedPrompt = resumePayload.prompt;
+      pausedResumePayloadRef.current = null;
+      updateCurrentProjectStatus('Em construção');
+      await handleSendMessageRef.current?.(savedPrompt, undefined, undefined, 'text', {
+        bypassOverwriteCheck: true,
+      });
+      return;
+    }
+
+    updateCurrentProjectStatus('Pronto');
+    showToast('Estúdio pronto.');
+  }, [mission.active, mission.paused, showToast, updateCurrentProjectStatus]);
 
   const stopHandsFreeMic = useCallback(() => {
     shouldKeepListeningRef.current = false;
@@ -4577,33 +4788,64 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
       }
 
       if (cmd.type === 'stop_all_and_pause') {
-        stopSaraSpeech();
-        if (workspaceModeRef.current === 'builder') {
-          missionAbortRef.current = true;
-          setIsThinking(false);
-          setLiveBuild({
-            isBuilding: false,
-            phase: 'idle',
-            elapsedSeconds: 0,
-            steps: [],
-            createdFiles: [],
-          });
-          showToast('Construção parada');
+        if (
+          workspaceModeRef.current === 'builder' &&
+          (isThinking || liveBuild.isBuilding || mission.active || Boolean(activeBuildAbortRef.current))
+        ) {
+          pauseStudioActivity(true);
+        } else {
+          stopSaraSpeech();
+          if (workspaceModeRef.current === 'builder') {
+            missionAbortRef.current = true;
+            setIsThinking(false);
+            setLiveBuild({
+              isBuilding: false,
+              phase: 'idle',
+              elapsedSeconds: 0,
+              steps: [],
+              createdFiles: [],
+            });
+            showToast('Construção parada');
+          }
+          if (getVoiceReadingStatus().active && !getVoiceReadingStatus().paused) {
+            pauseVoiceReading();
+          }
+          jarvisMediaControlRef.current?.pause();
         }
-        if (getVoiceReadingStatus().active && !getVoiceReadingStatus().paused) {
-          pauseVoiceReading();
-        }
-        jarvisMediaControlRef.current?.pause();
         return true;
       }
 
       if (cmd.type === 'pause_current_activity') {
-        stopSaraSpeech();
-        if (getVoiceReadingStatus().active && !getVoiceReadingStatus().paused) {
-          pauseVoiceReading();
+        if (
+          workspaceModeRef.current === 'builder' &&
+          (isThinking || liveBuild.isBuilding || mission.active || Boolean(activeBuildAbortRef.current))
+        ) {
+          pauseStudioActivity(true);
+        } else {
+          stopSaraSpeech();
+          if (getVoiceReadingStatus().active && !getVoiceReadingStatus().paused) {
+            pauseVoiceReading();
+          }
+          jarvisMediaControlRef.current?.pause();
         }
-        jarvisMediaControlRef.current?.pause();
         return true;
+      }
+
+      if (cmd.type === 'resume_project_build') {
+        if (
+          isStudioPausedRef.current ||
+          (mission.active && mission.paused) ||
+          Boolean(pausedResumePayloadRef.current) ||
+          (workspaceModeRef.current === 'builder' && activeContractRef.current?.phase === 'building_parts')
+        ) {
+          await resumeStudioActivity();
+          return true;
+        }
+        if (jarvisMediaState.isPaused) {
+          jarvisMediaControlRef.current?.resume();
+          return true;
+        }
+        return false;
       }
 
       if (cmd.type === 'interrupt_sara') {
@@ -5180,13 +5422,9 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
       // 5. Troca instantânea de modo (Manual <-> Automático) e controlo da missão
       if (cmd.type === 'pause_mission') {
         if (mission.active && !mission.paused) {
-          missionPausedRef.current = true;
-          setMission((prev) => ({ ...prev, paused: true }));
-          showToast('Modo Automático pausado');
-          speakAsSara(`Pausei o modo automático${callerVoc}.`, voiceEnabledRef.current, {
-            level: 'short',
-            forceSpeak: true,
-          });
+          pauseStudioActivity(true);
+        } else if (isThinking || liveBuild.isBuilding || Boolean(activeBuildAbortRef.current)) {
+          pauseStudioActivity(true);
         } else {
           speakAsSara(`Não há nenhuma missão ativa neste momento${callerVoc}.`, voiceEnabledRef.current, {
             level: 'short',
@@ -5197,14 +5435,8 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
       }
 
       if (cmd.type === 'resume_mission') {
-        if (mission.active && mission.paused) {
-          missionPausedRef.current = false;
-          setMission((prev) => ({ ...prev, paused: false }));
-          showToast('Modo Automático retomado');
-          speakAsSara(`Retomei a missão automática${callerVoc}.`, voiceEnabledRef.current, {
-            level: 'short',
-            forceSpeak: true,
-          });
+        if ((mission.active && mission.paused) || isStudioPausedRef.current || Boolean(pausedResumePayloadRef.current)) {
+          await resumeStudioActivity();
         }
         return true;
       }
@@ -6773,9 +7005,21 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
         ? workingContract.partsQueue.length - 1
         : Math.min(startPartIndex, workingContract.partsQueue.length - 1);
 
+      const buildSignal = beginBuildAbortSignal();
+      updateCurrentProjectStatus('Em construção');
+
       for (let idx = startPartIndex; idx <= maxIdx; idx++) {
+        if (buildSignal.aborted || isStudioPausedRef.current) return;
         const part = workingContract.partsQueue[idx];
         if (!part) break;
+
+        pausedResumePayloadRef.current = {
+          kind: 'builderV2',
+          contract: workingContract,
+          resumeAction: async () => {
+            await executeBuilderV2Part(workingContract, idx, opts);
+          },
+        };
 
         markUserActivity('builder');
         setActiveAgentsTelemetry([
@@ -6805,6 +7049,7 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
         let lastErr: unknown = null;
 
         for (let attempt = 1; attempt <= 3; attempt++) {
+          if (buildSignal.aborted || isStudioPausedRef.current) return;
           try {
             if (attempt === 2) {
               setLiveBuild((prev) => ({
@@ -6828,12 +7073,14 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
               userAdjustment: idx === startPartIndex ? opts?.userAdjustment : undefined,
               imageBase64: opts?.image?.data,
               imageMimeType: opts?.image?.mimeType,
+              signal: buildSignal,
             });
             partRes = candidate;
             if (candidate.testReport.passed || attempt >= 2) {
               break;
             }
           } catch (err) {
+            if (isAbortLikeError(err)) return;
             lastErr = err;
             if (attempt === 3) {
               throw err;
@@ -6951,9 +7198,13 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
             createdFiles: [],
           });
           if (!hasNext) {
+            pausedResumePayloadRef.current = null;
+            updateCurrentProjectStatus('Pronto');
             setIsEditorFullscreen(false);
             setMobileTab('preview');
             setRefreshSeed((s) => s + 1);
+          } else {
+            updateCurrentProjectStatus('Em construção');
           }
           showToast(
             hasNext
@@ -6987,6 +7238,9 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
     },
     [
       markUserActivity,
+      beginBuildAbortSignal,
+      updateCurrentProjectStatus,
+      isAbortLikeError,
       commitFilesCalmly,
       persistContractForProject,
       effectiveStorageUid,
@@ -7032,6 +7286,7 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
           steps: [],
           createdFiles: [],
         });
+        if (isAbortLikeError(err)) return;
         const errMsg = err instanceof Error ? err.message : String(err || '');
         if (errMsg.includes('CHAVE_NUCLEO_MISSING') && isOwner) {
           setShowSettingsModal(true);
@@ -7039,7 +7294,7 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
         showToast('A tentar rota alternativa para continuar a construção.');
       }
     },
-    [effectiveStorageUid, persistContractForProject, executeBuilderV2Part, isOwner, showToast]
+    [effectiveStorageUid, persistContractForProject, executeBuilderV2Part, isAbortLikeError, isOwner, showToast]
   );
 
   const handleBuildNextPartV2 = useCallback(async () => {
@@ -7049,7 +7304,7 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
       await executeBuilderV2Part(contract, contract.currentPartIndex || 0, {
         autoContinueAll: agentModeRef.current === 'automatic',
       });
-    } catch {
+    } catch (err: unknown) {
       setIsThinking(false);
       setLiveBuild({
         isBuilding: false,
@@ -7058,9 +7313,13 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
         steps: [],
         createdFiles: [],
       });
+      if (isAbortLikeError(err)) return;
       showToast('A preparar nova tentativa silenciosa para a próxima parte.');
     }
-  }, [executeBuilderV2Part, showToast]);
+  }, [executeBuilderV2Part, isAbortLikeError, showToast]);
+
+  handleApproveContractV2Ref.current = handleApproveContractV2;
+  handleBuildNextPartV2Ref.current = handleBuildNextPartV2;
 
   const handleScopeDriftPauseAndNew = useCallback(
     async (pendingPrompt: string) => {
@@ -7210,7 +7469,8 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
       text: string,
       image?: ConvertedImage | null,
       attachments?: AttachedFile[],
-      source: 'text' | 'voice' = 'text'
+      source: 'text' | 'voice' = 'text',
+      sendOptions?: { bypassOverwriteCheck?: boolean; docVersionMode?: 'replace' | 'new_version' }
     ) => {
       const rawTrimmed = text.trim();
       if (!rawTrimmed && !image && (!attachments || attachments.length === 0)) return;
@@ -7500,6 +7760,56 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
 
       const docReq = !image ? parseDocumentRequest(trimmed) : null;
       if (docReq) {
+        const existingDocVersions = currentProject.documentVersions || [];
+        const topicNeedle = docReq.topic.toLowerCase().slice(0, 18).trim();
+        const matchingExistingDoc =
+          existingDocVersions.find((v) => {
+            const vFmt = v.format || v.blueprint?.format;
+            const vTitle = v.title || v.blueprint?.title || '';
+            return vFmt === docReq.format && (!topicNeedle || vTitle.toLowerCase().includes(topicNeedle));
+          }) ||
+          (previewGeneratedDocumentRef.current?.format === docReq.format
+            ? { title: previewGeneratedDocumentRef.current.title }
+            : null);
+
+        if (matchingExistingDoc && !sendOptions?.bypassOverwriteCheck) {
+          const matchingTitle =
+            'title' in matchingExistingDoc && matchingExistingDoc.title
+              ? matchingExistingDoc.title
+              : 'blueprint' in matchingExistingDoc
+              ? matchingExistingDoc.blueprint.title
+              : 'Documento';
+          setPendingOverwriteChoice({
+            title: 'Documento já existente neste projeto',
+            message: `Já existe "${matchingTitle}" neste projeto. Queres substituir ou criar nova versão?`,
+            replaceLabel: 'Substituir atual',
+            newVersionLabel: 'Criar nova versão',
+            onReplace: () => {
+              setPendingOverwriteChoice(null);
+              void handleSendMessageRef.current?.(text, image, attachments, source, {
+                bypassOverwriteCheck: true,
+                docVersionMode: 'replace',
+              });
+            },
+            onNewVersion: () => {
+              setPendingOverwriteChoice(null);
+              void handleSendMessageRef.current?.(text, image, attachments, source, {
+                bypassOverwriteCheck: true,
+                docVersionMode: 'new_version',
+              });
+            },
+            onCancel: () => {
+              setPendingOverwriteChoice(null);
+            },
+          });
+          speakAsSara(
+            'Já existe um documento semelhante neste projeto. Queres substituir ou criar nova versão?',
+            voiceEnabledRef.current,
+            { level: 'short', forceSpeak: true }
+          );
+          return;
+        }
+
         const docNowTime = new Date().toLocaleTimeString('pt-PT', {
           hour: '2-digit',
           minute: '2-digit',
@@ -7529,11 +7839,24 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
             ? 'documento Word'
             : 'documento PDF';
 
+        const docSignal = beginBuildAbortSignal();
+        updateCurrentProjectStatus('Em construção');
+        pausedResumePayloadRef.current = {
+          kind: 'document',
+          prompt: trimmed,
+          resumeAction: async () => {
+            await handleSendMessageRef.current?.(text, image, attachments, source, {
+              bypassOverwriteCheck: true,
+              docVersionMode: sendOptions?.docVersionMode || 'new_version',
+            });
+          },
+        };
+
         setIsThinking(true);
         setLiveBuild({
           isBuilding: true,
           phase: 'thinking',
-          currentStepLabel: `A verificar motores e desenhar ${formatNamePt} SARA v4.0...`,
+          currentStepLabel: `A estruturar ${formatNamePt} com visualização em tempo real...`,
           elapsedSeconds: 0,
           steps: [],
           createdFiles: [],
@@ -7542,6 +7865,7 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
 
         try {
           const depStatus = await checkDocumentDependencies();
+          if (docSignal.aborted || isStudioPausedRef.current) return;
           if (!depStatus.ok) {
             throw new Error('Motores de geração indisponíveis.');
           }
@@ -7570,14 +7894,35 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
             siteContext,
             userName: session?.callName || session?.fullName || 'Utilizador',
           });
+          if (docSignal.aborted || isStudioPausedRef.current) return;
 
-          const enrichedBlueprint: AdaptiveDocumentBlueprint = {
+          const existingMaxVer = (currentProjectRef.current.documentVersions || [])
+            .filter((v) => (v.format || v.blueprint?.format) === docReq.format)
+            .reduce((mx, v) => Math.max(mx, v.versionNumber || 1), 0);
+          const nextVerNum =
+            sendOptions?.docVersionMode === 'replace' && existingMaxVer > 0
+              ? existingMaxVer
+              : existingMaxVer + 1;
+
+          // Mostra rascunho ao vivo no Preview imediatamente enquanto exporta o binário completo
+          const liveDraftBlueprint: AdaptiveDocumentBlueprint = {
             ...blueprint,
             engineUsed: depStatus.activeEngine,
+            versionNumber: nextVerNum,
+            projectId: currentProjectRef.current.id,
+            isLiveDraft: true,
+          };
+          await openPanel(liveDraftBlueprint);
+          if (docSignal.aborted || isStudioPausedRef.current) return;
+
+          const enrichedBlueprint: AdaptiveDocumentBlueprint = {
+            ...liveDraftBlueprint,
+            isLiveDraft: false,
           };
 
-          // Fluxo obrigatório SARA v4.0: 1) Gerar binário -> 2) Guardar em storage/ + index.json -> 3) openPanel()
+          // Fluxo obrigatório: 1) Gerar binário -> 2) Guardar em storage/ + index.json -> 3) openPanel()
           const artifact = await generateDocumentBinaryArtifact(enrichedBlueprint);
+          if (docSignal.aborted || isStudioPausedRef.current) return;
           if (!artifact?.blob || artifact.blob.size <= 0) {
             throw new Error('O ficheiro gerado ficou vazio.');
           }
@@ -7587,12 +7932,42 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
             binaryBlob: artifact.blob,
             extraImages: artifact.generatedImages,
           });
+          if (docSignal.aborted || isStudioPausedRef.current) return;
 
           const finalBlueprint: AdaptiveDocumentBlueprint = {
             ...enrichedBlueprint,
             savedStoragePath: savedEntry.caminho,
             savedFileName: savedEntry.nome,
+            isLiveDraft: false,
           };
+
+          const nowIso = new Date().toISOString();
+          const versionSnap: DocumentVersionSnapshot = {
+            id: `docver_${Date.now()}`,
+            versionNumber: nextVerNum,
+            label: `Versão ${nextVerNum}`,
+            title: finalBlueprint.title,
+            format: finalBlueprint.format,
+            timestamp: nowIso,
+            createdAt: nowIso,
+            blueprint: finalBlueprint,
+          };
+          setProjects((prev) =>
+            prev.map((proj) => {
+              if (proj.id !== currentProjectRef.current.id) return proj;
+              const prevDocs = proj.documentVersions || [];
+              const nextDocs =
+                sendOptions?.docVersionMode === 'replace' && prevDocs.length > 0
+                  ? [versionSnap, ...prevDocs.slice(1)].slice(0, 15)
+                  : [versionSnap, ...prevDocs].slice(0, 15);
+              return {
+                ...proj,
+                status: 'Pronto',
+                documentVersions: nextDocs,
+                updatedAt: new Date().toISOString(),
+              };
+            })
+          );
 
           const panelOutcome = await openPanel(finalBlueprint);
           if (!panelOutcome.ok) {
@@ -7621,13 +7996,13 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
                   : finalBlueprint.format === 'word'
                   ? 'o teu documento Word'
                   : 'o teu PDF profissional'
-              } **"${finalBlueprint.title}"** (${countDetail}).\n\n` +
+              } **"${finalBlueprint.title}"** (Versão ${nextVerNum} · ${countDetail}).\n\n` +
               `${finalBlueprint.thinkingSummary}\n` +
               `Guardado em: \`${savedEntry.caminho}\` · Auditoria de Qualidade: **${passedChecks}/${totalChecks}**`,
             timestamp: docNowTime,
             mode: 'document',
             generatedDocument: finalBlueprint,
-            engineLabel: 'ESTÚDIO SARA v4.0 · Documentos',
+            engineLabel: 'Documentos Técnicos',
             voiceDelivered: true,
           };
 
@@ -7635,16 +8010,21 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
           if (effectiveStorageUid) {
             salvarMensagemChatFirebase(saraDocMsg, currentProject.id, effectiveStorageUid);
           }
+          pausedResumePayloadRef.current = null;
           addConsoleLog(
             'success',
-            `Documento ${finalBlueprint.format.toUpperCase()} guardado em ${savedEntry.caminho} (${countDetail}) e aberto no painel.`
+            `Documento ${finalBlueprint.format.toUpperCase()} (Versão ${nextVerNum}) guardado em ${savedEntry.caminho} (${countDetail}) e aberto no painel.`
           );
           speakAsSara(
-            `Pronto, já abri no painel ${formatNamePt} com ${countDetail} e guardei no Storage.`,
+            `Pronto, já abri no painel ${formatNamePt} versão ${nextVerNum} com ${countDetail} e guardei no Storage.`,
             voiceEnabledRef.current,
             { level: 'short', forceSpeak: true }
           );
         } catch (err) {
+          if (isAbortLikeError(err)) {
+            return;
+          }
+          updateCurrentProjectStatus('Pronto');
           const realErr = err instanceof Error ? err.message : 'Erro desconhecido ao gerar documento.';
           addConsoleLog('error', `Erro ao criar/abrir documento: ${realErr}`);
           const errDocMsg: ChatMessage = {
@@ -7653,7 +8033,7 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
             text: `Ocorreu um erro real ao criar ou abrir ${formatNamePt}: **${realErr}**. Não abri um ficheiro incompleto no painel.`,
             timestamp: docNowTime,
             mode: 'document',
-            engineLabel: 'ESTÚDIO SARA v4.0 · Erro',
+            engineLabel: 'Documentos · Erro',
             voiceDelivered: true,
           };
           setMessages((prev) => [...prev, errDocMsg]);
@@ -8140,6 +8520,49 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
 
       const isPendingImageConfirm = Boolean(pendingImageAnalysisRef.current) && !activeImage;
 
+      // Confirmação antes de sobrescrever um projeto já existente com um novo pedido completo
+      if (
+        !isPlatformOnly &&
+        !isPureChatRequest &&
+        hasExistingCode &&
+        builderGate.isExplicitBuilderCommand &&
+        builderGate.kind === 'build' &&
+        !activeContractRef.current &&
+        !sendOptions?.bypassOverwriteCheck &&
+        !/\b(muda|mudar|troca|trocar)\s+de\s+projeto\b/i.test(trimmed)
+      ) {
+        setPendingOverwriteChoice({
+          title: `Projeto "${currentProject.name}" já tem código`,
+          message: `Queres substituir "${currentProject.name}" ou criar nova versão / novo projeto?`,
+          replaceLabel: 'Substituir atual',
+          newVersionLabel: 'Criar nova versão',
+          onReplace: () => {
+            setPendingOverwriteChoice(null);
+            void handleSendMessageRef.current?.(text, image, attachments, source, {
+              bypassOverwriteCheck: true,
+            });
+          },
+          onNewVersion: () => {
+            setPendingOverwriteChoice(null);
+            handleCreateNewProject(`${currentProject.name} (Nova Versão)`, currentProject.type);
+            setTimeout(() => {
+              void handleSendMessageRef.current?.(text, image, attachments, source, {
+                bypassOverwriteCheck: true,
+              });
+            }, 60);
+          },
+          onCancel: () => {
+            setPendingOverwriteChoice(null);
+          },
+        });
+        speakAsSara(
+          'Este projeto já tem conteúdo. Queres substituir ou criar nova versão?',
+          voiceEnabledRef.current,
+          { level: 'short', forceSpeak: true }
+        );
+        return;
+      }
+
       // LEITURA INTEGRAL DE PROMPTS GIGANTES (20k, 50k, 100k+ caracteres): divide e lê todas as partes do início ao fim
       let longPromptWasDigested = false;
       if (!isPlatformOnly && activePrompt.length > LONG_PROMPT_THRESHOLD) {
@@ -8158,6 +8581,7 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
           }
           alreadyLoggedUserMsg = true;
         }
+        const digestSignal = beginBuildAbortSignal();
         setIsThinking(true);
         setLiveBuild({
           isBuilding: true,
@@ -8169,20 +8593,27 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
           completedFiles: [],
         });
         try {
-          const digested = await digestLongPromptInParts(activePrompt, (doneParts, totalParts) => {
-            setLiveBuild((prev) => ({
-              ...prev,
-              isBuilding: true,
-              phase: 'thinking',
-              currentStepLabel: `A ler prompt longo: Parte ${doneParts} de ${totalParts} (${formatDotThousands(activePrompt.length)} caracteres)...`,
-            }));
-          });
+          const digested = await digestLongPromptInParts(
+            activePrompt,
+            (doneParts, totalParts) => {
+              setLiveBuild((prev) => ({
+                ...prev,
+                isBuilding: true,
+                phase: 'thinking',
+                currentStepLabel: `A ler prompt longo: Parte ${doneParts} de ${totalParts} (${formatDotThousands(activePrompt.length)} caracteres)...`,
+              }));
+            },
+            digestSignal
+          );
+          if (digestSignal.aborted || isStudioPausedRef.current) return;
           activePrompt = digested.enrichedPrompt;
           longPromptWasDigested = digested.digested;
           addConsoleLog(
             'info',
             `Prompt completo lido integralmente em ${digested.partsRead} parte(s) (${formatDotThousands(digested.totalChars)} caracteres).`
           );
+        } catch (err) {
+          if (isAbortLikeError(err)) return;
         } finally {
           setIsThinking(false);
           setLiveBuild({
@@ -8278,11 +8709,14 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
             { role: 'CONSTRUTORA', keySlot: 2, status: 'idle' },
             { role: 'TESTADORA', keySlot: 4, status: 'idle' },
           ]);
+          const structSignal = beginBuildAbortSignal();
           try {
             const structRes = await runBuilderV2Structure({
               prompt: activePrompt,
               briefingPrompt: pendingBriefingPromptRef.current || contractNow.initialPrompt || '',
+              signal: structSignal,
             });
+            if (structSignal.aborted || isStudioPausedRef.current) return;
             persistContractForProject(
               structRes.contract,
               undefined,
@@ -8312,6 +8746,7 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
               forceSpeak: true,
             });
           } catch (err: unknown) {
+            if (isAbortLikeError(err)) return;
             const errMsg = err instanceof Error ? err.message : String(err || '');
             if (errMsg.includes('CHAVE_NUCLEO_MISSING') && isOwner) {
               setShowSettingsModal(true);
@@ -8375,12 +8810,15 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
             { role: 'CONSTRUTORA', keySlot: 2, status: 'idle' },
             { role: 'TESTADORA', keySlot: 4, status: 'idle' },
           ]);
+          const refSignal = beginBuildAbortSignal();
           try {
             const refined = await runBuilderV2Structure({
               prompt: activePrompt,
               existingContract: contractNow,
               isRefinement: true,
+              signal: refSignal,
             });
+            if (refSignal.aborted || isStudioPausedRef.current) return;
             persistContractForProject(refined.contract);
             setActiveAgentsTelemetry(refined.agentTelemetry || []);
             const propMsg: ChatMessage = {
@@ -8401,7 +8839,8 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
               level: 'medium',
               forceSpeak: true,
             });
-          } catch {
+          } catch (err) {
+            if (isAbortLikeError(err)) return;
             showToast('Não consegui atualizar a estrutura agora; tenta novamente.');
           } finally {
             setIsThinking(false);
@@ -8428,7 +8867,7 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
               await executeBuilderV2Part(contractNow, contractNow.currentPartIndex || 0, {
                 autoContinueAll: agentModeRef.current === 'automatic',
               });
-            } catch {
+            } catch (err) {
               setIsThinking(false);
               setLiveBuild({
                 isBuilding: false,
@@ -8437,6 +8876,7 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
                 steps: [],
                 createdFiles: [],
               });
+              if (isAbortLikeError(err)) return;
               showToast('Falha ao avançar para a próxima parte; tenta novamente.');
             }
             return;
@@ -8457,11 +8897,14 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
           }
 
           setIsThinking(true);
+          const scopeSignal = beginBuildAbortSignal();
           try {
             const scopeRes = await runBuilderV2ScopeCheck({
               prompt: activePrompt,
               contract: contractNow,
+              signal: scopeSignal,
             });
+            if (scopeSignal.aborted || isStudioPausedRef.current) return;
             setActiveAgentsTelemetry(scopeRes.agentTelemetry || []);
 
             if (!scopeRes.sameProject) {
@@ -8513,7 +8956,7 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
             await executeBuilderV2Part(updatedContract, updatedContract.currentPartIndex, {
               userAdjustment: activePrompt,
             });
-          } catch {
+          } catch (err) {
             setIsThinking(false);
             setLiveBuild({
               isBuilding: false,
@@ -8522,6 +8965,7 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
               steps: [],
               createdFiles: [],
             });
+            if (isAbortLikeError(err)) return;
             showToast('A ajustar os motores para processar o pedido.');
           }
           return;
@@ -8550,13 +8994,26 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
           { role: 'DESIGNER', keySlot: 3, status: 'idle' },
           { role: 'TESTADORA', keySlot: 4, status: 'idle' },
         ]);
+        const briefSignal = beginBuildAbortSignal();
+        pausedResumePayloadRef.current = {
+          kind: 'builderV2',
+          prompt: activePrompt,
+          resumeAction: async () => {
+            await handleSendMessageRef.current?.(text, image, attachments, source, {
+              bypassOverwriteCheck: true,
+            });
+          },
+        };
         try {
           const briefRes = await runBuilderV2Briefing({
             prompt: activePrompt,
             history: messagesRef.current,
             activeContract: null,
             hasExistingCode,
+            signal: briefSignal,
           });
+          if (briefSignal.aborted || isStudioPausedRef.current) return;
+          pausedResumePayloadRef.current = null;
           const briefingContract: BuilderProjectContract = {
             projectName: currentProject.name !== 'Novo Projeto' ? currentProject.name : 'Novo Projeto',
             stack: 'nextjs-vite-tsx',
@@ -8594,6 +9051,7 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
             forceSpeak: true,
           });
         } catch (err: unknown) {
+          if (isAbortLikeError(err)) return;
           const errMsg = err instanceof Error ? err.message : String(err || '');
           if (errMsg.includes('CHAVE_NUCLEO_MISSING') && isOwner) {
             setShowSettingsModal(true);
@@ -8894,6 +9352,20 @@ Pedido do utilizador: ${activePrompt}`
           : null;
       let studioStreamedSentences = 0;
 
+      const streamSignal = beginBuildAbortSignal();
+      if (!isPlatformOnly && !isPureChatRequest) {
+        updateCurrentProjectStatus('Em construção');
+        pausedResumePayloadRef.current = {
+          kind: 'stream',
+          prompt: streamPrompt,
+          resumeAction: async () => {
+            await handleSendMessageRef.current?.(text, image, attachments, source, {
+              bypassOverwriteCheck: true,
+            });
+          },
+        };
+      }
+
       try {
         const result = await runSaraStream({
           prompt: streamPrompt,
@@ -8907,6 +9379,7 @@ Pedido do utilizador: ${activePrompt}`
           projectState: activeProjectState,
           screenContext,
           userIdentity,
+          signal: streamSignal,
           callbacks: {
             onSpeakSentence: (sentence) => {
               if (studioSpeechSession && sentence) {
@@ -9178,6 +9651,10 @@ Pedido do utilizador: ${activePrompt}`
           steps: [],
           createdFiles: [],
         });
+        if (isAbortLikeError(err)) {
+          return;
+        }
+        updateCurrentProjectStatus('Pronto');
         // Regra estrita: erros de API NUNCA aparecem no chat como cartões de erro! Tratamento silencioso em 2.º plano.
         console.warn('[Sara Failover Silencioso]:', err?.message || err);
         const gentleSpoken = `Estou a trocar a rota dos motores para continuar ${currentProject.name}${callerVoc}. Podes tentar outra vez ou dar-me um comando de voz agora.`;
@@ -9198,6 +9675,10 @@ Pedido do utilizador: ${activePrompt}`
           level: 'short',
           forceSpeak: true,
         });
+      }
+      if (!isPlatformOnly && !isPureChatRequest) {
+        pausedResumePayloadRef.current = null;
+        updateCurrentProjectStatus('Pronto');
       }
     },
     [
@@ -9227,6 +9708,10 @@ Pedido do utilizador: ${activePrompt}`
       callerShortVoc,
       userIdentity,
       markUserActivity,
+      updateCurrentProjectStatus,
+      beginBuildAbortSignal,
+      isAbortLikeError,
+      handleCreateNewProject,
       handleChangeWorkspaceMode,
       consoleLogs,
       messages,
@@ -9758,12 +10243,11 @@ Pedido do utilizador: ${activePrompt}`
   };
 
   const handlePauseOrResumeMission = () => {
-    setMission((prev) => {
-      const nextPaused = !prev.paused;
-      missionPausedRef.current = nextPaused;
-      showToast(nextPaused ? 'Modo Automático pausado.' : 'Modo Automático retomado!');
-      return { ...prev, paused: nextPaused };
-    });
+    if (mission.active && !mission.paused) {
+      pauseStudioActivity(true);
+    } else if (mission.active && mission.paused) {
+      void resumeStudioActivity();
+    }
   };
 
   if (liveShareId) {
@@ -10078,6 +10562,10 @@ Pedido do utilizador: ${activePrompt}`
             onScopeDriftPauseAndNew={(pending) => void handleScopeDriftPauseAndNew(pending)}
             onScopeDriftSameProject={(pending) => void handleScopeDriftSameProject(pending)}
             onDownloadProjectZip={() => void handleDownloadZip()}
+            isStudioPaused={isStudioPaused}
+            onPauseStudio={() => pauseStudioActivity(true)}
+            onResumeStudio={() => void resumeStudioActivity()}
+            pendingOverwriteChoice={pendingOverwriteChoice}
           />
         </div>
 
@@ -10113,6 +10601,8 @@ Pedido do utilizador: ${activePrompt}`
             generatedDocument={previewGeneratedDocument}
             onCloseGeneratedDocument={() => setPreviewGeneratedDocument(null)}
             onOpenStorageList={() => setShowStorageDocsDrawer(true)}
+            documentVersions={currentProject.documentVersions || []}
+            onSelectDocumentVersion={(bp) => void openPanel(bp)}
             onSelectGeneratedImageStyle={(msgId, prompt, style) => {
               void runBuilderImageGeneration(prompt, {
                 targetMessageId: msgId,

@@ -73,15 +73,59 @@ export interface GeneratedExportArtifact {
   generatedImages: Array<{ caption: string; dataUrl: string }>;
 }
 
+function sanitizeDocText(raw: string | undefined | null): string {
+  const s = String(raw || '');
+  if (!s) return '';
+  return s
+    .replace(/\best[uú]dio\s+sara\b/gi, 'Documento Técnico')
+    .replace(/\bsara\s+v\d+(?:\.\d+)?\b/gi, 'Edição Técnica')
+    .replace(/\b(?:conforme\s+a\s+|segundo\s+a\s+|pela\s+|da\s+|com\s+a\s+|para\s+a\s+|a\s+)?sara\b(?:\s+(?:explica|diz|mostra|responde|ensina|criou|gerou|apresenta|fala))?[,:\s-]*/gi, ' ')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\s+([,.;:!?])/g, '$1')
+    .trim();
+}
+
+/**
+ * Converte caracteres Unicode fora do charset WinAnsi (usado pelas fontes padrão do jsPDF)
+ * para equivalentes ASCII/Latin-1 seguros, evitando corrupção como "ΔT ≤" -> "'T' d".
+ */
+export function normalizePdfWinAnsiText(raw: string | undefined | null): string {
+  return sanitizeDocText(raw)
+    .replace(/\u2264/g, '<=')
+    .replace(/\u2265/g, '>=')
+    .replace(/\u2260/g, '!=')
+    .replace(/\u2248/g, '~=')
+    .replace(/\u0394/g, 'Delta ')
+    .replace(/\u03A9/g, 'ohm')
+    .replace(/\u03A6/g, 'Phi')
+    .replace(/\u03B7/g, 'eta')
+    .replace(/\u03B5/g, 'epsilon')
+    .replace(/\u03BC/g, 'u')
+    .replace(/\u2192/g, '->')
+    .replace(/\u2190/g, '<-')
+    .replace(/\u2194/g, '<->')
+    .replace(/[\u2014\u2013]/g, '-')
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/\u2026/g, '...')
+    .replace(/\u2713|\u2714/g, '[OK]')
+    .replace(/\u2022/g, '-')
+    .replace(/\u207B/g, '-')
+    .replace(/\u207A/g, '+')
+    .replace(/\u00B2/g, '^2')
+    .replace(/\u00B3/g, '^3')
+    .replace(/[^\x09\x0A\x0D\x20-\x7E\xA0-\xFF]/g, '');
+}
+
 function sanitizeFileSlug(rawTitle: string): string {
   return (
-    String(rawTitle || 'documento-sara')
+    sanitizeDocText(rawTitle || 'documento-tecnico')
       .toLowerCase()
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '')
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '')
-      .slice(0, 60) || 'documento-sara'
+      .slice(0, 60) || 'documento-tecnico'
   );
 }
 
@@ -583,12 +627,20 @@ interface PdfLayoutCalibration {
   targetPages?: number;
 }
 
+interface PdfLayoutDiagnostics {
+  passed: boolean;
+  issues: string[];
+  minObservedBodyY: number;
+  maxObservedBodyY: number;
+  pageCount: number;
+}
+
 function renderPdfSinglePass(
   blueprint: AdaptiveDocumentBlueprint,
   compactMode: boolean,
   diagramPngMap?: Map<DocumentDiagramSpec, string>,
   cal?: PdfLayoutCalibration
-): { doc: jsPDF; generatedImages: Array<{ caption: string; dataUrl: string }> } {
+): { doc: jsPDF; generatedImages: Array<{ caption: string; dataUrl: string }>; diagnostics: PdfLayoutDiagnostics } {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageW = 210;
   const pageH = 297;
@@ -599,8 +651,11 @@ function renderPdfSinglePass(
       : compactMode
       ? 18
       : Math.round((typo?.marginCm || 2.5) * 10);
-  const margin = Math.max(12, Math.min(35, baseMarginMm));
+  const margin = Math.max(14, Math.min(35, baseMarginMm));
   const contentW = pageW - margin * 2;
+  // Garante zona segura: cabeçalho termina em y=16.5 e rodapé começa em pageH-16
+  const bodyTopY = Math.max(margin, 24);
+  const bodyBottomLimit = pageH - Math.max(margin, 22);
 
   const fontName = mapJsPdfFont(typo?.fontFamily || 'times');
   const bodySizePt =
@@ -634,47 +689,66 @@ function renderPdfSinglePass(
   const textRgb = hexToRgb(p.text);
   const mutedRgb = hexToRgb(p.mutedText);
 
+  const safeDocTitle = normalizePdfWinAnsiText(blueprint.title) || 'Documento Tecnico';
+  const safeDocSubtitle = normalizePdfWinAnsiText(blueprint.subtitle || '');
+  const safeAuthor = normalizePdfWinAnsiText(blueprint.authorOrOrg) || 'Documento Tecnico';
+  const safeDateLabel = normalizePdfWinAnsiText(blueprint.dateLabel);
+  const safeThinking = normalizePdfWinAnsiText(blueprint.thinkingSummary);
+
   const generatedImages: Array<{ caption: string; dataUrl: string }> = [];
   const tocEntries: Array<{ title: string; page: number }> = [];
   const headerFooterDrawnPages = new Set<number>();
+  const layoutIssues: string[] = [];
+  let minObservedBodyY = 999;
+  let maxObservedBodyY = 0;
   let figureSeq = 0;
-  let y = margin;
+  let y = bodyTopY;
+
+  const trackBodySpan = (startY: number, endY: number) => {
+    if (startY < minObservedBodyY) minObservedBodyY = startY;
+    if (endY > maxObservedBodyY) maxObservedBodyY = endY;
+    if (startY < 21.5) {
+      layoutIssues.push(`Possível colisão com cabeçalho na pág. ${doc.getNumberOfPages()} (y=${startY.toFixed(1)})`);
+    }
+    if (endY > pageH - 18) {
+      layoutIssues.push(`Possível invasão do rodapé na pág. ${doc.getNumberOfPages()} (y=${endY.toFixed(1)})`);
+    }
+  };
 
   const drawPageHeaderFooterOnce = (pageNum: number, isCoverPage = false) => {
     if (isCoverPage || headerFooterDrawnPages.has(pageNum)) return;
     headerFooterDrawnPages.add(pageNum);
 
-    // Cabeçalho discreto (10pt) acima da margem de 2.5cm
     doc.setFillColor(...primaryRgb);
     doc.rect(0, 0, pageW, 2.5, 'F');
     doc.setFont(fontName, 'bold');
-    doc.setFontSize(noteSizePt);
+    doc.setFontSize(Math.min(9.5, noteSizePt));
     doc.setTextColor(...mutedRgb);
-    doc.text(blueprint.title.slice(0, 56), margin, 14);
+    const headerTitle = safeDocTitle.length > 56 ? `${safeDocTitle.slice(0, 53)}...` : safeDocTitle;
+    doc.text(headerTitle, margin, 13.5);
     doc.setFont(fontName, 'normal');
-    doc.text(blueprint.dateLabel, pageW - margin, 14, { align: 'right' });
+    doc.text(safeDateLabel, pageW - margin, 13.5, { align: 'right' });
     doc.setDrawColor(203, 213, 225);
     doc.setLineWidth(0.25);
     doc.line(margin, 16.5, pageW - margin, 16.5);
 
-    // Rodapé limpo (10pt) com autor e número único da página
     doc.setDrawColor(226, 232, 240);
     doc.line(margin, pageH - 16, pageW - margin, pageH - 16);
     doc.setFont(fontName, 'normal');
-    doc.setFontSize(noteSizePt);
+    doc.setFontSize(Math.min(9.5, noteSizePt));
     doc.setTextColor(...mutedRgb);
-    doc.text(`${blueprint.authorOrOrg || 'Estúdio SARA'} · ${blueprint.dateLabel}`, margin, pageH - 10.5);
-    doc.text(`Página ${pageNum}`, pageW - margin, pageH - 10.5, { align: 'right' });
+    doc.text(`${safeAuthor} - ${safeDateLabel}`, margin, pageH - 10.5);
+    doc.text(`Pagina ${pageNum}`, pageW - margin, pageH - 10.5, { align: 'right' });
   };
 
   const addNewBodyPage = () => {
     doc.addPage();
-    y = margin + 2;
+    y = bodyTopY;
     drawPageHeaderFooterOnce(doc.getNumberOfPages(), false);
   };
 
   const ensureSpace = (neededMm: number) => {
-    if (y + neededMm > pageH - margin) {
+    if (y + neededMm > bodyBottomLimit) {
       addNewBodyPage();
     }
   };
@@ -691,34 +765,34 @@ function renderPdfSinglePass(
       doc.setFont(fontName, 'bold');
       doc.setFontSize(10);
       doc.setTextColor(...primaryRgb);
-      doc.text((blueprint.editorialStyle || 'PROFISSIONAL').replace(/_/g, ' ').toUpperCase(), 72, 46);
+      doc.text(normalizePdfWinAnsiText((blueprint.editorialStyle || 'PROFISSIONAL').replace(/_/g, ' ').toUpperCase()), 72, 46);
 
-      doc.setFontSize(26);
+      doc.setFontSize(25);
       doc.setTextColor(...secondaryRgb);
-      const tLines = doc.splitTextToSize(blueprint.title, pageW - 92);
+      const tLines = doc.splitTextToSize(safeDocTitle, pageW - 92);
       doc.text(tLines, 72, 64);
 
-      if (blueprint.subtitle) {
+      if (safeDocSubtitle) {
         doc.setFont(fontName, 'normal');
         doc.setFontSize(13);
         doc.setTextColor(...mutedRgb);
-        const sLines = doc.splitTextToSize(blueprint.subtitle, pageW - 92);
-        doc.text(sLines, 72, 68 + tLines.length * 11);
+        const sLines = doc.splitTextToSize(safeDocSubtitle, pageW - 92);
+        doc.text(sLines, 72, Math.min(148, 68 + tLines.length * 10.5));
       }
 
       doc.setFillColor(...surfaceRgb);
-      doc.roundedRect(72, 160, pageW - 92, 42, 3, 3, 'F');
+      doc.roundedRect(72, 166, pageW - 92, 42, 3, 3, 'F');
       doc.setFont(fontName, 'italic');
-      doc.setFontSize(11);
+      doc.setFontSize(10.5);
       doc.setTextColor(...textRgb);
-      doc.text(doc.splitTextToSize(blueprint.thinkingSummary, pageW - 104), 78, 174);
+      doc.text(doc.splitTextToSize(safeThinking, pageW - 104), 78, 178);
 
       doc.setFont(fontName, 'bold');
       doc.setFontSize(11);
       doc.setTextColor(...secondaryRgb);
-      doc.text(`Autor: ${blueprint.authorOrOrg || 'Estúdio SARA'}`, 72, pageH - 42);
+      doc.text(`Autor: ${safeAuthor}`, 72, pageH - 42);
       doc.setFont(fontName, 'normal');
-      doc.text(`Data: ${blueprint.dateLabel}`, 72, pageH - 34);
+      doc.text(`Data: ${safeDateLabel}`, 72, pageH - 34);
     } else if (coverVar === 'centered_formal') {
       doc.setDrawColor(...primaryRgb);
       doc.setLineWidth(1.2);
@@ -730,25 +804,25 @@ function renderPdfSinglePass(
       doc.setFont(fontName, 'bold');
       doc.setFontSize(11);
       doc.setTextColor(...primaryRgb);
-      doc.text((blueprint.authorOrOrg || 'ESTÚDIO SARA').toUpperCase(), pageW / 2, 48, { align: 'center' });
+      doc.text(safeAuthor.toUpperCase(), pageW / 2, 48, { align: 'center' });
 
-      doc.setFontSize(26);
+      doc.setFontSize(25);
       doc.setTextColor(...secondaryRgb);
-      const tLines = doc.splitTextToSize(blueprint.title, contentW - 10);
+      const tLines = doc.splitTextToSize(safeDocTitle, contentW - 10);
       doc.text(tLines, pageW / 2, 108, { align: 'center' });
 
-      if (blueprint.subtitle) {
+      if (safeDocSubtitle) {
         doc.setFont(fontName, 'italic');
         doc.setFontSize(13);
         doc.setTextColor(...mutedRgb);
-        const sLines = doc.splitTextToSize(blueprint.subtitle, contentW - 16);
-        doc.text(sLines, pageW / 2, 118 + tLines.length * 11, { align: 'center' });
+        const sLines = doc.splitTextToSize(safeDocSubtitle, contentW - 16);
+        doc.text(sLines, pageW / 2, 118 + tLines.length * 10.5, { align: 'center' });
       }
 
       doc.setFont(fontName, 'normal');
       doc.setFontSize(12);
       doc.setTextColor(...textRgb);
-      doc.text(`Emitido em ${blueprint.dateLabel}`, pageW / 2, pageH - 40, { align: 'center' });
+      doc.text(`Emitido em ${safeDateLabel}`, pageW / 2, pageH - 40, { align: 'center' });
     } else if (coverVar === 'full_dark_accent') {
       doc.setFillColor(...secondaryRgb);
       doc.rect(0, 0, pageW, pageH, 'F');
@@ -758,22 +832,22 @@ function renderPdfSinglePass(
       doc.rect(margin, 56, 34, 2.5, 'F');
 
       doc.setFont(fontName, 'bold');
-      doc.setFontSize(28);
+      doc.setFontSize(27);
       doc.setTextColor(255, 255, 255);
-      const tLines = doc.splitTextToSize(blueprint.title, contentW);
+      const tLines = doc.splitTextToSize(safeDocTitle, contentW);
       doc.text(tLines, margin, 78);
 
-      if (blueprint.subtitle) {
+      if (safeDocSubtitle) {
         doc.setFont(fontName, 'normal');
         doc.setFontSize(14);
         doc.setTextColor(226, 232, 240);
-        doc.text(doc.splitTextToSize(blueprint.subtitle, contentW), margin, 86 + tLines.length * 12);
+        doc.text(doc.splitTextToSize(safeDocSubtitle, contentW), margin, 88 + tLines.length * 11.5);
       }
 
       doc.setFont(fontName, 'normal');
       doc.setFontSize(11);
       doc.setTextColor(203, 213, 225);
-      doc.text(`${blueprint.authorOrOrg || 'Estúdio SARA'} · ${blueprint.dateLabel}`, margin, pageH - 34);
+      doc.text(`${safeAuthor} - ${safeDateLabel}`, margin, pageH - 34);
     } else {
       // band_top
       doc.setFillColor(...primaryRgb);
@@ -784,17 +858,17 @@ function renderPdfSinglePass(
       doc.setTextColor(255, 255, 255);
       doc.setFont(fontName, 'bold');
       doc.setFontSize(10);
-      doc.text(blueprint.themeCategory.replace(/_/g, ' ').toUpperCase(), margin, 28);
+      doc.text(normalizePdfWinAnsiText(blueprint.themeCategory.replace(/_/g, ' ').toUpperCase()), margin, 28);
 
-      doc.setFontSize(25);
-      const titleLines = doc.splitTextToSize(blueprint.title, contentW);
-      doc.text(titleLines, margin, 46);
+      doc.setFontSize(24);
+      const titleLines = doc.splitTextToSize(safeDocTitle, contentW);
+      doc.text(titleLines, margin, 44);
 
-      if (blueprint.subtitle) {
+      if (safeDocSubtitle) {
         doc.setFont(fontName, 'normal');
-        doc.setFontSize(13);
-        const subLines = doc.splitTextToSize(blueprint.subtitle, contentW);
-        doc.text(subLines, margin, 50 + titleLines.length * 10);
+        doc.setFontSize(12.5);
+        const subLines = doc.splitTextToSize(safeDocSubtitle, contentW);
+        doc.text(subLines, margin, Math.min(86, 48 + titleLines.length * 9.5));
       }
 
       doc.setFillColor(...surfaceRgb);
@@ -804,17 +878,17 @@ function renderPdfSinglePass(
       doc.setFontSize(12);
       doc.text('Enquadramento Editorial', margin + 8, 138);
       doc.setFont(fontName, 'normal');
-      doc.setFontSize(11);
+      doc.setFontSize(10.5);
       doc.setTextColor(...mutedRgb);
-      doc.text(doc.splitTextToSize(blueprint.thinkingSummary, contentW - 16), margin + 8, 148);
+      doc.text(doc.splitTextToSize(safeThinking, contentW - 16), margin + 8, 148);
 
       doc.setTextColor(...textRgb);
       doc.setFont(fontName, 'bold');
       doc.setFontSize(12);
-      doc.text(`Autor: ${blueprint.authorOrOrg || 'Estúdio SARA'}`, margin, pageH - 40);
+      doc.text(`Autor: ${safeAuthor}`, margin, pageH - 40);
       doc.setFont(fontName, 'normal');
       doc.setTextColor(...mutedRgb);
-      doc.text(`Data: ${blueprint.dateLabel}`, margin, pageH - 32);
+      doc.text(`Data: ${safeDateLabel}`, margin, pageH - 32);
     }
 
     headerFooterDrawnPages.add(1);
@@ -825,15 +899,15 @@ function renderPdfSinglePass(
     doc.setFont(fontName, 'bold');
     doc.setFontSize(Math.min(20, titleSizePt + 4));
     doc.setTextColor(...secondaryRgb);
-    const hLines = doc.splitTextToSize(blueprint.title, contentW);
+    const hLines = doc.splitTextToSize(safeDocTitle, contentW);
     doc.text(hLines, margin, y + 4);
     y += hLines.length * 7 + 4;
 
-    if (blueprint.subtitle) {
+    if (safeDocSubtitle) {
       doc.setFont(fontName, 'normal');
       doc.setFontSize(noteSizePt);
       doc.setTextColor(...mutedRgb);
-      const sLines = doc.splitTextToSize(blueprint.subtitle, contentW);
+      const sLines = doc.splitTextToSize(safeDocSubtitle, contentW);
       doc.text(sLines, margin, y);
       y += sLines.length * 4.8 + 3;
     }
@@ -847,11 +921,17 @@ function renderPdfSinglePass(
 
   let tocPlaceholderPage = -1;
   let inlineTocAnchorY = -1;
+  let inlineTocReservedH = 44;
   if (blueprint.includeToc && !compactMode) {
     if (cal?.inlineToc) {
       tocPlaceholderPage = doc.getNumberOfPages();
       inlineTocAnchorY = y;
-      y += 42;
+      const estimatedHeadingCount = Math.max(
+        4,
+        (blueprint.blocks || []).filter((b) => b.type === 'heading' && b.title).length + 1
+      );
+      inlineTocReservedH = Math.min(62, 16 + Math.ceil(Math.min(10, estimatedHeadingCount) / 2) * 6.2);
+      y += inlineTocReservedH + 5;
     } else {
       tocPlaceholderPage = doc.getNumberOfPages();
       addNewBodyPage();
@@ -859,23 +939,23 @@ function renderPdfSinglePass(
   }
 
   const drawWrappedParagraph = (rawText: string, extraAfterMm = 4.5) => {
-    const paragraphs = String(rawText || '').split(/\n+/).filter(Boolean);
+    const paragraphs = normalizePdfWinAnsiText(rawText).split(/\n+/).filter(Boolean);
     for (const para of paragraphs) {
       doc.setFont(fontName, 'normal');
       doc.setFontSize(bodySizePt);
       doc.setTextColor(...textRgb);
       const lines: string[] = doc.splitTextToSize(para, contentW);
 
-      // Dividir em blocos que cabem na página atual para nunca cortar texto no fundo da folha
       let idx = 0;
       while (idx < lines.length) {
-        const availMm = pageH - margin - y;
+        const availMm = bodyBottomLimit - y;
         const maxLinesHere = Math.floor(availMm / bodyLineMm);
         if (maxLinesHere < 2) {
           addNewBodyPage();
           continue;
         }
         const chunk = lines.slice(idx, idx + maxLinesHere);
+        const startY = y;
         const chunkText = chunk.join(' ');
         if (bodyAlign === 'justify' && chunk.length > 1) {
           doc.text(chunkText, margin, y, { align: 'justify', maxWidth: contentW });
@@ -885,6 +965,7 @@ function renderPdfSinglePass(
           });
         }
         y += chunk.length * bodyLineMm;
+        trackBodySpan(startY, y);
         idx += chunk.length;
       }
       y += extraAfterMm;
@@ -899,20 +980,25 @@ function renderPdfSinglePass(
 
     if (blk.type === 'heading' || blk.type === 'subheading') {
       const isMain = blk.type === 'heading';
-      const titleText = blk.title || blk.text || '';
-      const hSize = isMain ? titleSizePt : Math.max(13, titleSizePt - 2);
+      const titleText = normalizePdfWinAnsiText(blk.title || blk.text || '');
+      const hSize = isMain ? titleSizePt : Math.max(12.5, titleSizePt - 2);
       doc.setFont(fontName, 'bold');
       doc.setFontSize(hSize);
       const lines = doc.splitTextToSize(titleText, contentW);
-      // KeepTogether: garante título + pelo menos 3 linhas do parágrafo seguinte juntos
-      ensureSpace(lines.length * (hSize * ptToMm * 1.3) + 20);
+      const headH = lines.length * (hSize * ptToMm * 1.28);
+      ensureSpace(headH + 18);
 
       if (isMain && titleText) {
-        tocEntries.push({ title: titleText, page: doc.getNumberOfPages() });
+        const normKey = titleText.toLowerCase();
+        if (!tocEntries.some((t) => t.title.toLowerCase() === normKey)) {
+          tocEntries.push({ title: titleText, page: doc.getNumberOfPages() });
+        }
       }
+      const startY = y;
       doc.setTextColor(...(isMain ? primaryRgb : secondaryRgb));
       doc.text(lines, margin, y);
-      y += lines.length * (hSize * ptToMm * 1.3) + 3;
+      y += headH + 3;
+      trackBodySpan(startY, y);
 
       if (blk.title && blk.text) {
         drawWrappedParagraph(blk.text, 4);
@@ -922,12 +1008,16 @@ function renderPdfSinglePass(
 
     if (blk.type === 'paragraph') {
       if (blk.title) {
-        ensureSpace(16);
+        const pTitle = normalizePdfWinAnsiText(blk.title);
+        const tLines = doc.splitTextToSize(pTitle, contentW);
+        ensureSpace(tLines.length * bodyLineMm + 12);
+        const startY = y;
         doc.setFont(fontName, 'bold');
         doc.setFontSize(bodySizePt);
         doc.setTextColor(...secondaryRgb);
-        doc.text(blk.title, margin, y);
-        y += bodyLineMm;
+        doc.text(tLines, margin, y);
+        y += tLines.length * bodyLineMm;
+        trackBodySpan(startY, y);
       }
       if (blk.text) {
         drawWrappedParagraph(blk.text, compactMode ? 3 : 4.5);
@@ -937,35 +1027,42 @@ function renderPdfSinglePass(
 
     if (blk.type === 'bullets' || blk.type === 'numbered_list') {
       if (blk.title) {
+        const bTitle = normalizePdfWinAnsiText(blk.title);
         ensureSpace(16);
+        const startY = y;
         doc.setFont(fontName, 'bold');
         doc.setFontSize(bodySizePt);
         doc.setTextColor(...primaryRgb);
-        doc.text(blk.title, margin, y);
+        doc.text(doc.splitTextToSize(bTitle, contentW), margin, y);
         y += bodyLineMm;
+        trackBodySpan(startY, y);
       }
       const items = blk.items || [];
       items.forEach((item, idx) => {
-        const prefix = blk.type === 'numbered_list' ? `${idx + 1}. ` : '• ';
+        const prefix = blk.type === 'numbered_list' ? `${idx + 1}. ` : '- ';
+        const normItem = normalizePdfWinAnsiText(item);
         doc.setFont(fontName, 'normal');
         doc.setFontSize(bodySizePt);
         doc.setTextColor(...textRgb);
-        const lines = doc.splitTextToSize(`${prefix}${item}`, contentW - 5);
+        const lines = doc.splitTextToSize(`${prefix}${normItem}`, contentW - 5);
         ensureSpace(lines.length * bodyLineMm + 2);
+        const startY = y;
         doc.text(lines, margin + 4, y);
         y += lines.length * bodyLineMm + 1.5;
+        trackBodySpan(startY, y);
       });
       y += 3;
       return;
     }
 
     if (blk.type === 'callout') {
-      const msg = `${blk.title ? `${blk.title}: ` : ''}${blk.text || ''}`;
+      const msg = normalizePdfWinAnsiText(`${blk.title ? `${blk.title}: ` : ''}${blk.text || ''}`);
       doc.setFont(fontName, 'normal');
       doc.setFontSize(bodySizePt - 0.5);
       const lines = doc.splitTextToSize(msg, contentW - 14);
       const boxH = lines.length * bodyLineMm + 10;
       ensureSpace(boxH + 4);
+      const startY = y;
       doc.setFillColor(...surfaceRgb);
       doc.roundedRect(margin, y, contentW, boxH, 2.5, 2.5, 'F');
       doc.setFillColor(...accentRgb);
@@ -973,6 +1070,7 @@ function renderPdfSinglePass(
       doc.setTextColor(...textRgb);
       doc.text(lines, margin + 7, y + 7);
       y += boxH + 5;
+      trackBodySpan(startY, y - 5);
       return;
     }
 
@@ -984,9 +1082,10 @@ function renderPdfSinglePass(
         doc.setFont(fontName, 'bold');
         doc.setFontSize(bodySizePt);
         doc.setTextColor(...secondaryRgb);
-        doc.text(blk.title, margin, y);
+        doc.text(normalizePdfWinAnsiText(blk.title), margin, y);
         y += 6;
       }
+      const startY = y;
       const gap = 4;
       const cardW = (contentW - gap * (kpis.length - 1)) / kpis.length;
       kpis.forEach((k, idx) => {
@@ -996,87 +1095,111 @@ function renderPdfSinglePass(
         doc.setFont(fontName, 'normal');
         doc.setFontSize(noteSizePt - 1);
         doc.setTextColor(...mutedRgb);
-        doc.text(String(k.label).slice(0, 22), cx + 3.5, y + 6);
+        doc.text(doc.splitTextToSize(normalizePdfWinAnsiText(k.label), cardW - 6).slice(0, 1), cx + 3.5, y + 6);
         doc.setFont(fontName, 'bold');
         doc.setFontSize(13);
         doc.setTextColor(...primaryRgb);
-        doc.text(String(k.value).slice(0, 16), cx + 3.5, y + 14.5);
+        doc.text(normalizePdfWinAnsiText(String(k.value)).slice(0, 16), cx + 3.5, y + 14.5);
         if (k.note) {
           doc.setFont(fontName, 'normal');
           doc.setFontSize(noteSizePt - 1.5);
           doc.setTextColor(...mutedRgb);
-          doc.text(String(k.note).slice(0, 22), cx + 3.5, y + 20.5);
+          doc.text(doc.splitTextToSize(normalizePdfWinAnsiText(k.note), cardW - 6).slice(0, 1), cx + 3.5, y + 20.5);
         }
       });
       y += cardH + 6;
+      trackBodySpan(startY, y - 6);
       return;
     }
 
     if (blk.type === 'table' && blk.table && blk.table.columns?.length > 0) {
       const tbl = blk.table;
-      const cols = tbl.columns.slice(0, 6);
+      const cols = tbl.columns.slice(0, 6).map((c) => normalizePdfWinAnsiText(String(c)));
       const colW = contentW / cols.length;
+      const tblFontPt = Math.max(8, noteSizePt - 0.5);
+      const cellLineMm = 4.2;
+
+      doc.setFont(fontName, 'bold');
+      doc.setFontSize(tblFontPt);
+      const wrappedHeaderCols = cols.map((c) => doc.splitTextToSize(c, colW - 5));
+      const maxHeaderLines = Math.max(1, ...wrappedHeaderCols.map((arr) => arr.length));
+      const headerH = Math.max(9, maxHeaderLines * cellLineMm + 3.5);
 
       const drawTableHeader = () => {
+        const startY = y;
         doc.setFillColor(...primaryRgb);
-        doc.rect(margin, y, contentW, 9, 'F');
+        doc.rect(margin, y, contentW, headerH, 'F');
         doc.setFont(fontName, 'bold');
-        doc.setFontSize(noteSizePt);
+        doc.setFontSize(tblFontPt);
         doc.setTextColor(255, 255, 255);
-        cols.forEach((c, idx) => {
-          doc.text(String(c).slice(0, 24), margin + idx * colW + 2.5, y + 6);
+        wrappedHeaderCols.forEach((hLines, idx) => {
+          doc.text(hLines, margin + idx * colW + 2.5, y + 5);
         });
-        y += 9;
+        y += headerH;
+        trackBodySpan(startY, y);
       };
 
-      ensureSpace(26);
+      ensureSpace(headerH + 18);
       if (blk.title || tbl.title) {
+        const tTitle = normalizePdfWinAnsiText(blk.title || tbl.title || 'Tabela');
+        const ttLines = doc.splitTextToSize(tTitle, contentW);
+        const startY = y;
         doc.setFont(fontName, 'bold');
         doc.setFontSize(bodySizePt);
         doc.setTextColor(...primaryRgb);
-        doc.text(blk.title || tbl.title || 'Tabela', margin, y);
-        y += 6;
+        doc.text(ttLines, margin, y);
+        y += ttLines.length * (bodySizePt * ptToMm * 1.25) + 2;
+        trackBodySpan(startY, y);
       }
       drawTableHeader();
 
       const rows = (tbl.rows || []).slice(0, 28);
       rows.forEach((row, rIdx) => {
         doc.setFont(fontName, 'normal');
-        doc.setFontSize(noteSizePt);
+        doc.setFontSize(tblFontPt);
         const wrappedCells = cols.map((_, cIdx) =>
-          doc.splitTextToSize(String(row?.[cIdx] ?? ''), colW - 4.5)
+          doc.splitTextToSize(normalizePdfWinAnsiText(String(row?.[cIdx] ?? '')), colW - 5)
         );
         const maxLines = Math.max(1, ...wrappedCells.map((arr) => arr.length));
-        const rowH = Math.max(8, maxLines * 4.6 + 3.5);
+        const rowH = Math.max(8, maxLines * cellLineMm + 3.5);
 
-        if (y + rowH > pageH - margin) {
+        if (y + rowH > bodyBottomLimit) {
           addNewBodyPage();
           drawTableHeader();
         }
+        const startY = y;
         if (rIdx % 2 === 1) {
           doc.setFillColor(...surfaceRgb);
           doc.rect(margin, y, contentW, rowH, 'F');
         }
         doc.setTextColor(...textRgb);
         wrappedCells.forEach((cellLines, cIdx) => {
-          doc.text(cellLines, margin + cIdx * colW + 2.5, y + 5);
+          doc.text(cellLines, margin + cIdx * colW + 2.5, y + 4.8);
         });
         doc.setDrawColor(203, 213, 225);
         doc.line(margin, y + rowH, pageW - margin, y + rowH);
         y += rowH;
+        trackBodySpan(startY, y);
       });
 
       if (tbl.summaryRow && tbl.summaryRow.length > 0) {
-        ensureSpace(9);
-        doc.setFillColor(...surfaceRgb);
-        doc.rect(margin, y, contentW, 8.5, 'F');
         doc.setFont(fontName, 'bold');
-        doc.setFontSize(noteSizePt);
+        doc.setFontSize(tblFontPt);
+        const wrappedSummary = cols.map((_, cIdx) =>
+          doc.splitTextToSize(normalizePdfWinAnsiText(String(tbl.summaryRow?.[cIdx] ?? '')), colW - 5)
+        );
+        const maxSumLines = Math.max(1, ...wrappedSummary.map((arr) => arr.length));
+        const sumH = Math.max(8.5, maxSumLines * cellLineMm + 3.5);
+        ensureSpace(sumH + 2);
+        const startY = y;
+        doc.setFillColor(...surfaceRgb);
+        doc.rect(margin, y, contentW, sumH, 'F');
         doc.setTextColor(...secondaryRgb);
-        cols.forEach((_, cIdx) => {
-          doc.text(String(tbl.summaryRow?.[cIdx] ?? '').slice(0, 24), margin + cIdx * colW + 2.5, y + 5.5);
+        wrappedSummary.forEach((cellLines, cIdx) => {
+          doc.text(cellLines, margin + cIdx * colW + 2.5, y + 5);
         });
-        y += 8.5;
+        y += sumH;
+        trackBodySpan(startY, y);
       }
       y += 6;
       return;
@@ -1089,54 +1212,78 @@ function renderPdfSinglePass(
           : blk.type === 'diagram' && blk.diagram
           ? diagramPngMap?.get(blk.diagram) || renderDiagramToPngDataUrl(blk.diagram, p)
           : renderVisualBannerPngDataUrl(
-              blk.title || blueprint.title,
-              blk.text || blueprint.subtitle || '',
+              sanitizeDocText(blk.title || blueprint.title),
+              sanitizeDocText(blk.text || blueprint.subtitle || ''),
               p,
               blueprint.themeCategory
             );
 
       if (png) {
         figureSeq += 1;
-        const rawCap =
+        const rawCap = normalizePdfWinAnsiText(
           blk.caption ||
-          blk.diagram?.caption ||
-          `Figura ${figureSeq} - ${blk.chart?.title || blk.diagram?.title || blk.title || 'Ilustração Técnica'}`;
+            blk.diagram?.caption ||
+            `Figura ${figureSeq} - ${blk.chart?.title || blk.diagram?.title || blk.title || 'Ilustracao Tecnica'}`
+        );
         const finalCap = /^figura\s+\d+/i.test(rawCap) ? rawCap : `Figura ${figureSeq} - ${rawCap}`;
         generatedImages.push({ caption: finalCap, dataUrl: png });
 
-        const imgW = contentW;
-        const imgH =
+        // Preserva proporção exata (diagrama 1280:724, gráfico 960:480, banner 920:420) e garante margem lateral confortável
+        const naturalAspect =
+          blk.type === 'diagram'
+            ? 724 / 1280
+            : blk.type === 'chart'
+            ? 480 / 960
+            : 420 / 920;
+        const targetMaxH =
           blk.type === 'visual_banner'
-            ? cal?.bannerH ?? 48
+            ? cal?.bannerH ?? 54
             : blk.type === 'diagram'
-            ? cal?.diagH ?? 88
-            : cal?.chartH ?? 74;
-        ensureSpace(imgH + 16);
-        doc.addImage(png, 'PNG', margin, y, imgW, imgH);
-        y += imgH + 5;
+            ? cal?.diagH ?? 84
+            : cal?.chartH ?? 70;
+        const paddedMaxW = Math.max(96, contentW - 10);
+        const imgW = Math.min(paddedMaxW, targetMaxH / naturalAspect);
+        const imgH = imgW * naturalAspect;
+        const imgX = margin + (contentW - imgW) / 2;
+
         doc.setFont(fontName, 'italic');
         doc.setFontSize(noteSizePt);
+        const capLines = doc.splitTextToSize(finalCap, contentW - 4);
+        const capH = capLines.length * 4.2 + 4;
+
+        ensureSpace(imgH + capH + 6);
+        const startY = y;
+        doc.addImage(png, 'PNG', imgX, y, imgW, imgH);
+        y += imgH + 4;
         doc.setTextColor(...mutedRgb);
-        doc.text(finalCap.slice(0, 88), pageW / 2, y, { align: 'center' });
-        y += 8;
+        doc.text(capLines, pageW / 2, y, { align: 'center' });
+        y += capLines.length * 4.2 + 5;
+        trackBodySpan(startY, y - 5);
       }
       return;
     }
 
     if (blk.type === 'two_column' && (blk.leftColumn || blk.rightColumn)) {
-      const leftItems = blk.leftColumn?.items || [];
-      const rightItems = blk.rightColumn?.items || [];
-      const maxLen = Math.max(leftItems.length, rightItems.length, 1);
-      const boxH = 16 + maxLen * 6.5;
+      const leftItems = (blk.leftColumn?.items || []).map((it) => normalizePdfWinAnsiText(it));
+      const rightItems = (blk.rightColumn?.items || []).map((it) => normalizePdfWinAnsiText(it));
+      const halfW = (contentW - 6) / 2;
+      doc.setFont(fontName, 'normal');
+      doc.setFontSize(noteSizePt);
+      const leftWrapped = leftItems.map((it) => doc.splitTextToSize(`- ${it}`, halfW - 8));
+      const rightWrapped = rightItems.map((it) => doc.splitTextToSize(`- ${it}`, halfW - 8));
+      const leftH = leftWrapped.reduce((acc, lines) => acc + lines.length * 4.5 + 1.5, 14);
+      const rightH = rightWrapped.reduce((acc, lines) => acc + lines.length * 4.5 + 1.5, 14);
+      const boxH = Math.max(leftH, rightH) + 3;
+
       ensureSpace(boxH + 10);
       if (blk.title) {
         doc.setFont(fontName, 'bold');
         doc.setFontSize(bodySizePt);
         doc.setTextColor(...primaryRgb);
-        doc.text(blk.title, margin, y);
+        doc.text(normalizePdfWinAnsiText(blk.title), margin, y);
         y += 6.5;
       }
-      const halfW = (contentW - 6) / 2;
+      const startY = y;
       doc.setFillColor(...surfaceRgb);
       doc.roundedRect(margin, y, halfW, boxH, 2.5, 2.5, 'F');
       doc.roundedRect(margin + halfW + 6, y, halfW, boxH, 2.5, 2.5, 'F');
@@ -1144,19 +1291,24 @@ function renderPdfSinglePass(
       doc.setFont(fontName, 'bold');
       doc.setFontSize(bodySizePt - 0.5);
       doc.setTextColor(...secondaryRgb);
-      doc.text(blk.leftColumn?.title || 'Coluna A', margin + 4, y + 7);
-      doc.text(blk.rightColumn?.title || 'Coluna B', margin + halfW + 10, y + 7);
+      doc.text(normalizePdfWinAnsiText(blk.leftColumn?.title || 'Coluna A'), margin + 4, y + 7);
+      doc.text(normalizePdfWinAnsiText(blk.rightColumn?.title || 'Coluna B'), margin + halfW + 10, y + 7);
 
       doc.setFont(fontName, 'normal');
       doc.setFontSize(noteSizePt);
       doc.setTextColor(...textRgb);
-      leftItems.forEach((it, idx) => {
-        doc.text(`• ${String(it).slice(0, 38)}`, margin + 4, y + 14 + idx * 6);
+      let ly = y + 13.5;
+      leftWrapped.forEach((lines) => {
+        doc.text(lines, margin + 4, ly);
+        ly += lines.length * 4.5 + 1.5;
       });
-      rightItems.forEach((it, idx) => {
-        doc.text(`• ${String(it).slice(0, 38)}`, margin + halfW + 10, y + 14 + idx * 6);
+      let ry = y + 13.5;
+      rightWrapped.forEach((lines) => {
+        doc.text(lines, margin + halfW + 10, ry);
+        ry += lines.length * 4.5 + 1.5;
       });
       y += boxH + 6;
+      trackBodySpan(startY, y - 6);
       return;
     }
 
@@ -1166,28 +1318,30 @@ function renderPdfSinglePass(
         doc.setFont(fontName, 'bold');
         doc.setFontSize(bodySizePt);
         doc.setTextColor(...primaryRgb);
-        doc.text(blk.title, margin, y);
+        doc.text(normalizePdfWinAnsiText(blk.title), margin, y);
         y += 6.5;
       }
       blk.timelineSteps.forEach((st) => {
         ensureSpace(15);
+        const startY = y;
         doc.setFillColor(...primaryRgb);
         doc.roundedRect(margin, y, 24, 6.5, 1.5, 1.5, 'F');
         doc.setFont(fontName, 'bold');
         doc.setFontSize(noteSizePt - 1);
         doc.setTextColor(255, 255, 255);
-        doc.text(String(st.step).slice(0, 10), margin + 2, y + 4.6);
+        doc.text(normalizePdfWinAnsiText(String(st.step)).slice(0, 10), margin + 2, y + 4.6);
 
         doc.setTextColor(...secondaryRgb);
         doc.setFontSize(bodySizePt - 0.5);
-        doc.text(String(st.title), margin + 28, y + 4.8);
+        doc.text(normalizePdfWinAnsiText(String(st.title)), margin + 28, y + 4.8);
         y += 7.5;
         doc.setFont(fontName, 'normal');
         doc.setFontSize(noteSizePt);
         doc.setTextColor(...mutedRgb);
-        const detLines = doc.splitTextToSize(String(st.detail), contentW - 28);
+        const detLines = doc.splitTextToSize(normalizePdfWinAnsiText(String(st.detail)), contentW - 28);
         doc.text(detLines, margin + 28, y);
         y += detLines.length * 4.8 + 3;
+        trackBodySpan(startY, y - 3);
       });
       y += 4;
       return;
@@ -1201,9 +1355,10 @@ function renderPdfSinglePass(
         doc.setFont(fontName, 'bold');
         doc.setFontSize(bodySizePt);
         doc.setTextColor(...primaryRgb);
-        doc.text(blk.title, margin, y);
+        doc.text(normalizePdfWinAnsiText(blk.title), margin, y);
         y += 6.5;
       }
+      const startY = y;
       const gap = 4;
       const cw = (contentW - gap * (tiers.length - 1)) / Math.max(1, tiers.length);
       tiers.forEach((tier, idx) => {
@@ -1218,40 +1373,43 @@ function renderPdfSinglePass(
         doc.setFont(fontName, 'bold');
         doc.setFontSize(noteSizePt);
         doc.setTextColor(...secondaryRgb);
-        doc.text(String(tier.name).slice(0, 20), tx + 4, y + 7);
+        doc.text(normalizePdfWinAnsiText(String(tier.name)).slice(0, 20), tx + 4, y + 7);
         doc.setFontSize(12);
         doc.setTextColor(...primaryRgb);
-        doc.text(String(tier.price).slice(0, 18), tx + 4, y + 14.5);
+        doc.text(normalizePdfWinAnsiText(String(tier.price)).slice(0, 18), tx + 4, y + 14.5);
         doc.setFont(fontName, 'normal');
         doc.setFontSize(noteSizePt - 1);
         doc.setTextColor(...textRgb);
         (tier.features || []).slice(0, 4).forEach((f, fIdx) => {
-          doc.text(`• ${String(f).slice(0, 26)}`, tx + 4, y + 21 + fIdx * 5);
+          doc.text(`- ${normalizePdfWinAnsiText(String(f)).slice(0, 26)}`, tx + 4, y + 21 + fIdx * 5);
         });
       });
       y += cardH + 6;
+      trackBodySpan(startY, y - 6);
       return;
     }
 
     if (blk.type === 'contract_signature' && blk.contractParties) {
       ensureSpace(34);
+      const startY = y;
       doc.setFillColor(...surfaceRgb);
       doc.roundedRect(margin, y, contentW, 30, 3, 3, 'F');
       doc.setFont(fontName, 'bold');
       doc.setFontSize(bodySizePt - 1);
       doc.setTextColor(...secondaryRgb);
-      doc.text(blk.title || 'Aceitação e Assinaturas', margin + 5, y + 7);
+      doc.text(normalizePdfWinAnsiText(blk.title || 'Aceitacao e Assinaturas'), margin + 5, y + 7);
       doc.setFont(fontName, 'normal');
       doc.setFontSize(noteSizePt - 0.5);
       doc.setTextColor(...mutedRgb);
-      doc.text(doc.splitTextToSize(blk.contractParties.termsSummary || '', contentW - 10), margin + 5, y + 13);
+      doc.text(doc.splitTextToSize(normalizePdfWinAnsiText(blk.contractParties.termsSummary || ''), contentW - 10), margin + 5, y + 13);
       doc.setDrawColor(...mutedRgb);
       doc.line(margin + 5, y + 24, margin + 70, y + 24);
       doc.line(pageW - margin - 70, y + 24, pageW - margin - 5, y + 24);
       doc.setFontSize(noteSizePt - 1);
-      doc.text(blk.contractParties.provider || 'Fornecedor', margin + 5, y + 28);
-      doc.text(blk.contractParties.client || 'Cliente', pageW - margin - 70, y + 28);
+      doc.text(normalizePdfWinAnsiText(blk.contractParties.provider || 'Fornecedor'), margin + 5, y + 28);
+      doc.text(normalizePdfWinAnsiText(blk.contractParties.client || 'Cliente'), pageW - margin - 70, y + 28);
       y += 35;
+      trackBodySpan(startY, y - 5);
     }
   };
 
@@ -1259,76 +1417,33 @@ function renderPdfSinglePass(
     renderBlock(blk);
   }
 
-  // Secção de Referências obrigatória em documentos completos
-  if (Array.isArray(blueprint.references) && blueprint.references.length > 0 && !compactMode) {
+  // Secção de Referências obrigatória em documentos completos (com verificação anti-colisão no topo)
+  const cleanRefs = (blueprint.references || [])
+    .map((r) => normalizePdfWinAnsiText(r))
+    .filter(Boolean);
+  if (cleanRefs.length > 0 && !compactMode) {
     ensureSpace(26);
-    tocEntries.push({ title: 'Referências', page: doc.getNumberOfPages() });
+    if (!tocEntries.some((t) => t.title.toLowerCase() === 'referencias' || t.title.toLowerCase() === 'referências')) {
+      tocEntries.push({ title: 'Referencias', page: doc.getNumberOfPages() });
+    }
+    const startY = y;
     doc.setFont(fontName, 'bold');
     doc.setFontSize(titleSizePt);
     doc.setTextColor(...primaryRgb);
-    doc.text('Referências', margin, y);
+    doc.text('Referencias', margin, y);
     y += 8;
-    blueprint.references.forEach((ref, idx) => {
+    trackBodySpan(startY, y);
+    cleanRefs.forEach((ref, idx) => {
       doc.setFont(fontName, 'normal');
       doc.setFontSize(noteSizePt);
       doc.setTextColor(...textRgb);
       const rLines = doc.splitTextToSize(`[${idx + 1}] ${ref}`, contentW);
       ensureSpace(rLines.length * 4.8 + 2);
+      const rStart = y;
       doc.text(rLines, margin, y);
       y += rLines.length * 4.8 + 2.5;
+      trackBodySpan(rStart, y);
     });
-  }
-
-  // Preencher Sumário (compacto no topo da Pág. 2 ou página própria) com numeração única exata
-  if (tocPlaceholderPage > 0) {
-    doc.setPage(tocPlaceholderPage);
-    const entries =
-      tocEntries.length > 0 ? tocEntries : [{ title: blueprint.title, page: tocPlaceholderPage + 1 }];
-
-    if (inlineTocAnchorY > 0) {
-      doc.setFillColor(...surfaceRgb);
-      doc.roundedRect(margin, inlineTocAnchorY, contentW, 38, 2.5, 2.5, 'F');
-      doc.setDrawColor(...primaryRgb);
-      doc.setLineWidth(0.35);
-      doc.roundedRect(margin, inlineTocAnchorY, contentW, 38, 2.5, 2.5, 'S');
-
-      doc.setFont(fontName, 'bold');
-      doc.setFontSize(Math.max(10, noteSizePt + 1));
-      doc.setTextColor(...primaryRgb);
-      doc.text('SUMÁRIO', margin + 4, inlineTocAnchorY + 5.5);
-
-      const shown = entries.slice(0, 10);
-      const half = Math.ceil(shown.length / 2);
-      const colW = (contentW - 10) / 2;
-      doc.setFont(fontName, 'normal');
-      doc.setFontSize(Math.max(7.8, noteSizePt - 1.2));
-      doc.setTextColor(...textRgb);
-      shown.forEach((entry, idx) => {
-        const col = idx < half ? 0 : 1;
-        const row = idx < half ? idx : idx - half;
-        const tx = margin + 4 + col * (colW + 4);
-        const ty = inlineTocAnchorY + 11.5 + row * 5.2;
-        doc.text(`${idx + 1}. ${entry.title.slice(0, 32)}`, tx, ty);
-        doc.text(`p.${entry.page}`, tx + colW - 2, ty, { align: 'right' });
-      });
-    } else {
-      let ty = margin + 4;
-      doc.setFont(fontName, 'bold');
-      doc.setFontSize(titleSizePt + 2);
-      doc.setTextColor(...primaryRgb);
-      doc.text('Sumário', margin, ty);
-      ty += 12;
-      doc.setFont(fontName, 'normal');
-      doc.setFontSize(bodySizePt);
-      doc.setTextColor(...textRgb);
-      entries.slice(0, 24).forEach((entry, idx) => {
-        doc.text(`${idx + 1}. ${entry.title.slice(0, 52)}`, margin, ty);
-        doc.text(`${entry.page}`, pageW - margin, ty, { align: 'right' });
-        doc.setDrawColor(226, 232, 240);
-        doc.line(margin, ty + 2, pageW - margin, ty + 2);
-        ty += 8.5;
-      });
-    }
   }
 
   // Calibração de páginas completas quando utilizador especificou N páginas ou documento completo multi-página
@@ -1342,29 +1457,32 @@ function renderPdfSinglePass(
       extIdx += 1;
       addNewBodyPage();
       const pn = doc.getNumberOfPages();
+      const secTitle = `Estudo Aplicado ${extIdx}`;
+      tocEntries.push({ title: secTitle, page: pn });
       doc.setFont(fontName, 'bold');
       doc.setFontSize(titleSizePt);
       doc.setTextColor(...primaryRgb);
-      doc.text(`Estudo Complementar Aplicado ${extIdx} — ${blueprint.title.slice(0, 40)}`, margin, y + 4);
-      y += 12;
+      const hLines = doc.splitTextToSize(`${secTitle} - ${safeDocTitle}`, contentW);
+      doc.text(hLines, margin, y);
+      y += hLines.length * (titleSizePt * ptToMm * 1.25) + 4;
       drawWrappedParagraph(
-        `No acompanhamento técnico de "${blueprint.title}", a verificação sistemática de campo garante que todos os parâmetros operacionais permanecem dentro das tolerâncias de projeto ao longo do tempo. Nesta secção (${pn} de ${targetPages}), detalham-se procedimentos de ensaio, controlo de qualidade e medidas preventivas que evitam paragens não programadas e prolongam a vida útil dos componentes instalados.`,
+        `No acompanhamento tecnico de "${safeDocTitle}", a verificacao sistematica de campo garante que todos os parametros operacionais permanecem dentro das tolerancias de projeto ao longo do tempo. Nesta seccao (${pn} de ${targetPages}), detalham-se procedimentos de ensaio, controlo de qualidade e medidas preventivas que evitam paragens nao programadas.`,
         4
       );
       drawWrappedParagraph(
-        `Exemplo Prático de Inspeção ${extIdx}: Durante a revisão periódica programada, o técnico responsável confirma a ausência de aquecimento anómalo, valida o aperto mecânico dos terminais ou fixações, regista os valores nominais em comparação com a linha de base de comissionamento e emite recomendações imediatas caso qualquer indicador se desvie em mais de 10% do valor nominal de referência.`,
+        `Exemplo Pratico de Inspecao ${extIdx}: Durante a revisao periodica programada, o tecnico responsavel confirma a ausencia de aquecimento anomalo, valida o aperto mecanico dos terminais ou fixacoes, regista os valores nominais em comparacao com a linha de base e emite recomendacoes imediatas caso qualquer indicador se desvie em mais de 10% da referencia.`,
         4
       );
       renderBlock({
         type: 'table',
-        title: `Quadro de Inspeção Técnica ${extIdx}`,
+        title: `Quadro de Inspecao Tecnica ${extIdx}`,
         table: {
-          title: `Verificações de Campo (${pn}/${targetPages})`,
-          columns: ['Ponto de Controlo', 'Critério de Aceitação', 'Periodicidade', 'Registo'],
+          title: `Verificacoes de Campo (${pn}/${targetPages})`,
+          columns: ['Ponto de Controlo', 'Criterio de Aceitacao', 'Periodicidade', 'Registo'],
           rows: [
-            ['Integridade Física e Limpeza', 'Sem oxidação, fissuras ou fugas visíveis', 'Mensal', 'Obrigatório'],
-            ['Grandezas Nominais em Carga', 'Dentro de ±5% do valor nominal de placa', 'Trimestral', 'Obrigatório'],
-            ['Proteções e Segurança', 'Atuação confirmada dentro da curva especificada', 'Semestral', 'Auditado'],
+            ['Integridade Fisica e Limpeza', 'Sem oxidacao, fissuras ou fugas visiveis', 'Mensal', 'Obrigatorio'],
+            ['Grandezas Nominais em Carga', 'Dentro de +-5% do valor nominal de placa', 'Trimestral', 'Obrigatorio'],
+            ['Protecoes e Seguranca', 'Atuacao confirmada dentro da curva especificada', 'Semestral', 'Auditado'],
           ],
         },
       });
@@ -1376,7 +1494,83 @@ function renderPdfSinglePass(
     }
   }
 
-  return { doc, generatedImages };
+  // Preencher Sumário APÓS todas as secções e páginas finais existirem (numeração exata, deduplicada e sem cortes)
+  if (tocPlaceholderPage > 0) {
+    doc.setPage(tocPlaceholderPage);
+    const dedupToc: Array<{ title: string; page: number }> = [];
+    const seenToc = new Set<string>();
+    for (const e of tocEntries) {
+      const k = e.title.toLowerCase().trim();
+      if (!seenToc.has(k)) {
+        seenToc.add(k);
+        dedupToc.push(e);
+      }
+    }
+    const entries =
+      dedupToc.length > 0 ? dedupToc : [{ title: safeDocTitle, page: tocPlaceholderPage + 1 }];
+
+    if (inlineTocAnchorY > 0) {
+      doc.setFillColor(...surfaceRgb);
+      doc.roundedRect(margin, inlineTocAnchorY, contentW, inlineTocReservedH, 2.5, 2.5, 'F');
+      doc.setDrawColor(...primaryRgb);
+      doc.setLineWidth(0.35);
+      doc.roundedRect(margin, inlineTocAnchorY, contentW, inlineTocReservedH, 2.5, 2.5, 'S');
+
+      doc.setFont(fontName, 'bold');
+      doc.setFontSize(Math.max(10, noteSizePt + 0.5));
+      doc.setTextColor(...primaryRgb);
+      doc.text('SUMARIO', margin + 4, inlineTocAnchorY + 5.5);
+
+      const shown = entries.slice(0, 10);
+      const half = Math.ceil(shown.length / 2);
+      const colW = (contentW - 12) / 2;
+      doc.setFont(fontName, 'normal');
+      doc.setFontSize(Math.max(7.6, noteSizePt - 1.4));
+      doc.setTextColor(...textRgb);
+      shown.forEach((entry, idx) => {
+        const col = idx < half ? 0 : 1;
+        const row = idx < half ? idx : idx - half;
+        const tx = margin + 4 + col * (colW + 4);
+        const ty = inlineTocAnchorY + 11.5 + row * 6.0;
+        const maxLabelW = colW - 13;
+        const fitted = doc.splitTextToSize(`${idx + 1}. ${entry.title}`, maxLabelW)[0] || entry.title;
+        doc.text(fitted, tx, ty);
+        doc.text(`p.${entry.page}`, tx + colW - 1, ty, { align: 'right' });
+      });
+    } else {
+      let ty = bodyTopY;
+      doc.setFont(fontName, 'bold');
+      doc.setFontSize(titleSizePt + 2);
+      doc.setTextColor(...primaryRgb);
+      doc.text('Sumario', margin, ty);
+      ty += 12;
+      doc.setFont(fontName, 'normal');
+      doc.setFontSize(Math.min(11, bodySizePt));
+      doc.setTextColor(...textRgb);
+      entries.slice(0, 18).forEach((entry, idx) => {
+        if (ty > bodyBottomLimit - 6) return;
+        const lineArr = doc.splitTextToSize(`${idx + 1}. ${entry.title}`, contentW - 18);
+        doc.text(lineArr.slice(0, 2), margin, ty);
+        doc.text(`${entry.page}`, pageW - margin, ty, { align: 'right' });
+        const stepH = Math.max(8, lineArr.slice(0, 2).length * 4.8 + 2.5);
+        doc.setDrawColor(226, 232, 240);
+        doc.line(margin, ty + stepH - 2.2, pageW - margin, ty + stepH - 2.2);
+        ty += stepH;
+      });
+    }
+  }
+
+  return {
+    doc,
+    generatedImages,
+    diagnostics: {
+      passed: layoutIssues.length === 0,
+      issues: layoutIssues,
+      minObservedBodyY,
+      maxObservedBodyY,
+      pageCount: doc.getNumberOfPages(),
+    },
+  };
 }
 
 export async function buildPdfArtifact(
@@ -1392,17 +1586,16 @@ export async function buildPdfArtifact(
     (!isShortTheme ? Math.max(5, blueprint.estimatedPages || 8) : undefined);
   const shortForced = Boolean(isShortTheme || (targetPages !== undefined && targetPages <= 2));
 
-  let result: { doc: jsPDF; generatedImages: Array<{ caption: string; dataUrl: string }> };
+  let result: { doc: jsPDF; generatedImages: Array<{ caption: string; dataUrl: string }>; diagnostics: PdfLayoutDiagnostics };
 
   if (targetPages && targetPages >= 3) {
-    // Escala adaptativa preserva Capa + Capítulos (>= 450 palavras/pág) + Conclusão + Referências dentro do total exato pedido
+    // Escala adaptativa preserva Capa + Capítulos + Conclusão + Referências sem nunca invadir cabeçalho (bodyTopY >= 24)
     const calibrationPresets: PdfLayoutCalibration[] = [
-      { marginMm: 22, bodyPt: 11.4, titlePt: 14, lineSpacing: 1.36, diagH: 72, chartH: 60, bannerH: 42, inlineToc: false },
-      { marginMm: 19, bodyPt: 10.6, titlePt: 13.5, lineSpacing: 1.24, diagH: 58, chartH: 50, bannerH: 38, inlineToc: true },
-      { marginMm: 17, bodyPt: 10.0, titlePt: 13, lineSpacing: 1.16, diagH: 48, chartH: 42, bannerH: 34, inlineToc: true },
-      { marginMm: 15.5, bodyPt: 9.4, titlePt: 12.5, lineSpacing: 1.12, diagH: 42, chartH: 38, bannerH: 30, inlineToc: true },
-      { marginMm: 14, bodyPt: 8.8, titlePt: 12, lineSpacing: 1.08, diagH: 36, chartH: 34, bannerH: 28, inlineToc: true },
-      { marginMm: 12.5, bodyPt: 8.2, titlePt: 11.5, lineSpacing: 1.04, diagH: 32, chartH: 30, bannerH: 24, inlineToc: true },
+      { marginMm: 24, bodyPt: 11.4, titlePt: 14, lineSpacing: 1.36, diagH: 72, chartH: 60, bannerH: 42, inlineToc: false },
+      { marginMm: 20, bodyPt: 10.6, titlePt: 13.5, lineSpacing: 1.24, diagH: 62, chartH: 52, bannerH: 38, inlineToc: true },
+      { marginMm: 18, bodyPt: 10.0, titlePt: 13, lineSpacing: 1.18, diagH: 54, chartH: 46, bannerH: 34, inlineToc: true },
+      { marginMm: 16, bodyPt: 9.4, titlePt: 12.5, lineSpacing: 1.14, diagH: 48, chartH: 42, bannerH: 30, inlineToc: true },
+      { marginMm: 15, bodyPt: 8.8, titlePt: 12, lineSpacing: 1.1, diagH: 42, chartH: 36, bannerH: 28, inlineToc: true },
     ];
 
     let chosenPreset = calibrationPresets[calibrationPresets.length - 1];
@@ -1412,7 +1605,7 @@ export async function buildPdfArtifact(
         skipPadding: true,
         targetPages,
       });
-      if (probe.doc.getNumberOfPages() <= targetPages) {
+      if (probe.doc.getNumberOfPages() <= targetPages && probe.diagnostics.passed) {
         chosenPreset = preset;
         break;
       }
@@ -1427,6 +1620,25 @@ export async function buildPdfArtifact(
     if (shortForced && targetPages && result.doc.getNumberOfPages() > targetPages) {
       result = renderPdfSinglePass(blueprint, true, diagramPngMap, { targetPages });
     }
+  }
+
+  // Registar resultado da auto-inspeção de layout diretamente na auditoria do blueprint
+  if (blueprint.qualityAudit) {
+    const layoutCheckId = 'pdf_layout_verify';
+    const existingIdx = blueprint.qualityAudit.checks.findIndex((c) => c.id === layoutCheckId);
+    const layoutItem = {
+      id: layoutCheckId,
+      label: result.diagnostics.passed
+        ? `Layout PDF verificado (${result.diagnostics.pageCount} págs, sem colisões)`
+        : `Layout PDF ajustado (${result.diagnostics.issues[0] || 'margens'})`,
+      ok: result.diagnostics.passed,
+    };
+    if (existingIdx >= 0) {
+      blueprint.qualityAudit.checks[existingIdx] = layoutItem;
+    } else {
+      blueprint.qualityAudit.checks.push(layoutItem);
+    }
+    blueprint.qualityAudit.passed = blueprint.qualityAudit.checks.every((c) => c.ok);
   }
 
   const blob = result.doc.output('blob');
@@ -1822,8 +2034,8 @@ export async function buildPowerPointArtifact(
 ): Promise<GeneratedExportArtifact> {
   const pptx = new PptxGenJS();
   pptx.layout = 'LAYOUT_WIDE';
-  pptx.author = blueprint.authorOrOrg || 'Estúdio SARA';
-  pptx.title = blueprint.title;
+  pptx.author = sanitizeDocText(blueprint.authorOrOrg) || 'Documento Técnico';
+  pptx.title = sanitizeDocText(blueprint.title) || 'Apresentação Técnica';
 
   const slides =
     blueprint.slides && blueprint.slides.length > 0
@@ -1920,7 +2132,7 @@ export async function buildWordArtifact(
       spacing: { after: 280 },
       children: [
         new TextRun({
-          text: `Preparado por: ${blueprint.authorOrOrg || 'Estúdio SARA'} · ${blueprint.dateLabel}`,
+          text: `Preparado por: ${sanitizeDocText(blueprint.authorOrOrg) || 'Documento Técnico'} · ${blueprint.dateLabel}`,
           italics: true,
           font: docxFont,
           size: 20,

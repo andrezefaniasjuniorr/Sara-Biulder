@@ -113,6 +113,18 @@ interface SaraChatPanelProps {
   onScopeDriftPauseAndNew?: (pendingPrompt: string) => void;
   onScopeDriftSameProject?: (pendingPrompt: string) => void;
   onDownloadProjectZip?: () => void;
+  isStudioPaused?: boolean;
+  onPauseStudio?: () => void;
+  onResumeStudio?: () => void;
+  pendingOverwriteChoice?: {
+    title: string;
+    message: string;
+    replaceLabel?: string;
+    newVersionLabel?: string;
+    onReplace: () => void;
+    onNewVersion: () => void;
+    onCancel: () => void;
+  } | null;
   callName?: string;
   isOwner?: boolean;
 }
@@ -255,6 +267,10 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
   onScopeDriftPauseAndNew,
   onScopeDriftSameProject,
   onDownloadProjectZip,
+  isStudioPaused = false,
+  onPauseStudio,
+  onResumeStudio,
+  pendingOverwriteChoice = null,
 }) => {
   const [input, setInput] = useState('');
   const [pastedCharCount, setPastedCharCount] = useState<number | null>(null);
@@ -570,19 +586,43 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
         </div>
       </div>
 
-      {/* Indicadores sempre visíveis de Estado do Estúdio SARA (Modo Atual + Estado do Microfone) */}
+      {/* Indicadores sempre visíveis de Estado do Estúdio SARA (Modo Atual + Pausa/Retoma + Microfone) */}
       <div className="px-4 py-1.5 bg-[#090D16] border-b border-[#1E2433] flex items-center justify-between gap-2 text-[10px] font-mono tracking-wider uppercase shrink-0">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span
+            className={`px-2 py-0.5 rounded border font-bold whitespace-nowrap ${
+              agentMode === 'automatic'
+                ? 'bg-blue-500/15 border-blue-400/50 text-blue-200'
+                : 'bg-emerald-500/15 border-emerald-400/50 text-emerald-200'
+            }`}
+          >
+            MODO: {agentMode === 'automatic' ? 'AUTOMÁTICO' : 'MANUAL'}
+          </span>
+          {(isThinking || liveBuild.isBuilding || (mission.active && !mission.paused)) && onPauseStudio && (
+            <button
+              type="button"
+              onClick={onPauseStudio}
+              className="px-2 py-0.5 rounded border border-amber-400/60 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 font-bold flex items-center gap-1 cursor-pointer transition whitespace-nowrap"
+              title="Pausar imediatamente construção ou geração atual"
+            >
+              <Pause className="w-3 h-3" />
+              <span>⏸️ Pausar</span>
+            </button>
+          )}
+          {isStudioPaused && onResumeStudio && (
+            <button
+              type="button"
+              onClick={onResumeStudio}
+              className="px-2 py-0.5 rounded border border-emerald-400/60 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 font-bold flex items-center gap-1 cursor-pointer transition whitespace-nowrap"
+              title="Continuar construção pausada exatamente de onde parou"
+            >
+              <Play className="w-3 h-3" />
+              <span>▶️ Continuar</span>
+            </button>
+          )}
+        </div>
         <span
-          className={`px-2 py-0.5 rounded border font-bold ${
-            agentMode === 'automatic'
-              ? 'bg-blue-500/15 border-blue-400/50 text-blue-200'
-              : 'bg-emerald-500/15 border-emerald-400/50 text-emerald-200'
-          }`}
-        >
-          MODO ATUAL: {agentMode === 'automatic' ? 'AUTOMÁTICO' : 'MANUAL'}
-        </span>
-        <span
-          className={`px-2 py-0.5 rounded border font-bold ${
+          className={`px-2 py-0.5 rounded border font-bold whitespace-nowrap ${
             isListening
               ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-200'
               : 'bg-slate-800/80 border-slate-600/50 text-slate-300'
@@ -591,6 +631,24 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
           MIC: {isListening ? 'LIGADO' : 'DESLIGADO'}
         </span>
       </div>
+
+      {isStudioPaused && (
+        <div className="px-4 py-2 bg-amber-950/75 border-b border-amber-400/60 flex items-center justify-between gap-2 shrink-0">
+          <div className="text-xs font-mono font-bold text-amber-100 truncate">
+            ⏸️ PAUSADO - à espera
+          </div>
+          {onResumeStudio && (
+            <button
+              type="button"
+              onClick={onResumeStudio}
+              className="px-3 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-[#050812] text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0 transition"
+            >
+              <Play className="w-3 h-3" />
+              <span>Continuar</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Barra da Equipa SARA BUILDER V2 */}
       {(activeContract || activeAgentsTelemetry.length > 0) && (
@@ -1501,6 +1559,36 @@ export const SaraChatPanel: React.FC<SaraChatPanelProps> = ({
         )}
         <div ref={endRef} />
       </div>
+
+      {pendingOverwriteChoice && (
+        <div className="px-3.5 py-2.5 bg-[#0D1526] border-t border-cyan-500/40 shrink-0 space-y-2">
+          <div className="text-xs font-bold text-cyan-200">{pendingOverwriteChoice.title}</div>
+          <p className="text-xs text-white/90 leading-snug">{pendingOverwriteChoice.message}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={pendingOverwriteChoice.onNewVersion}
+              className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-[#3B82F6] to-[#8B5CF6] text-white text-[11px] font-semibold cursor-pointer"
+            >
+              {pendingOverwriteChoice.newVersionLabel || 'Criar nova versão'}
+            </button>
+            <button
+              type="button"
+              onClick={pendingOverwriteChoice.onReplace}
+              className="px-3 py-1.5 rounded-lg bg-[#12121A] border border-cyan-500/40 hover:bg-cyan-500/15 text-cyan-200 text-[11px] font-semibold cursor-pointer"
+            >
+              {pendingOverwriteChoice.replaceLabel || 'Substituir atual'}
+            </button>
+            <button
+              type="button"
+              onClick={pendingOverwriteChoice.onCancel}
+              className="px-2.5 py-1.5 rounded-lg bg-[#0A0A0F] border border-[#1F1F2E] text-[#A1A1AA] hover:text-white text-[11px] cursor-pointer"
+            >
+              Cancelar
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Sugestões Inteligentes enquanto escrevo */}
       <div className="px-3 py-1.5 border-t border-[#1F1F2E] bg-[#090C12] flex items-center gap-1.5 overflow-x-auto sara-scroll shrink-0">

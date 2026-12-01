@@ -472,11 +472,15 @@ async function postJsonWithFallback(
   urls: string[],
   payload: Record<string, unknown>,
   headers: Record<string, string>,
-  defaultError: string
+  defaultError: string,
+  signal?: AbortSignal
 ): Promise<any> {
   let lastError: Error | null = null;
 
   for (let i = 0; i < urls.length; i++) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
     const url = urls[i];
     const hasNext = i < urls.length - 1;
     try {
@@ -484,6 +488,7 @@ async function postJsonWithFallback(
         method: 'POST',
         headers,
         body: JSON.stringify(payload),
+        signal,
       });
 
       const contentType = response.headers.get('content-type') || '';
@@ -512,6 +517,9 @@ async function postJsonWithFallback(
 
       return data;
     } catch (err: any) {
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        throw err;
+      }
       lastError = err instanceof Error ? err : new Error(defaultError);
       if (!hasNext) throw lastError;
     }
@@ -611,6 +619,7 @@ export async function runSaraStream(params: {
   screenContext?: ScreenContextInfo;
   userIdentity?: SaraUserIdentityPayload;
   callbacks?: StreamBuildCallbacks;
+  signal?: AbortSignal;
 }): Promise<SaraBuilderResult> {
   const {
     prompt,
@@ -625,6 +634,7 @@ export async function runSaraStream(params: {
     screenContext,
     userIdentity,
     callbacks,
+    signal,
   } = params;
   const isOwner = Boolean(userIdentity?.isOwner);
   const voc = isOwner ? ', Eletro-Jr' : userIdentity?.callName ? `, ${userIdentity.callName}` : '';
@@ -722,6 +732,7 @@ export async function runSaraStream(params: {
               Accept: 'text/event-stream',
             },
             body: JSON.stringify({ ...chatBody, stream: true }),
+            signal,
           });
           const ct = streamResp.headers.get('content-type') || '';
           if (streamResp.ok && streamResp.body && ct.includes('text/event-stream')) {
@@ -811,7 +822,7 @@ export async function runSaraStream(params: {
             }
           }
         } catch (sseErr: any) {
-          if (isKeyAuthErrorMsg(String(sseErr?.message || ''))) {
+          if (sseErr?.name === 'AbortError' || signal?.aborted || isKeyAuthErrorMsg(String(sseErr?.message || ''))) {
             throw sseErr;
           }
           // Fall back silently to JSON POST below if SSE stream didn't produce text
@@ -826,7 +837,8 @@ export async function runSaraStream(params: {
             ['/api/sara', '/api/build'],
             chatBody,
             headers,
-            'Falha silenciosa no canal de conversa'
+            'Falha silenciosa no canal de conversa',
+            signal
           );
           rawTextReply = saraData?.reply || '';
           modelUsed = saraData?.modelUsed || modelUsed;
@@ -855,6 +867,9 @@ export async function runSaraStream(params: {
           modelUsed,
         };
       } catch (bgErr: any) {
+        if (bgErr?.name === 'AbortError' || signal?.aborted) {
+          throw bgErr;
+        }
         const errText = String(bgErr?.message || '');
         const needsKey = isKeyAuthErrorMsg(errText);
         if (!needsKey && isSaraBusyError(bgErr) && canRetryAfterBusy) {
@@ -890,6 +905,7 @@ export async function runSaraStream(params: {
         method: 'POST',
         headers,
         body: JSON.stringify(requestPayload),
+        signal,
       });
 
       const contentType = response.headers.get('content-type') || '';
@@ -903,7 +919,10 @@ export async function runSaraStream(params: {
         }
         shouldFallbackToBuild = true;
       }
-    } catch {
+    } catch (fetchErr: any) {
+      if (fetchErr?.name === 'AbortError' || signal?.aborted) {
+        throw fetchErr;
+      }
       shouldFallbackToBuild = true;
     }
 
@@ -913,10 +932,14 @@ export async function runSaraStream(params: {
           ['/api/build', '/api/builder/generate'],
           { ...requestPayload, forceBuilderMode: true },
           headers,
-          'Falha silenciosa de failover'
+          'Falha silenciosa de failover',
+          signal
         );
         return buildResultFromJsonFallback(fallbackData, customKey, callbacks, userIdentity);
       } catch (bgErr: any) {
+        if (bgErr?.name === 'AbortError' || signal?.aborted) {
+          throw bgErr;
+        }
         const errText = String(bgErr?.message || '');
         const needsKey = isKeyAuthErrorMsg(errText);
         const isBusy = !needsKey && (streamHttpBusy || isSaraBusyError(bgErr));
@@ -1016,12 +1039,16 @@ export async function runSaraStream(params: {
 
     // Se o stream terminou vazio OU era um pedido de construção/edição e a IA só respondeu texto sem criar ficheiros nem ações, força /api/build com JSON Schema estrito!
     if ((!rawModelText.trim() || (!streamHadFiles && !streamOnlyHasActions)) && !isKeyAuthErrorMsg(streamErroredMessage)) {
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
       try {
         const fallbackData = await postJsonWithFallback(
           ['/api/build', '/api/builder/generate'],
           { ...requestPayload, forceBuilderMode: true },
           headers,
-          streamErroredMessage || 'Failover silencioso na construção'
+          streamErroredMessage || 'Failover silencioso na construção',
+          signal
         );
         const jsonResult = buildResultFromJsonFallback(fallbackData, customKey, callbacks, userIdentity);
         if (jsonResult.updateFiles && jsonResult.files) {
@@ -1031,6 +1058,9 @@ export async function runSaraStream(params: {
           return jsonResult;
         }
       } catch (fallbackErr: any) {
+        if (fallbackErr?.name === 'AbortError' || signal?.aborted) {
+          throw fallbackErr;
+        }
         const errText = `${streamErroredMessage} ${String(fallbackErr?.message || '')}`;
         const needsKey = isKeyAuthErrorMsg(errText);
         if (!rawModelText.trim()) {

@@ -22,7 +22,31 @@ import {
   inferDetailedDiagramSubject,
   isSvgComplexEnough,
   resolveComplexSvgForDiagram,
+  sanitizeSvgNoSara,
 } from './technicalSvgEngine';
+
+export function sanitizeNoSaraText(raw: string | undefined | null): string {
+  const s = String(raw || '');
+  if (!s) return '';
+  return s
+    .replace(/\best[uú]dio\s+sara\b/gi, 'Sistema Técnico')
+    .replace(/\bsara\s+v\d+(?:\.\d+)?\b/gi, 'Edição Técnica')
+    .replace(/\b(?:conforme\s+a\s+|segundo\s+a\s+|pela\s+|da\s+|com\s+a\s+|para\s+a\s+|a\s+)?sara\b(?:\s+(?:explica|diz|mostra|responde|ensina|criou|gerou|apresenta|fala))?[,:\s-]*/gi, ' ')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\s+([,.;:!?])/g, '$1')
+    .trim();
+}
+
+export function stripUserCommandToCleanTopic(raw: string): string {
+  const cleaned = String(raw || '')
+    .replace(/^(?:ol[aá][,\s]+|oi[,\s]+|por\s+favor[,\s]+)*/i, '')
+    .replace(/^(?:sara[,\s]+)+(?:por\s+favor[,\s]+)?/i, '')
+    .replace(
+      /^(?:explica(?:-me)?|diz(?:-me)?|mostra(?:-me)?|fala(?:-me)?|ensina(?:-me)?|cria|faz|gera|elabora|prepara|monta)\s+(?:um|uma|o|a|os|as)?\s*(?:pdf|slide|slides|apresentacao|apresenta[çc][aã]o|powerpoint|documento|word|excel|planilha)?\s*(?:de\s+\d+\s+\w+\s*)?(?:sobre\s+|acerca\s+de\s+|de\s+|do\s+|da\s+|para\s+|qual\s+[ée]\s+a\s+diferen[çc]a\s+entre\s+)?/i,
+      ''
+    );
+  return sanitizeNoSaraText(cleaned) || 'Documento Técnico';
+}
 
 const DOC_HISTORY_KEY = 'sara_doc_structure_history_v1';
 const STYLE_HISTORY_KEY = 'sara_doc_editorial_style_history_v1';
@@ -297,8 +321,12 @@ function createDomainDiagramBlock(
   palette?: DocumentPalette,
   forcedKind?: DocumentDiagramKind
 ): DocumentBlock {
-  const kind = forcedKind || inferDomainDiagramKind(topic);
+  const cleanTopic = sanitizeNoSaraText(topic) || 'Sistema Técnico';
+  const kind = forcedKind || inferDomainDiagramKind(cleanTopic);
   const titleByKind: Record<DocumentDiagramKind, string> = {
+    electrostatics: 'Eletrostática — Bastão Eletrizado, Polarização e Lei de Coulomb',
+    electrodynamics: 'Eletrodinâmica — Circuito Fechado e Fluxo Ordenado de Eletrões',
+    electrostatics_vs_electrodynamics: 'Eletrostática vs Eletrodinâmica — Repouso vs Movimento de Cargas',
     coil: 'Bobina Eletromagnética com Núcleo Laminado e Espiras de Cobre',
     magnet: 'Íman Permanente e Distribuição das Linhas de Campo Magnético',
     pneumatic_cylinder: 'Cilindro Pneumático de Simples Ação com Válvula Direcional 3/2 Vias',
@@ -313,11 +341,29 @@ function createDomainDiagramBlock(
     relay_contactor: 'Contator Eletromagnético — Bobina A1/A2 e Polos L1–T3',
     pump_valve: 'Bomba Centrífuga, Manómetro e Válvula de Retenção',
     solar_battery: 'Sistema Fotovoltaico com MPPT, Banco de Baterias e Inversor',
-    architecture: `Arquitetura Técnica Específica — ${topic.slice(0, 32)}`,
-    cycle: `Dinâmica Cíclica Aplicada — ${topic.slice(0, 32)}`,
-    flowchart: `Esquema Técnico Dedicado — ${topic.slice(0, 32)}`,
+    architecture: `Arquitetura Técnica — ${cleanTopic.slice(0, 32)}`,
+    cycle: `Dinâmica Cíclica — ${cleanTopic.slice(0, 32)}`,
+    flowchart: `Esquema Técnico — ${cleanTopic.slice(0, 32)}`,
   };
   const nodesByKind: Record<DocumentDiagramKind, Array<{ badge: string; title: string; detail: string }>> = {
+    electrostatics: [
+      { badge: 'Q0', title: 'Bastão Eletrizado', detail: 'Cargas em excesso estacionárias após atrito (v = 0)' },
+      { badge: 'IND', title: 'Indução e Polarização', detail: 'Separação local de cargas em corpos neutros' },
+      { badge: 'F+', title: 'Atração (+ / −)', detail: 'Força atrativa proporcional a |q1·q2| / r²' },
+      { badge: 'F−', title: 'Repulsão (+ / +)', detail: 'Afastamento mútuo sem corrente contínua (I = 0)' },
+    ],
+    electrodynamics: [
+      { badge: 'U', title: 'Fonte de Tensão', detail: 'Mantém diferença de potencial contínua nos bornes' },
+      { badge: 'S1', title: 'Interruptor Fechado', detail: 'Caminho condutor fechado para circulação contínua' },
+      { badge: 'e⁻', title: 'Fluxo de Eletrões', detail: 'Movimento ordenado no fio de cobre (I = ΔQ/Δt)' },
+      { badge: 'R', title: 'Carga / Lâmpada', detail: 'Conversão da energia elétrica em luz e calor' },
+    ],
+    electrostatics_vs_electrodynamics: [
+      { badge: 'EST', title: 'Cargas em Repouso', detail: 'Eletrostática: acumulação superficial sem circuito (I = 0)' },
+      { badge: 'IND', title: 'Campo Estático', detail: 'Atração de papel polarizado e Lei de Coulomb' },
+      { badge: 'DIN', title: 'Cargas em Movimento', detail: 'Eletrodinâmica: deriva contínua de eletrões livres' },
+      { badge: 'CIR', title: 'Circuito Fechado', detail: 'Fonte, condutor e carga sob Lei de Ohm (U = R·I)' },
+    ],
     coil: [
       { badge: '01', title: 'Núcleo Laminado', detail: 'Chapas de aço-silício para reduzir correntes parasitas' },
       { badge: '02', title: 'Enrolamento Cobre', detail: '18+ espiras esmaltadas com isolação classe F/H' },
@@ -401,26 +447,41 @@ function createDomainDiagramBlock(
       { badge: 'BAT', title: 'Banco de Baterias 48V', detail: 'Armazenamento LiFePO4 para autonomia' },
       { badge: 'INV', title: 'Inversor DC/AC 230V', detail: 'Saída sinusoidal pura para cargas finais' },
     ],
-    architecture: [],
-    cycle: [],
-    flowchart: [],
+    architecture: [
+      { badge: '01', title: 'Origem da Grandeza', detail: `Fonte principal associada a ${cleanTopic.slice(0, 18)}` },
+      { badge: '02', title: 'Meio de Interação', detail: 'Campo, condutor ou mecanismo ativo' },
+      { badge: '03', title: 'Regulação e Controlo', detail: 'Limitação de segurança e medição' },
+      { badge: '04', title: 'Aplicação Final', detail: 'Conversão útil e comportamento observado' },
+    ],
+    cycle: [
+      { badge: 'F1', title: 'Estado Inicial', detail: `Condição de partida em ${cleanTopic.slice(0, 18)}` },
+      { badge: 'F2', title: 'Transição Ativa', detail: 'Troca de energia ou deslocamento de cargas' },
+      { badge: 'F3', title: 'Estabilização', detail: 'Equilíbrio ou regime permanente' },
+      { badge: 'F4', title: 'Verificação', detail: 'Medição e retorno controlado ao ciclo' },
+    ],
+    flowchart: [
+      { badge: '01', title: 'Condição Inicial', detail: `Parâmetros base de ${cleanTopic.slice(0, 18)}` },
+      { badge: '02', title: 'Mecanismo Físico', detail: 'Interação dominante entre elementos' },
+      { badge: '03', title: 'Proteção & Limites', detail: 'Critérios seguros de funcionamento' },
+      { badge: '04', title: 'Resultado Mensurável', detail: 'Saída observada na prática' },
+    ],
   };
 
   const spec = {
     kind,
-    title: titleByKind[kind],
-    caption: `Figura ${figureNum} - ${titleByKind[kind]}`,
+    title: sanitizeNoSaraText(titleByKind[kind]),
+    caption: `Figura ${figureNum} - ${sanitizeNoSaraText(titleByKind[kind])}`,
     nodes: nodesByKind[kind],
   };
 
   return {
     type: 'diagram',
     figureNumber: figureNum,
-    title: titleByKind[kind],
-    caption: `Figura ${figureNum} - ${titleByKind[kind]}`,
+    title: spec.title,
+    caption: spec.caption,
     diagram: {
       ...spec,
-      svgMarkup: resolveComplexSvgForDiagram(spec, topic, palette),
+      svgMarkup: resolveComplexSvgForDiagram(spec, cleanTopic, palette),
     },
   };
 }
@@ -451,6 +512,42 @@ export function countBlueprintWords(blocks: DocumentBlock[]): number {
   return words;
 }
 
+function buildTopicAwareDiagramPool(topic: string): DocumentDiagramKind[] {
+  const norm = `${topic || ''}`
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  const primary = inferDetailedDiagramSubject(topic);
+
+  if (/\b(eletrostatica|eletrodinamica|cargas?\s+em\s+repouso|coulomb|eletrizacao)\b/.test(norm)) {
+    return [
+      primary,
+      'electrostatics',
+      'electrodynamics',
+      'capacitor',
+      'resistor_circuit',
+    ];
+  }
+  if (/\b(bobina|iman|eletroiman|magnet|indutor|solenoide)\b/.test(norm)) {
+    return [primary, 'coil', 'magnet', 'transformer', 'electric_motor', 'relay_contactor'];
+  }
+  if (/\b(cilindro|pneumatic|valvula|bomba|hidraulic|atuador)\b/.test(norm)) {
+    return [primary, 'pneumatic_cylinder', 'pump_valve', 'relay_contactor', 'capacitor'];
+  }
+  if (/\b(solar|fotovoltaico|bateria|inversor|mppt)\b/.test(norm)) {
+    return [primary, 'solar_battery', 'resistor_circuit', 'grounding_schema', 'electrical_panel'];
+  }
+  return [
+    primary,
+    'resistor_circuit',
+    'grounding_schema',
+    'overload_curve',
+    'circuit_breaker',
+    'electrical_panel',
+  ];
+}
+
 function buildHighDensityExpansionChapters(
   topic: string,
   targetPages: number,
@@ -458,90 +555,127 @@ function buildHighDensityExpansionChapters(
   currentFigCount: number,
   palette: DocumentPalette
 ): { extraBlocks: DocumentBlock[]; addedFigs: number } {
+  const cleanTopic = sanitizeNoSaraText(topic) || 'Tema Técnico';
   const requiredWords = targetPages * 450;
   const extraBlocks: DocumentBlock[] = [];
   let figSeq = currentFigCount;
   let accumulatedWords = currentWords;
 
-  const secondaryKindsPool: DocumentDiagramKind[] = [
-    inferDetailedDiagramSubject(topic),
-    'overload_curve',
-    'circuit_breaker',
-    'electrical_panel',
-    'grounding_schema',
-    'architecture',
-  ];
+  const secondaryKindsPool = buildTopicAwareDiagramPool(cleanTopic);
 
   const chapterTemplates = [
     {
-      heading: `Capítulo Técnico A — Princípios Físicos, Dimensionamento e Critérios Normativos em ${topic}`,
-      p1: `O comportamento operacional de qualquer sistema ligado a ${topic} depende diretamente da compatibilidade entre as grandezas nominais de projeto, os materiais selecionados e o regime térmico ou mecânico a que o conjunto é submetido em serviço contínuo. Quando se dimensiona um equipamento ou processo sem considerar margens de sobrecarga, perdas por atrito ou aquecimento por efeito Joule, observa-se uma degradação acelerada do isolamento, folgas prematuras nos elementos móveis e queda acentuada do rendimento global logo nos primeiros meses de operação. Por esse motivo, a engenharia aplicada recomenda calcular sempre o fator de serviço, verificar as tolerâncias dimensionais críticas e estabelecer limites claros de temperatura ambiente e dissipação térmica antes da aquisição dos componentes principais.`,
-      p2: `Na prática industrial e predial, o alinhamento entre normas técnicas internacionais (como IEC, ISO e normas nacionais aplicáveis) e os procedimentos de montagem em campo elimina a maior parte das falhas catastróficas registadas durante comissionamento. Cada ponto de interligação, seja ele um borne elétrico apertado ao binário especificado pelo fabricante ou uma junta pneumática vedada por anel O-ring em elastómero resistente a óleo, deve ser validado com instrumentos calibrados e registado em ficha técnica individual. Este rigor documental facilita futuras intervenções de manutenção corretiva, reduz o tempo médio de reparação e garante rastreabilidade completa perante auditorias técnicas ou inspeções regulamentares.`,
-      exampleTitle: `Caso Prático Real 1 — Dimensionamento e Verificação de Campo em ${topic}`,
-      exampleText: `Considere-se uma unidade produtiva com regime de funcionamento de 16 horas diárias que sofreu três paragens não programadas no trimestre devido a falhas recorrentes associadas a ${topic}. Durante a auditoria técnica no local, a equipa de engenharia mediu os parâmetros reais de entrada, identificou desvios de 18% acima do valor nominal em picos de carga e constatou ausência de calibração periódica nos órgãos de proteção. Após recalcular o dimensionamento com margem de segurança de 25%, substituir ligações degradadas e aplicar ensaios de aceitação passo a passo, a disponibilidade operacional subiu de 88,4% para 99,2% no semestre seguinte, gerando uma poupança direta estimada em 34% nos custos de manutenção corretiva de emergência.`,
-      tableTitle: `Parâmetros de Projeto e Tolerâncias — ${topic}`,
-      columns: ['Parâmetro Técnico', 'Valor de Referência', 'Tolerância Admissível', 'Instrumento de Ensaio'],
+      heading: 'Princípios Físicos e Grandezas Fundamentais',
+      p1: `O comportamento operacional de qualquer sistema ligado a ${cleanTopic} depende diretamente da compatibilidade entre as grandezas nominais de projeto, os materiais selecionados e o regime térmico ou mecânico a que o conjunto é submetido em serviço contínuo. Quando se dimensiona um equipamento ou ensaio sem considerar margens de segurança, perdas por atrito ou aquecimento por efeito Joule, observa-se uma degradação acelerada do isolamento, instabilidade nos fenómenos observados e queda acentuada do rendimento global. Por esse motivo, recomenda-se calcular sempre os fatores de serviço, verificar as tolerâncias críticas e estabelecer limites claros de operação antes de avançar para ensaios ou montagens.`,
+      p2: `Na prática laboratorial, escolar e industrial, o alinhamento entre as leis físicas fundamentais, normas técnicas internacionais (IEC, ISO) e procedimentos de verificação no terreno elimina a maior parte das falhas registadas durante comissionamento. Cada ponto de ligação ou medição deve ser validado com instrumentos calibrados e registado em ficha própria, facilitando intervenções futuras, reduzindo o tempo médio de diagnóstico e garantindo rastreabilidade técnica completa.`,
+      exampleTitle: 'Estudo de Caso 1 — Dimensionamento e Medição Prática',
+      exampleText: `Considere-se uma instalação ou bancada didática envolvendo ${cleanTopic} que apresentava leituras instáveis e falhas recorrentes durante os ensaios práticos. Ao medir os parâmetros reais de entrada, identificar desvios de 18% acima do valor nominal em picos de solicitação e corrigir ligações e calibrações, a fiabilidade operacional subiu de 88,4% para 99,2% nos ciclos seguintes, reduzindo significativamente as perdas de energia e o desgaste dos componentes.`,
+      tableTitle: 'Parâmetros de Referência e Tolerâncias',
+      columns: ['Parâmetro Técnico', 'Valor de Referência', 'Tolerância Admissível', 'Instrumento de Medição'],
       rows: [
-        ['Regime Nominal Contínuo', '100% da Carga de Projeto', '± 5% em regime permanente', 'Analisador / Manómetro calibrado'],
-        ['Margem de Sobrecarga Temporária', '125% a 145% (curta duração)', 'Sem deformação ou disparo indevido', 'Registo térmico e cronómetro'],
-        ['Integridade de Isolamento / Vedação', 'Conforme classe nominal', 'Zero fugas ou descargas parciais', 'Megóhmetro / Teste de estanqueidade'],
-        ['Temperatura Máxima de Operação', 'Até 70 °C no invólucro', 'Elevação máxima ΔT ≤ 35 K', 'Câmara termográfica infravermelha'],
+        ['Regime Nominal Contínuo', '100% da Carga Nominal', '± 5% em regime permanente', 'Multímetro / Analisador calibrado'],
+        ['Margem de Solicitação Máxima', '125% em pico breve', 'Sem deformação ou disparo', 'Registo térmico e cronómetro'],
+        ['Integridade de Isolamento', 'Conforme classe nominal', 'Sem fugas ou descargas', 'Megóhmetro / Ensaio dielétrico'],
+        ['Temperatura Limite de Serviço', 'Até 70 °C no invólucro', 'Elevação máx. ΔT <= 35 K', 'Câmara termográfica IV'],
       ],
     },
     {
-      heading: `Capítulo Técnico B — Arquitetura Interna, Seleção de Materiais e Montagem de ${topic}`,
-      p1: `A seleção criteriosa dos materiais construtivos utilizados em ${topic} determina tanto a resistência mecânica como a estabilidade eletromagnética, química ou hidráulica do equipamento ao longo de toda a sua vida útil. Em enrolamentos condutores e barramentos de potência, o cobre eletrolítico de elevada pureza minimiza as perdas ôhmicas e reduz o aquecimento interno, enquanto núcleos em aço-silício laminado com chapas isoladas entre si atenuam drasticamente as correntes parasitas de Foucault. Da mesma forma, em conjuntos mecânicos e atuadores, hastes em aço retificado com revestimento em crómio duro resistem à corrosão atmosférica e ao desgaste por atrito repetitivo contra as buchas guia em bronze sinterizado.`,
-      p2: `Durante a fase de montagem e integração no sistema principal, a atenção aos detalhes construtivos — como o torque correto dos parafusos de fixação, a ausência de tensões mecânicas nos cabos ou tubagens de alimentação e o encaminhamento separado entre circuitos de potência e comando — evita interferências e afrouxamentos provocados por vibração contínua. A aplicação de terminais pré-isolados adequados à secção do condutor ou conexões rápidas certificadas assegura baixa resistência de contacto e facilidade de substituição modular quando um subconjunto atinge o fim do ciclo de desgaste previsto pelo plano de engenharia.`,
-      exampleTitle: `Caso Prático Real 2 — Substituição de Materiais e Melhoria de Fiabilidade`,
-      exampleText: `Numa linha de montagem sujeita a humidade elevada e ciclos contínuos de arranque e paragem, componentes ligados a ${topic} apresentavam oxidação nos contactos e desgaste prematuro das vedações a cada quatro meses. Ao migrar para componentes com invólucro protegido (IP65), vedantes em fluoroelastómero (Viton), parafusos em aço inoxidável e ligações de cobre estanhado com proteção anticorrosiva, o intervalo médio entre falhas aumentou em mais de três vezes. O investimento adicional inicial de 14% no custo das peças foi totalmente amortizado em menos de cinco meses através da eliminação das paragens de linha e da redução de sucata no início de turno.`,
-      tableTitle: `Matriz de Materiais Construtivos e Desempenho — ${topic}`,
-      columns: ['Subconjunto', 'Material Recomendado', 'Função Crítica', 'Modo de Falha Prevenido'],
+      heading: 'Estrutura Interna, Materiais e Constituição',
+      p1: `A seleção criteriosa dos materiais utilizados em ${cleanTopic} determina tanto a estabilidade elétrica e mecânica como a durabilidade ao longo de todo o ciclo de vida. Condutores de cobre eletrolítico minimizam as perdas ôhmicas e reduzem o aquecimento interno, enquanto materiais isolantes e dielétricos de elevada rigidez previnem fugas de carga ou arcos elétricos indesejados entre elementos próximos.`,
+      p2: `Durante a montagem e integração física, a atenção ao acabamento das superfícies, à ausência de tensões mecânicas nos cabos ou suportes e à separação clara entre zonas isoladas e partes ativas evita interferências eletrostáticas, maus contactos e afrouxamentos provocados por vibração ou variação térmica.`,
+      exampleTitle: 'Estudo de Caso 2 — Seleção de Materiais e Fiabilidade',
+      exampleText: `Num ambiente sujeito a humidade elevada e variações térmicas frequentes, elementos ligados a ${cleanTopic} sofriam oxidação nos contactos e perda de isolamento em poucos meses. A transição para condutores estanhados, isoladores poliméricos de alta estabilidade e fixações resistentes à corrosão triplicou o intervalo médio entre intervenções de manutenção.`,
+      tableTitle: 'Matriz de Materiais e Desempenho Funcional',
+      columns: ['Subconjunto', 'Material Recomendado', 'Função Principal', 'Falha Prevenida'],
       rows: [
-        ['Condutores / Circuitos Ativos', 'Cobre eletrolítico / Latão', 'Condução com baixa resistência', 'Sobreaquecimento e oxidação'],
-        ['Estrutura / Corpo Principal', 'Aço tratado / Alumínio anodizado', 'Rigidez estrutural e blindagem', 'Deformação e corrosão'],
-        ['Elementos de Vedação / Isolamento', 'Polímeros técnicos / Elastómeros', 'Estanqueidade e rigidez dielétrica', 'Fugas de fluido ou curto-circuito'],
-        ['Fixadores e Bornes', 'Aço inox e ligas de latão', 'Aperto mecânico estável', 'Afrouxamento por vibração'],
+        ['Condutores Ativos', 'Cobre eletrolítico / Latão', 'Condução com baixa perda', 'Aquecimento e oxidação'],
+        ['Corpo / Estrutura', 'Aço tratado / Alumínio', 'Rigidez mecânica e suporte', 'Deformação e corrosão'],
+        ['Isolamento / Dielétrico', 'Polímeros e elastómeros', 'Rigidez dielétrica e vedação', 'Descargas e fugas de carga'],
+        ['Terminais e Fixações', 'Aço inox e ligas latão', 'Aperto mecânico estável', 'Maus contactos por vibração'],
       ],
     },
     {
-      heading: `Capítulo Técnico C — Diagnóstico de Avarias, Ensaios e Manutenção Preditiva`,
-      p1: `Um programa eficaz de manutenção aplicada a ${topic} não se limita a substituir peças depois de uma avaria ocorrer; pelo contrário, combina inspeções visuais sistemáticas, medições periódicas de parâmetros elétricos ou mecânicos e análise de tendências para antecipar anomalias antes que provoquem paragem total. O aumento gradual de temperatura num borne mal apertado, pequenas variações no tempo de resposta de uma válvula ou o incremento da corrente absorvida em vazio são sinais precoces mensuráveis que denunciam desgaste de rolamentos, perda de lubrificação ou deterioração do isolamento interno.`,
-      p2: `Para que as equipas técnicas atuem com rapidez e segurança, todos os procedimentos de diagnóstico devem seguir uma árvore lógica de verificação, começando sempre pelo isolamento seguro das fontes de energia (bloqueio e etiquetagem LOTO), confirmação de ausência de pressão residual ou tensão elétrica, e só então avanço para testes com multímetro, pinça amperimétrica, manómetro diferencial ou megóhmetro. Cada ocorrência resolvida deve ser documentada com causa raiz, ação corretiva aplicada e peça substituída, alimentando o histórico técnico que orienta a renovação preventiva de componentes críticos.`,
-      exampleTitle: `Caso Prático Real 3 — Diagnóstico Sistemático e Redução do Tempo de Paragem`,
-      exampleText: `Durante uma campanha de manutenção preditiva num conjunto industrial envolvendo ${topic}, a inspeção termográfica revelou um ponto quente de 89 °C num terminal de potência cujo limite nominal era de 60 °C, enquanto o registo de ciclos indicava oscilações intermitentes de atuação. Seguindo o protocolo de bloqueio seguro, a equipa abriu o compartimento, detetou um parafuso de fixação com perda parcial de aperto devido a ciclos térmicos repetidos e micro-fissuras num condutor auxiliar. A limpeza da superfície de contacto, reaplicação de massa condutora, reaperto com chave dinamométrica calibrada e substituição preventiva do cabo corrigiram o defeito em 35 minutos durante uma janela programada, evitando um incêndio elétrico ou perda de produção de um turno completo.`,
-      tableTitle: `Guia Rápido de Diagnóstico de Falhas — ${topic}`,
-      columns: ['Sintoma Observado', 'Causa Mais Provável', 'Teste de Confirmação', 'Ação Corretiva Imediata'],
+      heading: 'Diagnóstico de Falhas, Ensaios e Controlo',
+      p1: `Um programa eficaz de verificação aplicada a ${cleanTopic} combina inspeções visuais sistemáticas, medições periódicas de grandezas elétricas ou mecânicas e comparação de tendências para antecipar desvios antes que provoquem paragem ou erro experimental. Pequenas variações na resistência de contacto, acumulação de poeira humedecida sobre isoladores ou oscilações de tensão na fonte denunciam degradação precoce.`,
+      p2: `Para que técnicos e estudantes atuem com segurança, todo o diagnóstico deve seguir uma sequência lógica: desenergização segura, verificação de ausência de carga residual ou tensão, e só depois medição controlada com multímetro, pinça amperimétrica ou eletroscópio calibrado. Cada ocorrência registada com causa raiz e ação corretiva consolida o domínio prático sobre o tema.`,
+      exampleTitle: 'Estudo de Caso 3 — Diagnóstico Sistemático em Terreno',
+      exampleText: `Durante uma inspeção preventiva numa montagem associada a ${cleanTopic}, a termografia identificou um aquecimento localizado de 89 °C num terminal cujo limite era de 60 °C. Após desenergizar o circuito, detetou-se um borne parcialmente frouxo por dilatação térmica; a limpeza da superfície e o reaperto ao binário nominal resolveram a anomalia em 35 minutos, evitando falha permanente.`,
+      tableTitle: 'Guia Prático de Diagnóstico e Correção',
+      columns: ['Sintoma Observado', 'Causa Mais Provável', 'Teste de Confirmação', 'Ação Corretiva'],
       rows: [
-        ['Aquecimento anormal localizado', 'Mau contacto / sobrecarga contínua', 'Termografia + medição de corrente', 'Reaperto ao binário e revisão da carga'],
-        ['Atuação lenta ou intermitente', 'Atrito interno / queda de alimentação', 'Medição de pressão ou tensão na carga', 'Limpeza, lubrificação e ajuste da fonte'],
-        ['Disparo imediato da proteção', 'Curto-circuito / falha de isolamento', 'Teste de continuidade e megóhmetro', 'Isolar ramal defeituoso e substituir peça'],
-        ['Ruído ou vibração excessiva', 'Desalinhamento / folga em rolamento', 'Inspeção mecânica e análise acústica', 'Realinhar fixações e trocar elementos gastos'],
+        ['Aquecimento localizado', 'Mau contacto / sobrecarga', 'Termografia + amperímetro', 'Reaperto e revisão da carga'],
+        ['Comportamento instável', 'Humidade / fuga dielétrica', 'Limpeza e medição com megóhmetro', 'Secagem e reforço de isolamento'],
+        ['Corte imediato de circuito', 'Curto-circuito / falha de isolação', 'Continuidade e inspeção visual', 'Isolar ramal e substituir peça'],
+        ['Queda acentuada de rendimento', 'Perdas ôhmicas ou atrito', 'Medição de queda de tensão', 'Limpeza de contactos e alinhamento'],
       ],
     },
     {
-      heading: `Capítulo Técnico D — Segurança Operacional, Economia de Energia e Plano de Melhoria`,
-      p1: `A integração segura de ${topic} no ambiente operacional exige atenção simultânea à proteção das pessoas, à preservação dos equipamentos e à eficiência energética de longo prazo. Sistemas bem dimensionados e corretamente protegidos consomem menos energia reativa ou ar comprimido desperdiçado por fugas, operam com temperaturas mais baixas e oferecem proteção automática rápida contra contactos indiretos, sobrepressões ou bloqueios mecânicos. Em instalações modernas, a simples eliminação de microfugas em redes pneumáticas ou a correção do fator de potência junto a cargas indutivas reduz frequentemente entre 12% e 22% da fatura energética mensal sem sacrificar capacidade produtiva.`,
-      p2: `Por fim, a sustentabilidade técnica de qualquer solução baseada em ${topic} depende da capacitação contínua dos operadores e técnicos de manutenção, bem como da disponibilidade de esquemas atualizados, lista de peças sobressalentes críticas e indicadores objetivos de desempenho (como MTBF — Tempo Médio Entre Falhas e MTTR — Tempo Médio Para Reparação). Ao transformar o conhecimento técnico em rotinas claras de inspeção e melhoria contínua, a organização assegura conformidade legal, protege os seus colaboradores e garante retorno financeiro consistente ao longo de todo o ciclo de vida dos ativos.`,
-      exampleTitle: `Caso Prático Real 4 — Otimização Energética e Conformidade em Auditoria`,
-      exampleText: `Uma instalação comercial e técnica de médio porte aplicou um plano de 90 dias focado em eficiência e segurança para sistemas associados a ${topic}. Na primeira etapa, foram corrigidas ligações à terra fora da norma (<10 Ω), instalados dispositivos de proteção coordenados e eliminadas perdas parasitas detetadas em ensaios em vazio. Na segunda etapa, os técnicos receberam formação prática sobre leitura de curvas características e procedimentos de inspeção mensal com lista de verificação padronizada. Ao fim do trimestre, além da aprovação sem ressalvas na auditoria externa de segurança, o consumo específico de energia caiu 16,5% e o índice de retrabalho operacional foi reduzido a zero.`,
-      tableTitle: `Indicadores de Segurança, Eficiência e Retorno — ${topic}`,
-      columns: ['Indicador (KPI)', 'Antes da Otimização', 'Após Aplicação Técnica', 'Meta Sustentável'],
+      heading: 'Segurança, Eficiência Energética e Aplicações',
+      p1: `A aplicação segura de ${cleanTopic} exige proteção simultânea das pessoas, preservação dos equipamentos e racionalização da energia utilizada. Circuitos bem dimensionados, devidamente ligados à terra e equipados com proteção diferencial reduzem riscos de choque elétrico, descargas eletrostáticas perigosas e desperdícios energéticos por perdas reativas ou aquecimento.`,
+      p2: `Além dos ganhos de segurança, o domínio conceptual de ${cleanTopic} permite otimizar projetos reais na indústria, nos transportes, na eletrónica e no ensino científico. Ao unir base teórica sólida com boas práticas de ensaio e leitura de indicadores, obtém-se desempenho previsível e sustentável a longo prazo.`,
+      exampleTitle: 'Estudo de Caso 4 — Segurança e Otimização Operacional',
+      exampleText: `Uma unidade técnica implementou um plano de 90 dias focado em segurança e eficiência para sistemas ligados a ${cleanTopic}. Foram corrigidas ligações equipotenciais, normalizados procedimentos de ensaio e eliminadas perdas em vazio. Ao fim do trimestre, o desperdício energético caiu 16,5% e as não conformidades de inspeção baixaram para zero.`,
+      tableTitle: 'Indicadores de Segurança e Eficiência',
+      columns: ['Indicador (KPI)', 'Cenário Inicial', 'Após Otimização', 'Meta Recomendada'],
       rows: [
-        ['Disponibilidade do Equipamento', '88,5%', '99,1%', '≥ 98,5% anual'],
-        ['Perdas / Desperdício Energético', '19,0%', '4,5%', '≤ 5,0%'],
-        ['Tempo Médio de Diagnóstico (MTTR)', '140 min', '32 min', '≤ 45 min'],
-        ['Conformidade em Inspeção Técnica', '72%', '100%', '100% contínuo'],
+        ['Disponibilidade Operacional', '88,5%', '99,1%', '>= 98,5% anual'],
+        ['Perdas Energéticas', '19,0%', '4,5%', '<= 5,0%'],
+        ['Tempo Médio de Diagnóstico', '140 min', '32 min', '<= 45 min'],
+        ['Conformidade em Auditoria', '72%', '100%', '100% contínuo'],
+      ],
+    },
+    {
+      heading: 'Casos Comparativos e Exercícios de Aplicação',
+      p1: `A comparação direta entre diferentes regimes de funcionamento em ${cleanTopic} consolida a compreensão das variáveis que governam o fenómeno na prática. Analisar o efeito da distância entre cargas, da secção do condutor ou da variação da tensão aplicada permite prever com rigor o comportamento de qualquer montagem experimental ou equipamento real.`,
+      p2: `Quando se documentam exercícios resolvidos passo a passo juntamente com parâmetros medidos em laboratório, estudantes e engenheiros criam critérios rápidos para validar ordens de grandeza e identificar imediatamente resultados incoerentes durante cálculos ou ensaios.`,
+      exampleTitle: 'Estudo de Caso 5 — Comparação Quantitativa de Regimes',
+      exampleText: `Ao comparar duas configurações distintas de ${cleanTopic} sob a mesma fonte de referência, verificou-se que duplicar a secção condutora reduziu a resistência em 50% e diminuiu as perdas por efeito Joule para metade, demonstrando diretamente a ligação entre teoria física e economia prática de energia.`,
+      tableTitle: 'Quadro Comparativo de Cenários Experimentais',
+      columns: ['Cenário Avaliado', 'Grandeza Dominante', 'Efeito Observado', 'Conclusão Prática'],
+      rows: [
+        ['Configuração Base (1x)', 'Valor nominal padrão', 'Referência estável', 'Ponto de partida calibrado'],
+        ['Variação de Geometria (2x)', 'Redução de perdas internas', 'Maior eficiência global', 'Favorece secções adequadas'],
+        ['Isolamento Reforçado', 'Aumento da rigidez dielétrica', 'Ausência de descargas', 'Essencial em alta tensão'],
+        ['Controlo Automatizado', 'Monitorização contínua', 'Estabilidade térmica', 'Reduz intervenção manual'],
+      ],
+    },
+    {
+      heading: 'Normas Técnicas, Documentação e Tendências Futuras',
+      p1: `A padronização documental em projetos que envolvem ${cleanTopic} assegura que qualquer equipa técnica consiga interpretar esquemas, repetir ensaios com exatidão e manter níveis elevados de segurança ao longo dos anos. Referências claras a normas IEC, ISO e recomendações laboratoriais garantem linguagem técnica universal.`,
+      p2: `As tendências contemporâneas apontam para maior integração de sensores digitais, medição não invasiva e monitorização preditiva em tempo real, elevando simultaneamente a precisão científica e a eficiência energética das instalações modernas.`,
+      exampleTitle: 'Estudo de Caso 6 — Modernização com Sensores Digitais',
+      exampleText: `Ao substituir inspeções exclusivamente manuais por sensores contínuos de corrente e temperatura numa bancada de ${cleanTopic}, foi possível detetar desvios de carga em milissegundos, automatizar o registo técnico e aumentar a vida útil dos componentes críticos em mais de 40%.`,
+      tableTitle: 'Roadmap de Evolução Técnica e Digitalização',
+      columns: ['Etapa', 'Recurso Aplicado', 'Benefício Mensurável', 'Horizonte'],
+      rows: [
+        ['Fase 1 — Normalização', 'Esquemas e etiquetas padrão', 'Rastreabilidade total', 'Imediato'],
+        ['Fase 2 — Instrumentação', 'Sensores digitais calibrados', 'Leituras com alta exatidão', 'Curto prazo'],
+        ['Fase 3 — Automação', 'Proteções e alarmes inteligentes', 'Prevenção automática de falhas', 'Médio prazo'],
+        ['Fase 4 — Otimização', 'Histórico preditivo contínuo', 'Redução máxima de custos', 'Longo prazo'],
       ],
     },
   ];
 
+  const figureCommentaries = [
+    (figNum: number, figTitle: string) =>
+      `A Figura ${figNum} (${figTitle}) detalha fisicamente os elementos essenciais do sistema, mostrando a interação real entre componentes e grandezas envolvidas.`,
+    (figNum: number, figTitle: string) =>
+      `Na Figura ${figNum} (${figTitle}) encontram-se representados os pontos críticos de funcionamento e medição, permitindo relacionar diretamente a teoria com o comportamento observado na prática.`,
+    (figNum: number, figTitle: string) =>
+      `Por meio da Figura ${figNum} (${figTitle}), visualiza-se claramente a organização estrutural e as zonas de proteção que asseguram estabilidade e fiabilidade durante a operação.`,
+    (figNum: number, figTitle: string) =>
+      `A representação da Figura ${figNum} (${figTitle}) sintetiza as ligações principais e os fenómenos dominantes, servindo de referência rápida para ensaios e verificações.`,
+  ];
+
   let loopIdx = 0;
+  let chapterCounter = 4; // Capítulos iniciais costumam usar 1..3
   while (accumulatedWords < requiredWords && loopIdx < 10) {
     const tpl = chapterTemplates[loopIdx % chapterTemplates.length];
-    const suffixNum = loopIdx >= chapterTemplates.length ? ` (Análise Aprofundada ${Math.floor(loopIdx / chapterTemplates.length) + 1})` : '';
+    const chapterNum = chapterCounter + loopIdx;
     const remainingBeforeChapter = requiredWords - accumulatedWords;
+    const chapterTitle = `Capítulo ${chapterNum} — ${tpl.heading}`;
     const chapterBlocks: DocumentBlock[] = [
-      { type: 'heading', title: `${tpl.heading}${suffixNum}` },
+      { type: 'heading', title: chapterTitle },
       { type: 'paragraph', text: tpl.p1 },
     ];
 
@@ -557,10 +691,11 @@ function buildHighDensityExpansionChapters(
       if (loopIdx % 2 === 0) {
         figSeq += 1;
         const diagKind = secondaryKindsPool[loopIdx % secondaryKindsPool.length];
-        const diagBlk = createDomainDiagramBlock(`${topic} — ${tpl.heading}`, figSeq, palette, diagKind);
+        const diagBlk = createDomainDiagramBlock(`${cleanTopic} — ${tpl.heading}`, figSeq, palette, diagKind);
+        const commentaryFn = figureCommentaries[loopIdx % figureCommentaries.length];
         chapterBlocks.push({
           type: 'paragraph',
-          text: `Como se observa na Figura ${figSeq} (${diagBlk.title}), a disposição coordenada dos subconjuntos, proteções e fluxos de energia ou sinal permite identificar rapidamente os pontos críticos de inspeção e garantir operação fiável dentro dos limites de projeto.`,
+          text: commentaryFn(figSeq, diagBlk.title || 'Esquema Técnico'),
         });
         chapterBlocks.push(diagBlk);
       }
@@ -971,16 +1106,22 @@ function auditAndRepairBlueprint(
         }
       }
 
-      // Garantir citação explícita no texto para todas as figuras
+      // Garantir citação explícita no texto para todas as figuras com redação variada
       const figureBlocks = next.blocks.filter((b) => b.figureNumber && b.caption);
       const allBodyText = next.blocks.map((b) => `${b.text || ''} ${(b.items || []).join(' ')}`).join(' ');
-      figureBlocks.forEach((fb) => {
+      const uniqueCiteTemplates = [
+        (tag: string, desc: string) => `A ${tag} (${desc}) ilustra os elementos físicos fundamentais em operação e a relação entre os parâmetros observados.`,
+        (tag: string, desc: string) => `Na ${tag} (${desc}) visualizam-se com clareza os componentes envolvidos e o comportamento esperado durante o ensaio.`,
+        (tag: string, desc: string) => `Observando a ${tag} (${desc}), torna-se evidente como cada parte contribui para o resultado final e para a segurança do sistema.`,
+      ];
+      figureBlocks.forEach((fb, fIdx) => {
         const figTag = `Figura ${fb.figureNumber}`;
         if (!new RegExp(`\\b${figTag}\\b`, 'i').test(allBodyText)) {
           const idx = next.blocks.indexOf(fb);
+          const desc = (fb.caption || 'Esquema Técnico').replace(/^Figura\s+\d+\s*[-:]\s*/i, '');
           const citePara: DocumentBlock = {
             type: 'paragraph',
-            text: `Conforme demonstrado na ${figTag} (${fb.caption?.replace(/^Figura\s+\d+\s*[-:]\s*/i, '')}), a organização estruturada dos componentes e etapas permite validar visualmente a relação entre critérios técnicos, execução prática e segurança operacional.`,
+            text: uniqueCiteTemplates[fIdx % uniqueCiteTemplates.length](figTag, desc),
           };
           next.blocks.splice(Math.max(0, idx), 0, citePara);
           fixed.push(`Inserida citação textual para ${figTag}`);
@@ -989,9 +1130,9 @@ function auditAndRepairBlueprint(
 
       if (next.references.length === 0) {
         next.references = [
-          `Guia Técnico e Normativo Aplicado a ${next.title} — Edição Técnica Atualizada (2026).`,
+          `Guia Técnico e Normativo Aplicado a ${sanitizeNoSaraText(next.title)} — Edição Técnica Atualizada (2026).`,
           'Normas Internacionais de Qualidade, Segurança e Gestão Documental (ISO / IEC).',
-          `Estúdio SARA — Documentação e Análise Estruturada para ${next.authorOrOrg || 'Equipa Técnica'}.`,
+          `Manual Técnico de Referência — ${sanitizeNoSaraText(next.authorOrOrg || 'Equipa Técnica') || 'Equipa Técnica'}.`,
         ];
         fixed.push('Adicionada secção de Referências');
       }
@@ -1077,6 +1218,78 @@ function auditAndRepairBlueprint(
     checks.push({ id: 'excel_cols', label: 'Colunas específicas adaptadas ao tema', ok: next.sheets.length > 0 });
   }
 
+  // Sanitização rigorosa: PROIBIDO conter "SARA" / "Estúdio SARA" / "SARA diz" dentro do documento
+  next.title = sanitizeNoSaraText(next.title) || 'Documento Técnico';
+  if (next.subtitle) next.subtitle = sanitizeNoSaraText(next.subtitle);
+  if (next.authorOrOrg) {
+    const cleanAuthor = sanitizeNoSaraText(next.authorOrOrg);
+    next.authorOrOrg = cleanAuthor || 'Documento Técnico';
+  } else {
+    next.authorOrOrg = 'Documento Técnico';
+  }
+  next.references = next.references
+    .map((r) => sanitizeNoSaraText(r))
+    .filter(Boolean);
+
+  next.blocks = next.blocks.map((blk) => {
+    const b: DocumentBlock = { ...blk };
+    if (b.title) b.title = sanitizeNoSaraText(b.title);
+    if (b.text) b.text = sanitizeNoSaraText(b.text);
+    if (b.caption) b.caption = sanitizeNoSaraText(b.caption);
+    if (Array.isArray(b.items)) b.items = b.items.map((it) => sanitizeNoSaraText(it));
+    if (b.leftColumn) {
+      b.leftColumn = {
+        title: sanitizeNoSaraText(b.leftColumn.title),
+        items: (b.leftColumn.items || []).map((it) => sanitizeNoSaraText(it)),
+      };
+    }
+    if (b.rightColumn) {
+      b.rightColumn = {
+        title: sanitizeNoSaraText(b.rightColumn.title),
+        items: (b.rightColumn.items || []).map((it) => sanitizeNoSaraText(it)),
+      };
+    }
+    if (b.table) {
+      b.table = {
+        ...b.table,
+        title: b.table.title ? sanitizeNoSaraText(b.table.title) : b.table.title,
+        columns: (b.table.columns || []).map((c) => sanitizeNoSaraText(c)),
+        rows: (b.table.rows || []).map((r) => r.map((cell) => (typeof cell === 'string' ? sanitizeNoSaraText(cell) : cell))),
+      };
+    }
+    if (b.diagram) {
+      b.diagram = {
+        ...b.diagram,
+        title: sanitizeNoSaraText(b.diagram.title),
+        caption: b.diagram.caption ? sanitizeNoSaraText(b.diagram.caption) : b.diagram.caption,
+        svgMarkup: b.diagram.svgMarkup ? sanitizeSvgNoSara(b.diagram.svgMarkup) : b.diagram.svgMarkup,
+        nodes: (b.diagram.nodes || []).map((nd) => ({
+          ...nd,
+          title: sanitizeNoSaraText(nd.title),
+          detail: nd.detail ? sanitizeNoSaraText(nd.detail) : nd.detail,
+        })),
+      };
+    }
+    return b;
+  });
+
+  next.slides = next.slides.map((sl) => ({
+    ...sl,
+    title: sanitizeNoSaraText(sl.title),
+    subtitle: sl.subtitle ? sanitizeNoSaraText(sl.subtitle) : sl.subtitle,
+    bodyText: sl.bodyText ? sanitizeNoSaraText(sl.bodyText) : sl.bodyText,
+    callout: sl.callout ? sanitizeNoSaraText(sl.callout) : sl.callout,
+    bullets: sl.bullets ? sl.bullets.map((b) => sanitizeNoSaraText(b)) : sl.bullets,
+    diagram: sl.diagram
+      ? {
+          ...sl.diagram,
+          title: sanitizeNoSaraText(sl.diagram.title),
+          caption: sl.diagram.caption ? sanitizeNoSaraText(sl.diagram.caption) : sl.diagram.caption,
+          svgMarkup: sl.diagram.svgMarkup ? sanitizeSvgNoSara(sl.diagram.svgMarkup) : sl.diagram.svgMarkup,
+        }
+      : sl.diagram,
+  }));
+
   const audit: DocumentQualityAudit = {
     passed: checks.every((c) => c.ok),
     checks,
@@ -1121,10 +1334,8 @@ function buildAdaptiveFallbackBlueprint(params: {
   });
 
   const cleanTitle = siteContext?.title
-    ? `${siteContext.title}`
-    : request.topic
-        .replace(/^(?:por\s+favor[,\s]+)?(?:sara[,\s]+)?(?:cria|faz|gera|elabora|prepara)\s+(?:um|uma)\s+(?:pdf|slide|slides|apresentacao|powerpoint|documento|word|excel|planilha)\s*(?:de\s+\d+\s+\w+\s*)?(?:sobre\s+|de\s+|para\s+)?/i, '')
-        .trim() || 'Documento Técnico Estúdio SARA';
+    ? sanitizeNoSaraText(siteContext.title)
+    : stripUserCommandToCleanTopic(request.topic) || 'Documento Técnico';
 
   const title = cleanTitle.charAt(0).toUpperCase() + cleanTitle.slice(1);
   const siteLines = (siteContext?.summaryText || '')
@@ -1222,7 +1433,7 @@ function buildAdaptiveFallbackBlueprint(params: {
         layout: 'closing_cta',
         title: 'Conclusão e Próximos Passos',
         bodyText: `Aplicar os critérios de ${title} de forma contínua.`,
-        callout: 'Apresentação gerada pela SARA v4.0.',
+        callout: 'Síntese final preparada para aplicação imediata.',
       },
     ];
     slides = ensureSlideCountAndVariation(
@@ -1366,7 +1577,7 @@ function buildAdaptiveFallbackBlueprint(params: {
     references: [
       `Documentação Técnica e Normativa de Referência sobre ${title} (2026).`,
       'Padrões Internacionais de Engenharia, Gestão e Qualidade Documental (ISO/IEC).',
-      `Relatório Estruturado SARA v4.0 — ${userName}.`,
+      `Documento Técnico Estruturado — ${sanitizeNoSaraText(userName) || 'Autor'}.`,
     ],
     sourceSiteName: siteContext?.title,
     createdAt: new Date().toISOString(),
@@ -1453,8 +1664,8 @@ export async function planAdaptiveDocument(params: {
         ? raw.complexity
         : request.complexityHint || 'complex';
 
-    const title = String(raw.title || siteContext?.title || 'Documento Estúdio SARA').trim();
-    const subtitle = String(raw.subtitle || '').trim();
+    const title = sanitizeNoSaraText(String(raw.title || siteContext?.title || stripUserCommandToCleanTopic(request.topic))).trim() || 'Documento Técnico';
+    const subtitle = sanitizeNoSaraText(String(raw.subtitle || '')).trim();
     const nowDate = new Date().toLocaleDateString('pt-PT', {
       day: '2-digit',
       month: 'long',

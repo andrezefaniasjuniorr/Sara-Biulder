@@ -117,9 +117,16 @@ export const GeneratedDocumentCard: React.FC<GeneratedDocumentCardProps> = ({
             </div>
           </div>
         </div>
-        <span className="px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-400/30 text-[10px] font-mono text-cyan-200 shrink-0">
-          {THEME_LABELS[doc.themeCategory] || 'Adaptativo'}
-        </span>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {doc.versionNumber && (
+            <span className="px-2 py-0.5 rounded bg-violet-500/20 border border-violet-400/35 text-[10px] font-mono text-violet-200">
+              Versão {doc.versionNumber}
+            </span>
+          )}
+          <span className="px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-400/30 text-[10px] font-mono text-cyan-200">
+            {THEME_LABELS[doc.themeCategory] || 'Adaptativo'}
+          </span>
+        </div>
       </div>
 
       <div className="p-2.5 rounded-lg bg-[#05080F] border border-[#1E2433] text-[11px] text-[#CBD5E1] leading-relaxed flex items-start gap-2">

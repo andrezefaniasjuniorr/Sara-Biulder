@@ -18,6 +18,15 @@ function escXml(raw: string): string {
     .replace(/"/g, '&quot;');
 }
 
+export function sanitizeSvgNoSara(raw: string): string {
+  return String(raw || '')
+    .replace(/\best[uú]dio\s+sara\b/gi, 'Sistema Técnico')
+    .replace(/\bsara\s+v\d+(?:\.\d+)?\b/gi, 'Edição Técnica')
+    .replace(/\b(?:a\s+|da\s+|pela\s+|com\s+a\s+|para\s+a\s+)?sara\b(?:\s+(?:explica|diz|mostra|criou|gerou|apresenta))?/gi, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
 const BANNED_TEMPLATE_MARKERS = [
   'entrada & análise',
   'entrada & analise',
@@ -36,17 +45,37 @@ const BANNED_TEMPLATE_MARKERS = [
   'estruturacao tecnica',
   'execução validada',
   'execucao validada',
+  'saida util',
+  'carga / medicao',
+  'nucleo funcional',
+  '01 entrada',
+  '02 processamento',
+  '03 controlo',
+  '04 entrega',
 ];
 
 export function containsBannedFourBoxTemplate(svgOrText: string | undefined | null): boolean {
-  const norm = String(svgOrText || '')
+  const withoutComments = String(svgOrText || '').replace(/<!--[\s\S]*?-->/g, ' ');
+  const norm = withoutComments
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
-  return BANNED_TEMPLATE_MARKERS.some((marker) => {
+  if (BANNED_TEMPLATE_MARKERS.some((marker) => {
     const mNorm = marker.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
     return norm.includes(mNorm);
-  });
+  })) {
+    return true;
+  }
+  // Rejeita fluxogramas genéricos "ENTRADA -> PROCESSAMENTO -> SAÍDA" / "ENTRADA -> ... -> SAÍDA"
+  if (
+    (/\bentrada\b/.test(norm) && /\bprocessamento\b/.test(norm)) ||
+    />\s*entrada\s*</.test(norm) ||
+    />\s*saida\s*</.test(norm) ||
+    /\bentrada\s*[-=]*>\s*.*\bsaida\b/.test(norm)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -78,6 +107,21 @@ export function inferDetailedDiagramSubject(
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
+
+  const hasElectrostatics = /\b(eletrostatica|cargas?\s+em\s+repouso|cargas?\s+paradas?|bastao\s+eletrizado|eletrizacao|atrito\s+eletrico|lei\s+de\s+coulomb|eletroscopio|triboeletrico)\b/.test(combined);
+  const hasElectrodynamics = /\b(eletrodinamica|cargas?\s+em\s+movimento|corrente\s+eletrica\s+continua|fluxo\s+de\s+eletroes|deriva\s+de\s+eletroes|pilha\s+e\s+lampada|circuito\s+fechado)\b/.test(combined);
+  if (
+    (hasElectrostatics && hasElectrodynamics) ||
+    (/\b(eletrostatica|eletrodinamica)\b/.test(combined) && /\b(diferenca|comparac|versus|vs\b|lado\s+a\s+lado)\b/.test(combined))
+  ) {
+    return 'electrostatics_vs_electrodynamics';
+  }
+  if (hasElectrostatics) {
+    return 'electrostatics';
+  }
+  if (hasElectrodynamics) {
+    return 'electrodynamics';
+  }
 
   if (/\b(cilindro|pneumatic|atuador|simples acao|dupla acao|valvula\s*3\/2|ar comprimido|mola de retorno|embolo|pistao)\b/.test(combined)) {
     return 'pneumatic_cylinder';
@@ -1240,124 +1284,366 @@ function buildSolarBatterySvg(title: string, palette: DocumentPalette): string {
   );
 }
 
-function deriveDynamicSchematicLabels(topicTitle: string): {
-  coreTitle: string;
-  inputLabel: string;
-  stageLabel: string;
-  outputLabel: string;
-  metricFormula: string;
-} {
-  const clean = String(topicTitle || 'Sistema Técnico')
-    .replace(/^(esquema|diagrama|figura|ilustra[çc][aã]o|explica[çc][aã]o|como funciona)\s+(de|do|da|o|a)?\s*/i, '')
-    .trim();
-  const shortCore = (clean || 'Unidade Principal').slice(0, 34);
-  return {
-    coreTitle: shortCore,
-    inputLabel: `Entrada / Alimentação (${shortCore.slice(0, 16)})`,
-    stageLabel: `Núcleo Funcional (${shortCore.slice(0, 18)})`,
-    outputLabel: `Saída Útil & Proteção`,
-    metricFormula: `η = (P_útil / P_entrada) × 100%`,
-  };
-}
+function buildElectrostaticsSvg(title: string, palette: DocumentPalette): string {
+  const rodCharges = [
+    { x: 132, y: 158, sign: '−' },
+    { x: 172, y: 158, sign: '−' },
+    { x: 212, y: 158, sign: '−' },
+    { x: 252, y: 158, sign: '−' },
+    { x: 292, y: 158, sign: '−' },
+    { x: 332, y: 158, sign: '−' },
+  ]
+    .map(
+      (c) => `<circle cx="${c.x}" cy="${c.y}" r="11" fill="url(#bluePole)" stroke="#FFFFFF" stroke-width="1.6"/>
+      <text x="${c.x}" y="${c.y + 4}" text-anchor="middle" font-family="Arial, sans-serif" font-size="13" font-weight="900" fill="#FFFFFF">${c.sign}</text>`
+    )
+    .join('\n');
 
-function buildDetailedFlowSvg(diagram: DocumentDiagramSpec, palette: DocumentPalette): string {
-  // PROIBIDO usar template padrão de 4 caixas ("01 Entrada & Análise -> ... -> 04 Entrega Final")
-  const explicitValidNodes = (diagram.nodes || [])
-    .filter((nd) => nd && nd.title && !containsBannedFourBoxTemplate(`${nd.title} ${nd.detail}`))
-    .slice(0, 5);
+  const fieldRays = [132, 172, 212, 252, 292, 332]
+    .map(
+      (x) => `<line x1="${x}" y1="184" x2="${x}" y2="230" stroke="#0284C7" stroke-width="1.8" stroke-dasharray="4,3" marker-end="url(#arrowBlue)"/>`
+    )
+    .join('\n');
 
-  if (explicitValidNodes.length >= 2) {
-    const count = explicitValidNodes.length;
-    const startX = 48;
-    const gap = 26;
-    const boxW = Math.floor((824 - gap * (count - 1)) / count);
-
-    const cards = explicitValidNodes
-      .map((nd, i) => {
-        const x = startX + i * (boxW + gap);
-        const y = 148 + (i % 2 === 1 && diagram.kind === 'cycle' ? 32 : 0);
-        const arrow =
-          i < count - 1
-            ? `<line x1="${x + boxW}" y1="${y + 84}" x2="${x + boxW + gap - 4}" y2="${y + 84}" stroke="#0284C7" stroke-width="3" marker-end="url(#arrowBlue)"/>`
-            : '';
-        return `<g filter="url(#shadowSoft)">
-          <rect x="${x}" y="${y}" width="${boxW}" height="176" rx="10" fill="#FFFFFF" stroke="${i === 0 ? '#0284C7' : '#334155'}" stroke-width="2"/>
-          <rect x="${x}" y="${y}" width="${boxW}" height="40" rx="10" fill="${i % 2 === 0 ? 'url(#headerBar)' : 'url(#metalDark)'}"/>
-          <circle cx="${x + 22}" cy="${y + 20}" r="12" fill="#FFFFFF" fill-opacity="0.22"/>
-          <text x="${x + 22}" y="${y + 24}" text-anchor="middle" font-family="monospace" font-size="11" font-weight="800" fill="#FFFFFF">${escXml(String(nd.badge || `0${i + 1}`).slice(0, 5))}</text>
-          <text x="${x + 42}" y="${y + 24}" font-family="Arial, sans-serif" font-size="11.5" font-weight="700" fill="#FFFFFF">${escXml(String(nd.title).slice(0, 18))}</text>
-          <rect x="${x + 12}" y="${y + 52}" width="${boxW - 24}" height="82" rx="6" fill="#F8FAFC" stroke="#E2E8F0"/>
-          <text x="${x + 18}" y="${y + 74}" font-family="Arial, sans-serif" font-size="11" font-weight="700" fill="#0F172A">${escXml(String(nd.title).slice(0, 22))}</text>
-          <text x="${x + 18}" y="${y + 98}" font-family="Arial, sans-serif" font-size="10" fill="#475569">${escXml(String(nd.detail || 'Componente específico').slice(0, 28))}</text>
-          ${screwHead(x + boxW - 14, y + 158, 4.5)}
-        </g>
-        ${arrow}`;
-      })
-      .join('\n');
-
-    const returnLine =
-      diagram.kind === 'cycle'
-        ? `<path d="M 850 356 C 850 404, 68 404, 68 336" fill="none" stroke="#DC2626" stroke-width="2.2" stroke-dasharray="6,4" marker-end="url(#arrowRed)"/>`
-        : '';
-
-    return buildSvgShell(
-      diagram.title || 'Esquema Técnico Dedicado',
-      diagram.caption || 'Representação específica dos componentes e ligações do tema pedido',
-      explicitValidNodes.map((n) => `${n.title}${n.detail ? ` — ${n.detail}` : ''}`),
-      `${cards}\n${returnLine}`,
-      palette
-    );
-  }
-
-  // Fallback específico em corte vetorial único (nunca 4 caixas genéricas)
-  const labels = deriveDynamicSchematicLabels(diagram.title || diagram.caption || 'Sistema Técnico');
   const body = `
-    <!-- Chassis principal em corte vetorial dedicado ao tema -->
+    <!-- Painel esquerdo: Bastão eletrizado atraindo pedaços de papel polarizados -->
     <g filter="url(#shadowSoft)">
-      <rect x="240" y="132" width="440" height="236" rx="14" fill="url(#metalSilver)" stroke="#334155" stroke-width="2.6"/>
-      <rect x="260" y="152" width="400" height="196" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.5"/>
-      ${screwHead(252, 144, 5)}
-      ${screwHead(668, 144, 5)}
-      ${screwHead(252, 356, 5)}
-      ${screwHead(668, 356, 5)}
+      <rect x="44" y="92" width="400" height="316" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.6"/>
+      <text x="64" y="116" font-family="Arial, sans-serif" font-size="12.5" font-weight="800" fill="#0F172A">1. Eletrização por Atrito e Indução (Cargas Paradas)</text>
+
+      <!-- Bastão isolante eletrizado (negativo) -->
+      <rect x="78" y="140" width="290" height="36" rx="18" fill="url(#metalDark)" stroke="#0F172A" stroke-width="2"/>
+      ${rodCharges}
+      <text x="386" y="162" font-family="monospace" font-size="10.5" font-weight="800" fill="#1E293B">v = 0 m/s</text>
+
+      <!-- Linhas de campo eletrostático -->
+      ${fieldRays}
+
+      <!-- Pedaços de papel neutros polarizados a subir -->
+      <g transform="translate(120, 248) rotate(-8)">
+        <rect x="0" y="0" width="54" height="28" rx="4" fill="#FEF3C7" stroke="#D97706" stroke-width="1.8"/>
+        <circle cx="15" cy="9" r="6" fill="#DC2626"/><text x="15" y="12.5" text-anchor="middle" font-size="10" font-weight="900" fill="#FFFFFF">+</text>
+        <circle cx="38" cy="19" r="6" fill="#2563EB"/><text x="38" y="22.5" text-anchor="middle" font-size="10" font-weight="900" fill="#FFFFFF">−</text>
+      </g>
+      <g transform="translate(206, 240) rotate(5)">
+        <rect x="0" y="0" width="58" height="28" rx="4" fill="#FEF3C7" stroke="#D97706" stroke-width="1.8"/>
+        <circle cx="16" cy="9" r="6" fill="#DC2626"/><text x="16" y="12.5" text-anchor="middle" font-size="10" font-weight="900" fill="#FFFFFF">+</text>
+        <circle cx="41" cy="19" r="6" fill="#2563EB"/><text x="41" y="22.5" text-anchor="middle" font-size="10" font-weight="900" fill="#FFFFFF">−</text>
+      </g>
+      <g transform="translate(294, 250) rotate(-5)">
+        <rect x="0" y="0" width="54" height="28" rx="4" fill="#FEF3C7" stroke="#D97706" stroke-width="1.8"/>
+        <circle cx="16" cy="9" r="6" fill="#DC2626"/><text x="16" y="12.5" text-anchor="middle" font-size="10" font-weight="900" fill="#FFFFFF">+</text>
+        <circle cx="39" cy="19" r="6" fill="#2563EB"/><text x="39" y="22.5" text-anchor="middle" font-size="10" font-weight="900" fill="#FFFFFF">−</text>
+      </g>
+
+      <!-- Mesa / Superfície isolante -->
+      <rect x="78" y="316" width="332" height="22" rx="4" fill="url(#metalSilver)" stroke="#64748B" stroke-width="1.5"/>
+      <text x="244" y="331" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" font-weight="700" fill="#0F172A">Superfície Isolante (Papel Polarizado Atraído)</text>
+      <rect x="78" y="352" width="332" height="38" rx="6" fill="#EFF6FF" stroke="#BFDBFE"/>
+      <text x="244" y="375" text-anchor="middle" font-family="monospace" font-size="11.5" font-weight="800" fill="#1E3A8A">Sem circuito fechado: I = 0 A (Cargas em Repouso)</text>
     </g>
 
-    <!-- Entrada / Acoplamento Primário -->
-    <rect x="78" y="214" width="128" height="72" rx="8" fill="url(#metalDark)" stroke="#0F172A" stroke-width="2" filter="url(#shadowSoft)"/>
-    <text x="142" y="246" text-anchor="middle" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#FFFFFF">ENTRADA</text>
-    <text x="142" y="264" text-anchor="middle" font-family="monospace" font-size="10" fill="#93C5FD">${escXml(labels.coreTitle.slice(0, 16))}</text>
-    <line x1="206" y1="250" x2="274" y2="250" stroke="#DC2626" stroke-width="4" marker-end="url(#arrowRed)"/>
+    <!-- Painel direito: Atração vs Repulsão (Lei de Coulomb) -->
+    <g filter="url(#shadowSoft)">
+      <rect x="472" y="92" width="404" height="316" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.6"/>
+      <text x="492" y="116" font-family="Arial, sans-serif" font-size="12.5" font-weight="800" fill="#0F172A">2. Força Eletrostática — Lei de Coulomb</text>
 
-    <!-- Núcleo Interno / Elemento Ativo -->
-    <circle cx="460" cy="250" r="72" fill="#E0F2FE" stroke="#0284C7" stroke-width="3"/>
-    <circle cx="460" cy="250" r="52" fill="url(#headerBar)" stroke="#0F172A" stroke-width="2"/>
-    <text x="460" y="246" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="800" fill="#FFFFFF">${escXml(labels.coreTitle.slice(0, 20))}</text>
-    <text x="460" y="266" text-anchor="middle" font-family="monospace" font-size="10" fill="#DBEAFE">${escXml(labels.metricFormula)}</text>
+      <!-- Atração (+ e -) -->
+      <rect x="494" y="136" width="360" height="106" rx="8" fill="#F0FDF4" stroke="#86EFAC" stroke-width="1.5"/>
+      <text x="510" y="156" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#166534">Sinais Opostos → ATRAÇÃO</text>
+      <circle cx="568" cy="196" r="24" fill="url(#redPole)" stroke="#7F1D1D" stroke-width="2"/>
+      <text x="568" y="203" text-anchor="middle" font-family="Arial, sans-serif" font-size="22" font-weight="900" fill="#FFFFFF">+</text>
+      <line x1="600" y1="196" x2="652" y2="196" stroke="#16A34A" stroke-width="3.2" marker-end="url(#arrowDark)"/>
+      <line x1="744" y1="196" x2="692" y2="196" stroke="#16A34A" stroke-width="3.2" marker-end="url(#arrowDark)"/>
+      <circle cx="776" cy="196" r="24" fill="url(#bluePole)" stroke="#1E3A8A" stroke-width="2"/>
+      <text x="776" y="203" text-anchor="middle" font-family="Arial, sans-serif" font-size="22" font-weight="900" fill="#FFFFFF">−</text>
 
-    <!-- Anel de realimentação e sensores internos -->
-    <path d="M 320 210 C 370 164, 550 164, 600 210" fill="none" stroke="#0284C7" stroke-width="2.4" stroke-dasharray="6,4" marker-end="url(#arrowBlue)"/>
-    <path d="M 600 290 C 550 336, 370 336, 320 290" fill="none" stroke="#16A34A" stroke-width="2.2" stroke-dasharray="5,4" marker-end="url(#arrowDark)"/>
+      <!-- Repulsão (+ e +) -->
+      <rect x="494" y="256" width="360" height="106" rx="8" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1.5"/>
+      <text x="510" y="276" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#991B1B">Sinais Iguais → REPULSÃO</text>
+      <line x1="564" y1="316" x2="514" y2="316" stroke="#DC2626" stroke-width="3.2" marker-end="url(#arrowRed)"/>
+      <circle cx="596" cy="316" r="24" fill="url(#redPole)" stroke="#7F1D1D" stroke-width="2"/>
+      <text x="596" y="323" text-anchor="middle" font-family="Arial, sans-serif" font-size="22" font-weight="900" fill="#FFFFFF">+</text>
+      <circle cx="748" cy="316" r="24" fill="url(#redPole)" stroke="#7F1D1D" stroke-width="2"/>
+      <text x="748" y="323" text-anchor="middle" font-family="Arial, sans-serif" font-size="22" font-weight="900" fill="#FFFFFF">+</text>
+      <line x1="780" y1="316" x2="830" y2="316" stroke="#DC2626" stroke-width="3.2" marker-end="url(#arrowRed)"/>
 
-    <!-- Saída Útil -->
-    <line x1="646" y1="250" x2="710" y2="250" stroke="#0284C7" stroke-width="4" marker-end="url(#arrowBlue)"/>
-    <rect x="714" y="214" width="128" height="72" rx="8" fill="url(#brassGrad)" stroke="#713F12" stroke-width="2" filter="url(#shadowSoft)"/>
-    <text x="778" y="246" text-anchor="middle" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#0F172A">SAÍDA ÚTIL</text>
-    <text x="778" y="264" text-anchor="middle" font-family="monospace" font-size="10" fill="#451A03">Carga / Medição</text>
+      <text x="674" y="388" text-anchor="middle" font-family="monospace" font-size="12" font-weight="800" fill="#0F172A">F = k · |q1 · q2| / r²</text>
+    </g>
 
-    ${calloutPin(142, 178, 1, 142, 214)}
-    ${calloutPin(460, 114, 2, 460, 178)}
-    ${calloutPin(778, 178, 3, 778, 214)}
+    ${calloutPin(210, 122, 1, 210, 148)}
+    ${calloutPin(235, 294, 2, 235, 268)}
+    ${calloutPin(672, 180, 3, 672, 196)}
+    ${calloutPin(672, 296, 4, 672, 316)}
   `;
 
   return buildSvgShell(
-    diagram.title || `Esquema Técnico: ${labels.coreTitle}`,
-    diagram.caption || `Representação funcional específica de ${labels.coreTitle}`,
+    sanitizeSvgNoSara(title || 'Eletrostática — Cargas Elétricas em Repouso e Lei de Coulomb'),
+    'Fenómenos com cargas estacionárias: eletrização, polarização e interação elétrica sem corrente contínua',
     [
-      labels.inputLabel,
-      labels.stageLabel,
-      labels.outputLabel,
+      'Bastão isolante carregado (cargas em repouso)',
+      'Papel polarizado atraído por indução eletrostática',
+      'Atração entre cargas elétricas de sinais opostos (+ / −)',
+      'Repulsão entre cargas de mesmo sinal (+ / +)',
     ],
     body,
+    palette
+  );
+}
+
+function buildElectrodynamicsSvg(title: string, palette: DocumentPalette): string {
+  const electrons = [308, 376, 444, 512, 580]
+    .map(
+      (x) => `<g>
+        <circle cx="${x}" cy="336" r="12" fill="url(#bluePole)" stroke="#FFFFFF" stroke-width="1.6"/>
+        <text x="${x}" y="340" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="900" fill="#FFFFFF">e⁻</text>
+        <line x1="${x + 15}" y1="336" x2="${x + 36}" y2="336" stroke="#0284C7" stroke-width="2.4" marker-end="url(#arrowBlue)"/>
+      </g>`
+    )
+    .join('\n');
+
+  const body = `
+    <!-- Circuito fechado com pilha, interruptor, condutor e lâmpada acesa -->
+    <!-- Bateria / Pilha 12V à esquerda -->
+    <g filter="url(#shadowSoft)">
+      <rect x="92" y="176" width="84" height="148" rx="10" fill="url(#metalDark)" stroke="#0F172A" stroke-width="2"/>
+      <rect x="122" y="160" width="24" height="16" rx="3" fill="url(#brassGrad)" stroke="#78350F"/>
+      <rect x="104" y="196" width="60" height="44" rx="4" fill="#DC2626"/>
+      <text x="134" y="224" text-anchor="middle" font-family="Arial, sans-serif" font-size="18" font-weight="900" fill="#FFFFFF">+</text>
+      <rect x="104" y="256" width="60" height="44" rx="4" fill="#1E293B" stroke="#475569"/>
+      <text x="134" y="284" text-anchor="middle" font-family="Arial, sans-serif" font-size="18" font-weight="900" fill="#93C5FD">−</text>
+      <text x="134" y="346" text-anchor="middle" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#0F172A">Fonte / Pilha (U = 12 V)</text>
+    </g>
+
+    <!-- Condutor superior com corrente convencional I -->
+    <line x1="134" y1="160" x2="134" y2="120" stroke="#DC2626" stroke-width="5"/>
+    <line x1="134" y1="120" x2="368" y2="120" stroke="#DC2626" stroke-width="5" marker-end="url(#arrowRed)"/>
+    <line x1="478" y1="120" x2="740" y2="120" stroke="#DC2626" stroke-width="5" marker-end="url(#arrowRed)"/>
+    <line x1="740" y1="120" x2="740" y2="178" stroke="#DC2626" stroke-width="5"/>
+    <text x="278" y="106" text-anchor="middle" font-family="monospace" font-size="12" font-weight="800" fill="#DC2626">Corrente Convencional I →</text>
+
+    <!-- Interruptor S1 Fechado -->
+    <g filter="url(#shadowSoft)">
+      <rect x="356" y="96" width="134" height="48" rx="8" fill="#FFFFFF" stroke="#334155" stroke-width="1.8"/>
+      <circle cx="378" cy="120" r="6" fill="#0F172A"/>
+      <circle cx="468" cy="120" r="6" fill="#0F172A"/>
+      <line x1="378" y1="120" x2="468" y2="112" stroke="#16A34A" stroke-width="4"/>
+      <text x="423" y="138" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" font-weight="800" fill="#166534">Interruptor S1 (Fechado)</text>
+    </g>
+
+    <!-- Lâmpada Acesa à direita -->
+    <g filter="url(#shadowSoft)">
+      <circle cx="740" cy="222" r="56" fill="#FEF08A" fill-opacity="0.45"/>
+      <circle cx="740" cy="222" r="40" fill="#FEF9C3" stroke="#EAB308" stroke-width="2.6"/>
+      <!-- Filamento incandescente -->
+      <path d="M 724 236 L 732 206 L 740 226 L 748 206 L 756 236" fill="none" stroke="#EA580C" stroke-width="3.2" stroke-linejoin="round"/>
+      <!-- Casquilho -->
+      <rect x="720" y="260" width="40" height="28" rx="4" fill="url(#metalSilver)" stroke="#475569" stroke-width="1.6"/>
+      <!-- Raios de luz -->
+      <line x1="794" y1="194" x2="818" y2="180" stroke="#F59E0B" stroke-width="2.6"/>
+      <line x1="802" y1="222" x2="828" y2="222" stroke="#F59E0B" stroke-width="2.6"/>
+      <line x1="794" y1="250" x2="818" y2="264" stroke="#F59E0B" stroke-width="2.6"/>
+      <text x="740" y="308" text-anchor="middle" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#0F172A">Lâmpada Acesa (Carga R)</text>
+    </g>
+
+    <!-- Condutor inferior ampliado em corte: fluxo real de eletrões livres -->
+    <line x1="740" y1="288" x2="740" y2="336" stroke="#1E3A8A" stroke-width="5"/>
+    <line x1="740" y1="336" x2="646" y2="336" stroke="#1E3A8A" stroke-width="5"/>
+    <line x1="256" y1="336" x2="176" y2="336" stroke="#1E3A8A" stroke-width="5"/>
+
+    <g filter="url(#shadowSoft)">
+      <rect x="256" y="302" width="390" height="68" rx="12" fill="url(#copperCoil)" stroke="#78350F" stroke-width="2.4"/>
+      <rect x="268" y="312" width="366" height="48" rx="8" fill="#FFFBEB" stroke="#D97706" stroke-width="1.2"/>
+      ${electrons}
+      <text x="451" y="388" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#0F172A">Corte do Fio de Cobre — Movimento Ordenado de Eletrões (I = ΔQ / Δt)</text>
+    </g>
+
+    <!-- Fórmula resumo -->
+    <rect x="280" y="184" width="320" height="78" rx="8" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5"/>
+    <text x="440" y="210" text-anchor="middle" font-family="monospace" font-size="14" font-weight="900" fill="#1E3A8A">I = ΔQ / Δt  |  U = R · I</text>
+    <text x="440" y="232" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="600" fill="#334155">Circuito fechado permite fluxo contínuo de cargas</text>
+    <text x="440" y="249" text-anchor="middle" font-family="Arial, sans-serif" font-size="10.5" font-weight="700" fill="#0284C7">Energia elétrica → Luz e calor no filamento</text>
+
+    ${calloutPin(100, 140, 1, 134, 176)}
+    ${calloutPin(423, 86, 2, 423, 112)}
+    ${calloutPin(740, 154, 3, 740, 182)}
+    ${calloutPin(451, 286, 4, 451, 312)}
+  `;
+
+  return buildSvgShell(
+    sanitizeSvgNoSara(title || 'Eletrodinâmica — Cargas Elétricas em Movimento e Corrente Contínua'),
+    'Circuito fechado com fonte de tensão, interruptor, fio condutor em corte e carga ativa',
+    [
+      'Fonte de tensão contínua (diferença de potencial U)',
+      'Interruptor de comando em circuito fechado',
+      'Carga elétrica ativa (lâmpada incandescente / LED)',
+      'Condutor metálico com movimento ordenado de eletrões (e⁻)',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildElectrostaticsVsElectrodynamicsSvg(title: string, palette: DocumentPalette): string {
+  const electrons = [536, 594, 652, 710]
+    .map(
+      (x) => `<circle cx="${x}" cy="318" r="10" fill="url(#bluePole)" stroke="#FFFFFF" stroke-width="1.5"/>
+      <text x="${x}" y="321.5" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" font-weight="900" fill="#FFFFFF">e⁻</text>
+      <line x1="${x + 12}" y1="318" x2="${x + 28}" y2="318" stroke="#0284C7" stroke-width="2.2" marker-end="url(#arrowBlue)"/>`
+    )
+    .join('\n');
+
+  const body = `
+    <!-- LADO ESQUERDO: ELETROSTÁTICA -->
+    <g filter="url(#shadowSoft)">
+      <rect x="36" y="88" width="406" height="328" rx="10" fill="#FFFFFF" stroke="#0284C7" stroke-width="2.2"/>
+      <rect x="36" y="88" width="406" height="36" rx="10" fill="#0369A1"/>
+      <text x="239" y="111" text-anchor="middle" font-family="Arial, sans-serif" font-size="13" font-weight="800" fill="#FFFFFF">ELETROSTÁTICA — Cargas em Repouso</text>
+
+      <!-- Bastão carregado -->
+      <rect x="82" y="152" width="290" height="34" rx="17" fill="url(#metalDark)" stroke="#0F172A" stroke-width="2"/>
+      <circle cx="122" cy="169" r="10" fill="url(#redPole)"/><text x="122" y="173" text-anchor="middle" font-size="12" font-weight="900" fill="#FFFFFF">+</text>
+      <circle cx="176" cy="169" r="10" fill="url(#redPole)"/><text x="176" y="173" text-anchor="middle" font-size="12" font-weight="900" fill="#FFFFFF">+</text>
+      <circle cx="230" cy="169" r="10" fill="url(#redPole)"/><text x="230" y="173" text-anchor="middle" font-size="12" font-weight="900" fill="#FFFFFF">+</text>
+      <circle cx="284" cy="169" r="10" fill="url(#redPole)"/><text x="284" y="173" text-anchor="middle" font-size="12" font-weight="900" fill="#FFFFFF">+</text>
+      <circle cx="338" cy="169" r="10" fill="url(#redPole)"/><text x="338" y="173" text-anchor="middle" font-size="12" font-weight="900" fill="#FFFFFF">+</text>
+
+      <!-- Linhas de atração -->
+      <line x1="150" y1="194" x2="150" y2="236" stroke="#0284C7" stroke-width="2" stroke-dasharray="4,3" marker-end="url(#arrowBlue)"/>
+      <line x1="238" y1="194" x2="238" y2="236" stroke="#0284C7" stroke-width="2" stroke-dasharray="4,3" marker-end="url(#arrowBlue)"/>
+      <line x1="320" y1="194" x2="320" y2="236" stroke="#0284C7" stroke-width="2" stroke-dasharray="4,3" marker-end="url(#arrowBlue)"/>
+
+      <!-- Pedaços de papel -->
+      <rect x="122" y="246" width="56" height="26" rx="4" fill="#FEF3C7" stroke="#D97706" stroke-width="1.6"/>
+      <text x="150" y="263" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" font-weight="800" fill="#92400E">− Papel +</text>
+      <rect x="210" y="246" width="56" height="26" rx="4" fill="#FEF3C7" stroke="#D97706" stroke-width="1.6"/>
+      <text x="238" y="263" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" font-weight="800" fill="#92400E">− Papel +</text>
+      <rect x="294" y="246" width="56" height="26" rx="4" fill="#FEF3C7" stroke="#D97706" stroke-width="1.6"/>
+      <text x="322" y="263" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" font-weight="800" fill="#92400E">− Papel +</text>
+
+      <rect x="64" y="300" width="350" height="96" rx="8" fill="#F0F9FF" stroke="#BAE6FD"/>
+      <text x="239" y="324" text-anchor="middle" font-family="monospace" font-size="12" font-weight="800" fill="#0369A1">v = 0 m/s  |  I = 0 A</text>
+      <text x="239" y="346" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="700" fill="#0F172A">• Sem fluxo contínuo num circuito</text>
+      <text x="239" y="366" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="700" fill="#0F172A">• Atrito, contacto e indução (Lei de Coulomb)</text>
+      <text x="239" y="384" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#475569">F = k · |q1 · q2| / r²</text>
+    </g>
+
+    <!-- DIVISOR CENTRAL VS -->
+    <circle cx="460" cy="252" r="20" fill="#0F172A" stroke="#FFFFFF" stroke-width="2.5" filter="url(#shadowSoft)"/>
+    <text x="460" y="257" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="900" fill="#FFFFFF">VS</text>
+
+    <!-- LADO DIREITO: ELETRODINÂMICA -->
+    <g filter="url(#shadowSoft)">
+      <rect x="478" y="88" width="406" height="328" rx="10" fill="#FFFFFF" stroke="#DC2626" stroke-width="2.2"/>
+      <rect x="478" y="88" width="406" height="36" rx="10" fill="#B91C1C"/>
+      <text x="681" y="111" text-anchor="middle" font-family="Arial, sans-serif" font-size="13" font-weight="800" fill="#FFFFFF">ELETRODINÂMICA — Cargas em Movimento</text>
+
+      <!-- Pilha à esquerda do mini-circuito -->
+      <rect x="506" y="168" width="46" height="86" rx="6" fill="url(#metalDark)" stroke="#0F172A" stroke-width="1.8"/>
+      <text x="529" y="196" text-anchor="middle" font-size="15" font-weight="900" fill="#F87171">+</text>
+      <text x="529" y="234" text-anchor="middle" font-size="15" font-weight="900" fill="#93C5FD">−</text>
+      <text x="529" y="216" text-anchor="middle" font-family="monospace" font-size="10" font-weight="800" fill="#FFFFFF">12V</text>
+
+      <!-- Fios superior e inferior -->
+      <line x1="529" y1="168" x2="529" y2="146" stroke="#DC2626" stroke-width="4"/>
+      <line x1="529" y1="146" x2="808" y2="146" stroke="#DC2626" stroke-width="4" marker-end="url(#arrowRed)"/>
+      <line x1="808" y1="146" x2="808" y2="180" stroke="#DC2626" stroke-width="4"/>
+      <text x="676" y="139" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="800" fill="#DC2626">Corrente I →</text>
+
+      <!-- Lâmpada acesa -->
+      <circle cx="808" cy="212" r="30" fill="#FEF08A" stroke="#EAB308" stroke-width="2.2"/>
+      <path d="M 796 222 L 802 198 L 808 214 L 814 198 L 820 222" fill="none" stroke="#EA580C" stroke-width="2.6"/>
+      <text x="808" y="256" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" font-weight="800" fill="#0F172A">Lâmpada</text>
+
+      <!-- Condutor com eletrões em movimento -->
+      <line x1="808" y1="242" x2="808" y2="318" stroke="#1E3A8A" stroke-width="4"/>
+      <line x1="808" y1="318" x2="746" y2="318" stroke="#1E3A8A" stroke-width="4"/>
+      <line x1="529" y1="254" x2="529" y2="318" stroke="#1E3A8A" stroke-width="4"/>
+      <rect x="518" y="294" width="234" height="46" rx="8" fill="#FFFBEB" stroke="#D97706" stroke-width="1.8"/>
+      ${electrons}
+
+      <rect x="506" y="348" width="350" height="52" rx="8" fill="#FEF2F2" stroke="#FECACA"/>
+      <text x="681" y="369" text-anchor="middle" font-family="monospace" font-size="12" font-weight="800" fill="#991B1B">I = ΔQ / Δt &gt; 0  |  U = R · I</text>
+      <text x="681" y="388" text-anchor="middle" font-family="Arial, sans-serif" font-size="10.5" font-weight="700" fill="#0F172A">Fluxo ordenado contínuo em circuito fechado</text>
+    </g>
+
+    ${calloutPin(239, 134, 1, 239, 152)}
+    ${calloutPin(238, 286, 2, 238, 272)}
+    ${calloutPin(529, 162, 3, 529, 180)}
+    ${calloutPin(642, 282, 4, 642, 306)}
+  `;
+
+  return buildSvgShell(
+    sanitizeSvgNoSara(title || 'Comparação Física: Eletrostática vs Eletrodinâmica'),
+    'Diferença visual entre cargas elétricas paradas (equilíbrio) e cargas em movimento ordenado num circuito',
+    [
+      'Bastão eletrizado com cargas estáticas (sem corrente)',
+      'Papel polarizado atraído por campo eletrostático',
+      'Fonte de tensão (diferença de potencial U)',
+      'Eletrões livres em movimento ordenado (corrente I)',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildDetailedFlowSvg(diagram: DocumentDiagramSpec, palette: DocumentPalette): string {
+  // PROIBIDO usar template padrão de 4 caixas ou "ENTRADA -> PROCESSAMENTO -> SAÍDA ÚTIL"
+  const explicitValidNodes = (diagram.nodes || [])
+    .filter((nd) => nd && nd.title && !containsBannedFourBoxTemplate(`${nd.title} ${nd.detail}`))
+    .slice(0, 4);
+
+  const safeTitle = sanitizeSvgNoSara(diagram.title || 'Sistema Técnico');
+  const safeCaption = sanitizeSvgNoSara(diagram.caption || 'Arquitetura detalhada dos elementos físicos e ligações reais do tema');
+
+  const nodesToRender =
+    explicitValidNodes.length >= 2
+      ? explicitValidNodes
+      : [
+          { badge: '01', title: 'Fonte / Excitação', detail: `Origem da grandeza física em ${safeTitle.slice(0, 20)}` },
+          { badge: '02', title: 'Meio / Elemento Ativo', detail: 'Interação principal, campo ou condução' },
+          { badge: '03', title: 'Controlo / Proteção', detail: 'Regulação de limites e segurança' },
+          { badge: '04', title: 'Efeito / Aplicação', detail: 'Trabalho útil mensurável no sistema' },
+        ];
+
+  const count = nodesToRender.length;
+  const startX = 48;
+  const gap = 26;
+  const boxW = Math.floor((824 - gap * (count - 1)) / count);
+
+  const cards = nodesToRender
+    .map((nd, i) => {
+      const x = startX + i * (boxW + gap);
+      const y = 138 + (i % 2 === 1 && diagram.kind === 'cycle' ? 30 : 0);
+      const arrow =
+        i < count - 1
+          ? `<line x1="${x + boxW}" y1="${y + 92}" x2="${x + boxW + gap - 4}" y2="${y + 92}" stroke="#0284C7" stroke-width="3" marker-end="url(#arrowBlue)"/>`
+          : '';
+      return `<g filter="url(#shadowSoft)">
+        <rect x="${x}" y="${y}" width="${boxW}" height="186" rx="10" fill="#FFFFFF" stroke="${i === 0 ? '#0284C7' : '#334155'}" stroke-width="2"/>
+        <rect x="${x}" y="${y}" width="${boxW}" height="42" rx="10" fill="${i % 2 === 0 ? 'url(#headerBar)' : 'url(#metalDark)'}"/>
+        <circle cx="${x + 22}" cy="${y + 21}" r="12" fill="#FFFFFF" fill-opacity="0.22"/>
+        <text x="${x + 22}" y="${y + 25}" text-anchor="middle" font-family="monospace" font-size="11" font-weight="800" fill="#FFFFFF">${escXml(String(nd.badge || `0${i + 1}`).slice(0, 5))}</text>
+        <text x="${x + 42}" y="${y + 25}" font-family="Arial, sans-serif" font-size="11.5" font-weight="700" fill="#FFFFFF">${escXml(sanitizeSvgNoSara(String(nd.title)).slice(0, 18))}</text>
+        <rect x="${x + 12}" y="${y + 54}" width="${boxW - 24}" height="90" rx="6" fill="#F8FAFC" stroke="#E2E8F0"/>
+        <text x="${x + 18}" y="${y + 78}" font-family="Arial, sans-serif" font-size="11" font-weight="700" fill="#0F172A">${escXml(sanitizeSvgNoSara(String(nd.title)).slice(0, 22))}</text>
+        <text x="${x + 18}" y="${y + 102}" font-family="Arial, sans-serif" font-size="10" fill="#475569">${escXml(sanitizeSvgNoSara(String(nd.detail || 'Subconjunto dedicado')).slice(0, 30))}</text>
+        ${screwHead(x + boxW - 14, y + 168, 4.5)}
+      </g>
+      ${arrow}`;
+    })
+    .join('\n');
+
+  const returnLine =
+    diagram.kind === 'cycle'
+      ? `<path d="M 850 356 C 850 404, 68 404, 68 336" fill="none" stroke="#DC2626" stroke-width="2.2" stroke-dasharray="6,4" marker-end="url(#arrowRed)"/>`
+      : '';
+
+  return buildSvgShell(
+    safeTitle,
+    safeCaption,
+    nodesToRender.map((n) => `${sanitizeSvgNoSara(n.title)}${n.detail ? ` — ${sanitizeSvgNoSara(n.detail)}` : ''}`),
+    `${cards}\n${returnLine}`,
     palette
   );
 }
@@ -1370,43 +1656,70 @@ export function resolveComplexSvgForDiagram(
   topicContext = '',
   palette: DocumentPalette = DEFAULT_PALETTE
 ): string {
+  const cleanTitle = sanitizeSvgNoSara(diagram.title);
   if (isSvgComplexEnough(diagram.svgMarkup)) {
-    return diagram.svgMarkup!.trim();
+    return sanitizeSvgNoSara(diagram.svgMarkup!.trim());
   }
 
-  const effectiveKind = inferDetailedDiagramSubject(topicContext, diagram.title, diagram.kind);
+  const effectiveKind = inferDetailedDiagramSubject(topicContext, cleanTitle, diagram.kind);
+  let rawSvg = '';
   switch (effectiveKind) {
+    case 'electrostatics':
+      rawSvg = buildElectrostaticsSvg(cleanTitle, palette);
+      break;
+    case 'electrodynamics':
+      rawSvg = buildElectrodynamicsSvg(cleanTitle, palette);
+      break;
+    case 'electrostatics_vs_electrodynamics':
+      rawSvg = buildElectrostaticsVsElectrodynamicsSvg(cleanTitle, palette);
+      break;
     case 'coil':
-      return buildCoilSvg(diagram.title, palette);
+      rawSvg = buildCoilSvg(cleanTitle, palette);
+      break;
     case 'magnet':
-      return buildMagnetSvg(diagram.title, palette);
+      rawSvg = buildMagnetSvg(cleanTitle, palette);
+      break;
     case 'pneumatic_cylinder':
-      return buildPneumaticCylinderSvg(diagram.title, palette);
+      rawSvg = buildPneumaticCylinderSvg(cleanTitle, palette);
+      break;
     case 'electric_motor':
-      return buildElectricMotorSvg(diagram.title, palette);
+      rawSvg = buildElectricMotorSvg(cleanTitle, palette);
+      break;
     case 'transformer':
-      return buildTransformerSvg(diagram.title, palette);
+      rawSvg = buildTransformerSvg(cleanTitle, palette);
+      break;
     case 'circuit_breaker':
-      return buildCircuitBreakerSvg(diagram.title, palette);
+      rawSvg = buildCircuitBreakerSvg(cleanTitle, palette);
+      break;
     case 'grounding_schema':
-      return buildGroundingSvg(diagram.title, palette);
+      rawSvg = buildGroundingSvg(cleanTitle, palette);
+      break;
     case 'electrical_panel':
-      return buildPanelSvg(diagram.title, palette);
+      rawSvg = buildPanelSvg(cleanTitle, palette);
+      break;
     case 'overload_curve':
-      return buildOverloadCurveSvg(diagram.title, palette);
+      rawSvg = buildOverloadCurveSvg(cleanTitle, palette);
+      break;
     case 'resistor_circuit':
-      return buildResistorCircuitSvg(diagram.title, palette);
+      rawSvg = buildResistorCircuitSvg(cleanTitle, palette);
+      break;
     case 'capacitor':
-      return buildCapacitorSvg(diagram.title, palette);
+      rawSvg = buildCapacitorSvg(cleanTitle, palette);
+      break;
     case 'relay_contactor':
-      return buildRelayContactorSvg(diagram.title, palette);
+      rawSvg = buildRelayContactorSvg(cleanTitle, palette);
+      break;
     case 'pump_valve':
-      return buildPumpValveSvg(diagram.title, palette);
+      rawSvg = buildPumpValveSvg(cleanTitle, palette);
+      break;
     case 'solar_battery':
-      return buildSolarBatterySvg(diagram.title, palette);
+      rawSvg = buildSolarBatterySvg(cleanTitle, palette);
+      break;
     default:
-      return buildDetailedFlowSvg({ ...diagram, kind: effectiveKind }, palette);
+      rawSvg = buildDetailedFlowSvg({ ...diagram, title: cleanTitle, kind: effectiveKind }, palette);
+      break;
   }
+  return sanitizeSvgNoSara(rawSvg);
 }
 
 export function svgMarkupToDataUrl(svg: string): string {

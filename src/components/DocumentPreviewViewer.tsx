@@ -14,7 +14,12 @@ import {
   CheckCircle2,
   FolderOpen,
 } from 'lucide-react';
-import type { AdaptiveDocumentBlueprint, DocumentBlock, DocumentSlideSpec } from '../types/builder';
+import type {
+  AdaptiveDocumentBlueprint,
+  DocumentBlock,
+  DocumentSlideSpec,
+  DocumentVersionSnapshot,
+} from '../types/builder';
 import {
   exportDocumentToExcel,
   exportDocumentToPdf,
@@ -30,6 +35,9 @@ interface DocumentPreviewViewerProps {
   doc: AdaptiveDocumentBlueprint;
   onClose: () => void;
   onOpenStorageList?: () => void;
+  versions?: DocumentVersionSnapshot[];
+  onSelectVersion?: (bp: AdaptiveDocumentBlueprint) => void;
+  isLiveDraft?: boolean;
 }
 
 function getColumnLetter(idx: number): string {
@@ -120,7 +128,7 @@ const SlideCanvasView: React.FC<{
 
         <div className="relative z-10 pl-3 flex items-center justify-between gap-4 pt-3 border-t border-white/15">
           <div className="text-[11px] text-slate-300 truncate">
-            {slide.callout || `${doc.authorOrOrg || 'Estúdio SARA'} · ${doc.dateLabel}`}
+            {slide.callout || `${doc.authorOrOrg || 'Documento Técnico'} · ${doc.dateLabel}`}
           </div>
           <div className="text-[11px] font-mono text-slate-300 shrink-0">
             Slide {slide.slideNumber} / {totalSlides}
@@ -746,6 +754,9 @@ export const DocumentPreviewViewer: React.FC<DocumentPreviewViewerProps> = ({
   doc,
   onClose,
   onOpenStorageList,
+  versions,
+  onSelectVersion,
+  isLiveDraft,
 }) => {
   const [slideIdx, setSlideIdx] = useState(0);
   const [sheetIdx, setSheetIdx] = useState(0);
@@ -828,6 +839,31 @@ export const DocumentPreviewViewer: React.FC<DocumentPreviewViewerProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {isLiveDraft && (
+            <span className="px-2 py-1 rounded-lg bg-amber-500/20 border border-amber-400/40 text-[10px] font-mono text-amber-200">
+              Em tempo real...
+            </span>
+          )}
+
+          {versions && versions.length > 1 && onSelectVersion && (
+            <select
+              value={doc.versionNumber || versions[versions.length - 1]?.versionNumber || 1}
+              onChange={(e) => {
+                const verNum = Number(e.target.value);
+                const found = versions.find((v) => v.versionNumber === verNum);
+                if (found) onSelectVersion(found.blueprint);
+              }}
+              className="px-2 py-1 rounded-lg bg-[#0D1322] border border-[#1E2433] text-[11px] font-mono text-cyan-200 cursor-pointer"
+              title="Histórico de versões do documento"
+            >
+              {versions.map((v) => (
+                <option key={v.id} value={v.versionNumber}>
+                  Versão {v.versionNumber}
+                </option>
+              ))}
+            </select>
+          )}
+
           {totalChecks > 0 && (
             <span className="hidden sm:flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-[10px] font-mono text-emerald-200">
               <CheckCircle2 className="w-3 h-3" />
@@ -1070,7 +1106,7 @@ export const DocumentPreviewViewer: React.FC<DocumentPreviewViewerProps> = ({
                     className="flex items-center justify-between text-xs pt-2 border-t border-slate-200"
                     style={{ color: doc.palette.mutedText }}
                   >
-                    <span>Por: {doc.authorOrOrg || 'Estúdio SARA'}</span>
+                    <span>Por: {doc.authorOrOrg || 'Documento Técnico'}</span>
                     <span>{doc.dateLabel}</span>
                   </div>
                 </div>

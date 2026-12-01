@@ -8,6 +8,8 @@ export type AgentMode = 'manual' | 'automatic';
 
 export type VoiceLevel = 'short' | 'medium' | 'full';
 
+export type ProjectStatus = 'Em construção' | 'Pausado' | 'Pronto';
+
 export interface VersionSnapshot {
   id: string;
   label: string;
@@ -15,15 +17,28 @@ export interface VersionSnapshot {
   files: ProjectFiles;
 }
 
+export interface DocumentVersionSnapshot {
+  id: string;
+  versionNumber: number;
+  label: string;
+  title?: string;
+  format?: DocumentFormat;
+  timestamp: string;
+  createdAt?: string;
+  blueprint: AdaptiveDocumentBlueprint;
+}
+
 export interface ProjectRecord {
   id: string;
   name: string;
   type: ProjectType;
+  status?: ProjectStatus;
   files: ProjectFiles;
   createdAt: string;
   updatedAt: string;
   syncedToFirebase?: boolean;
   versions?: VersionSnapshot[];
+  documentVersions?: DocumentVersionSnapshot[];
 }
 
 export interface AttachedFile {
@@ -246,6 +261,9 @@ export interface DocumentChartSpec {
 
 export type DocumentDiagramKind =
   | 'flowchart'
+  | 'electrostatics'
+  | 'electrodynamics'
+  | 'electrostatics_vs_electrodynamics'
   | 'electrical_panel'
   | 'grounding_schema'
   | 'overload_curve'
@@ -419,6 +437,9 @@ export interface AdaptiveDocumentBlueprint {
   savedFileName?: string;
   engineUsed?: string;
   sourceSiteName?: string;
+  versionNumber?: number;
+  projectId?: string;
+  isLiveDraft?: boolean;
   createdAt: string;
 }
 

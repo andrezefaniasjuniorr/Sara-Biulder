@@ -59,6 +59,9 @@ const ENGINEERING_DIAGRAM_KINDS = new Set<DocumentDiagramKind>([
   'relay_contactor',
   'pump_valve',
   'solar_battery',
+  'electrostatics',
+  'electrodynamics',
+  'electrostatics_vs_electrodynamics',
 ]);
 
 const JARVIS_STORAGE_KEYS = {
@@ -406,7 +409,20 @@ function normalizeJarvisAction(act: any): JarvisActionPayload {
     }
   }
   if (normalized.type === 'show_explanation') {
-    normalized.sections = Array.isArray(act?.sections) ? act.sections : [];
+    normalized.sections = Array.isArray(act?.sections)
+      ? act.sections
+          .filter((s: any) => s && (s.heading || s.body))
+          .map((s: any) => ({
+            heading: String(s?.heading || 'Conceito').trim(),
+            body: String(s?.body || '').trim(),
+          }))
+      : [];
+    normalized.formulaLegend = Array.isArray(act?.formulaLegend)
+      ? act.formulaLegend.map((item: any) => String(item || '').trim()).filter(Boolean)
+      : undefined;
+    if (act?.quickQuestion) {
+      normalized.quickQuestion = String(act.quickQuestion).trim();
+    }
   }
   if (normalized.type === 'show_quiz') {
     normalized.questions = Array.isArray(act?.questions)
@@ -766,6 +782,399 @@ function buildAuto3DAction(
   };
 }
 
+interface DomainExplanationPreset {
+  title: string;
+  summary: string;
+  sections: Array<{ heading: string; body: string }>;
+  formula: string;
+  formulaLegend: string[];
+  exampleTitle: string;
+  exampleBody: string;
+  quickQuestion: string;
+}
+
+function getDomainExplanationPreset(kind: DocumentDiagramKind | null, ctxText: string): DomainExplanationPreset | null {
+  const norm = ctxText.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  if (kind === 'electrostatics_vs_electrodynamics' || (/\beletrostatic/.test(norm) && /\beletrodinamic/.test(norm))) {
+    return {
+      title: 'Eletrostática vs Eletrodinâmica',
+      summary:
+        'A eletrostática estuda cargas elétricas em repouso acumuladas em corpos isolados, enquanto a eletrodinâmica estuda cargas em movimento ordenado formando corrente elétrica num circuito fechado.',
+      sections: [
+        {
+          heading: '1. Eletrostática (Cargas Paradas)',
+          body: 'As cargas (+ e -) acumulam-se na superfície por atrito, contacto ou indução. Gera campo elétrico estacionário e forças de atração ou repulsão sem fluxo contínuo.',
+        },
+        {
+          heading: '2. Eletrodinâmica (Cargas em Movimento)',
+          body: 'Uma fonte (pilha ou gerador) cria diferença de potencial e empurra os eletrões através de um condutor fechado, alimentando lâmpadas e motores.',
+        },
+        {
+          heading: '3. Diferença Essencial',
+          body: 'Na eletrostática a corrente é nula (I = 0 A) e a tensão pode ser muito alta em descargas breves; na eletrodinâmica há fluxo contínuo mensurável em amperes.',
+        },
+      ],
+      formula: 'F = k_e \\frac{|q_1 \\cdot q_2|}{d^2} \\qquad \\text{e} \\qquad I = \\frac{\\Delta Q}{\\Delta t}',
+      formulaLegend: [
+        'F: força eletrostática entre cargas em repouso (N)',
+        'kₑ ≈ 8,99 × 10⁹ N·m²/C²: constante eletrostática no vácuo',
+        'q₁, q₂: módulos das cargas elétricas (C)',
+        'd: distância entre as cargas (m)',
+        'I: intensidade da corrente elétrica na eletrodinâmica (A)',
+        'ΔQ / Δt: quantidade de carga deslocada pelo intervalo de tempo (C/s)',
+      ],
+      exampleTitle: 'Exemplo Numérico Resolvido (2 Cenários)',
+      exampleBody:
+        '1) Eletrostática: duas cargas q₁ = 2 μC e q₂ = 3 μC separadas por d = 0,3 m exercem F = 8,99×10⁹ · (2×10⁻⁶ · 3×10⁻⁶) / 0,3² ≈ 0,60 N.\n2) Eletrodinâmica: se ΔQ = 12 C atravessam um fio em Δt = 4 s, a corrente contínua é I = 12 / 4 = 3 A.',
+      quickQuestion:
+        'Quando ligas uma lanterna com pilha e a lâmpada permanece acesa, o fenómeno principal é eletrostática ou eletrodinâmica?',
+    };
+  }
+  if (kind === 'electrostatics' || /\beletrostatic|coulomb/.test(norm)) {
+    return {
+      title: 'Eletrostática e Lei de Coulomb',
+      summary:
+        'A eletrostática analisa os fenómenos provocados por cargas elétricas em repouso ou equilíbrio, como atração entre cargas opostas, repulsão entre sinais iguais e descargas rápidas.',
+      sections: [
+        {
+          heading: 'Sinais e Interação',
+          body: 'Cargas de mesmo sinal (+ com + ou - com -) repelem-se; cargas de sinais opostos (+ com -) atraem-se ao longo da linha que as une.',
+        },
+        {
+          heading: 'Eletrização na Prática',
+          body: 'Ocorre por atrito (bastão e pano), contacto direto ou indução eletrostática sem haver circuito fechado nem corrente permanente.',
+        },
+      ],
+      formula: 'F = k_e \\frac{|q_1 \\cdot q_2|}{d^2}',
+      formulaLegend: [
+        'F: módulo da força elétrica de atração ou repulsão (N)',
+        'kₑ = 8,99 × 10⁹ N·m²/C²: constante de Coulomb no vácuo',
+        'q₁, q₂: valores das cargas em repouso (C)',
+        'd: distância entre os centros das cargas (m)',
+      ],
+      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleBody:
+        'Dados: q₁ = +4 μC = 4×10⁻⁶ C, q₂ = -2 μC = -2×10⁻⁶ C, d = 0,20 m.\nSubstituição: F = 8,99×10⁹ · (4×10⁻⁶ · 2×10⁻⁶) / (0,20)² = 8,99×10⁹ · 8×10⁻¹² / 0,04.\nResultado Final: F ≈ 1,80 N (força de atração, pois os sinais são opostos).',
+      quickQuestion:
+        'Se aproximarmos duas cargas elétricas para metade da distância inicial, a força entre elas duplica ou quadruplica?',
+    };
+  }
+  if (kind === 'electrodynamics' || /\beletrodinamic/.test(norm)) {
+    return {
+      title: 'Eletrodinâmica e Corrente Elétrica',
+      summary:
+        'A eletrodinâmica estuda o movimento ordenado de cargas elétricas livres num circuito fechado impulsionado por uma fonte de tensão (DDP).',
+      sections: [
+        {
+          heading: 'Fonte e Circuito Fechado',
+          body: 'Sem caminho fechado e diferença de potencial (V), os eletrões movimentam-se de forma caótica e não realizam trabalho elétrico útil.',
+        },
+        {
+          heading: 'Grandezas do Circuito',
+          body: 'A tensão V (volts) empurra a carga, a resistência R (ohms) limita o fluxo e a corrente I (amperes) transporta energia até à carga.',
+        },
+      ],
+      formula: 'I = \\frac{\\Delta Q}{\\Delta t} \\qquad \\text{e} \\qquad V = R \\cdot I',
+      formulaLegend: [
+        'I: corrente elétrica (A)',
+        'ΔQ: carga elétrica que passa na secção do fio (C)',
+        'Δt: tempo de passagem da carga (s)',
+        'V: tensão ou diferença de potencial aplicada (V)',
+        'R: resistência elétrica do circuito (Ω)',
+      ],
+      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleBody:
+        'Dados: uma lâmpada de resistência R = 24 Ω está ligada a uma fonte de V = 12 V durante Δt = 10 s.\n1) Corrente: I = V / R = 12 / 24 = 0,5 A.\n2) Carga deslocada: ΔQ = I · Δt = 0,5 · 10 = 5 C.',
+      quickQuestion:
+        'Se abrires o interruptor de um circuito ligado à pilha, a corrente elétrica I continua a circular ou passa a 0 A?',
+    };
+  }
+  if (kind === 'coil') {
+    return {
+      title: 'Bobina Elétrica e Indutância',
+      summary:
+        'Uma bobina é um fio condutor enrolado em espiras que concentra campo magnético no interior sempre que é percorrida por corrente elétrica.',
+      sections: [
+        {
+          heading: 'Estrutura Física',
+          body: 'Composta por espiras de cobre esmaltado enroladas sobre um núcleo de ar ou ferro laminado para multiplicar o fluxo magnético.',
+        },
+        {
+          heading: 'Comportamento Dinâmico',
+          body: 'Opõe-se a variações bruscas de corrente armazenando energia no campo magnético, base de relés, motores e transformadores.',
+        },
+      ],
+      formula: 'L = \\frac{\\mu \\cdot N^2 \\cdot A}{l} \\qquad \\text{e} \\qquad E = \\frac{1}{2} L \\cdot I^2',
+      formulaLegend: [
+        'L: indutância da bobina (H - henry)',
+        'μ: permeabilidade magnética do núcleo (T·m/A)',
+        'N: número de espiras enroladas',
+        'A: área da secção transversal do núcleo (m²)',
+        'l: comprimento axial da bobina (m)',
+        'E: energia magnética armazenada com corrente I (J)',
+      ],
+      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleBody:
+        'Dados: bobina com indutância L = 0,4 H atravessada por corrente I = 2,5 A.\nCálculo: E = 0,5 · 0,4 · (2,5)² = 0,2 · 6,25.\nResultado Final: E = 1,25 J armazenados no campo magnético.',
+      quickQuestion:
+        'Se duplicares o número de espiras N mantendo o comprimento e a área, a indutância L duplica ou aumenta 4 vezes?',
+    };
+  }
+  if (kind === 'magnet') {
+    return {
+      title: 'Íman e Campo Magnético',
+      summary:
+        'Um íman gera um campo magnético permanente com dois polos inseparáveis (Norte e Sul) cujas linhas de campo saem do polo Norte e entram no polo Sul.',
+      sections: [
+        {
+          heading: 'Polos e Força Magnética',
+          body: 'Polos iguais (N-N ou S-S) repelem-se; polos opostos (N-S) atraem-se através das linhas invisíveis de indução magnética.',
+        },
+        {
+          heading: 'Inseparabilidade dos Polos',
+          body: 'Ao partir um íman ao meio, cada metade forma imediatamente um novo polo Norte e um novo polo Sul.',
+        },
+      ],
+      formula: '\\Phi_B = B \\cdot A \\cdot \\cos\\theta',
+      formulaLegend: [
+        'Φ_B: fluxo magnético que atravessa uma superfície (Wb - weber)',
+        'B: densidade de fluxo ou campo magnético (T - tesla)',
+        'A: área atravessada pelas linhas de campo (m²)',
+        'θ: ângulo entre o vetor campo B e a normal à superfície (°)',
+      ],
+      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleBody:
+        'Dados: campo magnético uniforme B = 0,8 T atravessa perpendicularmente (θ = 0°, cos 0° = 1) uma área A = 0,02 m².\nCálculo: Φ_B = 0,8 · 0,02 · 1 = 0,016 Wb.\nResultado Final: Φ_B = 16 mWb.',
+      quickQuestion:
+        'Se partires um íman de barra exatamente ao meio, ficas com um polo Norte isolado ou com dois ímanes completos?',
+    };
+  }
+  if (kind === 'pneumatic_cylinder') {
+    return {
+      title: 'Cilindro Pneumático (Simples e Dupla Ação)',
+      summary:
+        'O cilindro pneumático converte a energia do ar comprimido em força e movimento linear através de um êmbolo e uma haste dentro de uma camisa vedada.',
+      sections: [
+        {
+          heading: 'Simples Ação (com Mola)',
+          body: 'O ar comprimido empurra o êmbolo numa direção (avanço) e a mola interna garante o retorno quando a válvula despressuriza a câmara.',
+        },
+        {
+          heading: 'Dupla Ação',
+          body: 'Possui duas entradas de ar (avanço e recuo) controladas por válvula direcional, gerando força controlada nos dois sentidos.',
+        },
+      ],
+      formula: 'F = P \\cdot A = P \\cdot \\frac{\\pi \\cdot D^2}{4}',
+      formulaLegend: [
+        'F: força teórica produzida pelo êmbolo no avanço (N)',
+        'P: pressão efetiva do ar comprimido (Pa ou N/m²)',
+        'A: área útil da secção do êmbolo (m²)',
+        'D: diâmetro interno do cilindro/êmbolo (m)',
+      ],
+      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleBody:
+        'Dados: pressão P = 6 bar = 6×10⁵ Pa num cilindro de diâmetro D = 40 mm = 0,04 m.\n1) Área: A = π · (0,04)² / 4 ≈ 0,001257 m².\n2) Força: F = 6×10⁵ · 0,001257 ≈ 754 N.',
+      quickQuestion:
+        'Num cilindro de dupla ação, a força de recuo é igual à força de avanço ou ligeiramente menor devido à área da haste?',
+    };
+  }
+  if (kind === 'resistor_circuit' || /\blei\s+de\s+ohm|resist[eê]ncia|circuito\s+el[eé]trico/.test(norm)) {
+    return {
+      title: 'Lei de Ohm e Circuito Elétrico',
+      summary:
+        'A Lei de Ohm relaciona diretamente a tensão aplicada num condutor com a corrente elétrica que o atravessa e a oposição oferecida pela resistência.',
+      sections: [
+        {
+          heading: 'Tensão e Corrente',
+          body: 'Mantendo a resistência constante, se a tensão aumenta, a corrente elétrica cresce na mesma proporção.',
+        },
+        {
+          heading: 'Papel da Resistência',
+          body: 'Materiais ou resistores com maior Ω reduzem a corrente elétrica e dissipam parte da energia em calor (efeito Joule).',
+        },
+      ],
+      formula: 'V = R \\cdot I \\qquad \\text{e} \\qquad P = V \\cdot I',
+      formulaLegend: [
+        'V: tensão elétrica aplicada (V - volts)',
+        'R: resistência elétrica do componente (Ω - ohms)',
+        'I: intensidade de corrente elétrica (A - amperes)',
+        'P: potência elétrica dissipada (W - watts)',
+      ],
+      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleBody:
+        'Dados: resistor R = 44 Ω ligado a V = 220 V.\n1) Corrente: I = V / R = 220 / 44 = 5 A.\n2) Potência: P = 220 · 5 = 1100 W (1,1 kW).',
+      quickQuestion:
+        'Se mantiveres a tensão em 220 V e duplicares a resistência do circuito, a corrente elétrica aumenta ou cai para metade?',
+    };
+  }
+  if (kind === 'capacitor' || /\bcondensador|capacitor/.test(norm)) {
+    return {
+      title: 'Condensador (Capacitor) e Campo Elétrico',
+      summary:
+        'Um condensador armazena energia elétrica sob a forma de campo elétrico entre duas placas condutoras separadas por um material isolante (dielétrico).',
+      sections: [
+        {
+          heading: 'Armazenamento de Carga',
+          body: 'Quando ligado a uma fonte DC, uma placa acumula carga +Q e a outra -Q até igualar a tensão da fonte.',
+        },
+        {
+          heading: 'Função em Circuitos',
+          body: 'Suaviza variações bruscas de tensão, filtra ruído em fontes eletrónicas e corrige o fator de potência em instalações AC.',
+        },
+      ],
+      formula: 'Q = C \\cdot V \\qquad \\text{e} \\qquad E = \\frac{1}{2} C \\cdot V^2',
+      formulaLegend: [
+        'Q: carga elétrica armazenada nas armaduras (C)',
+        'C: capacitância do condensador (F - farad)',
+        'V: tensão elétrica entre as placas (V)',
+        'E: energia eletrostática armazenada (J)',
+      ],
+      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleBody:
+        'Dados: condensador C = 1000 μF (0,001 F) carregado a V = 12 V.\n1) Carga: Q = 0,001 · 12 = 0,012 C.\n2) Energia: E = 0,5 · 0,001 · 12² = 0,072 J.',
+      quickQuestion:
+        'O condensador armazena energia em campo magnético ou em campo elétrico entre as suas placas?',
+    };
+  }
+  if (kind === 'transformer') {
+    return {
+      title: 'Transformador Elétrico',
+      summary:
+        'O transformador altera níveis de tensão e corrente alternada entre dois enrolamentos isolados acoplados por um núcleo magnético comum.',
+      sections: [
+        {
+          heading: 'Enrolamento Primário e Secundário',
+          body: 'A corrente alternada no primário cria um fluxo magnético variável no núcleo que induz tensão proporcional ao número de espiras no secundário.',
+        },
+        {
+          heading: 'Elevação ou Redução',
+          body: 'Se N₂ > N₁, a tensão sobe (elevador); se N₂ < N₁, a tensão baixa (abaixador), mantendo aproximadamente V₁·I₁ ≈ V₂·I₂.',
+        },
+      ],
+      formula: '\\frac{V_1}{V_2} = \\frac{N_1}{N_2} = \\frac{I_2}{I_1}',
+      formulaLegend: [
+        'V₁, V₂: tensões eficazes no primário e secundário (V)',
+        'N₁, N₂: número de espiras no primário e secundário',
+        'I₁, I₂: correntes no primário e secundário (A)',
+      ],
+      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleBody:
+        'Dados: V₁ = 220 V, N₁ = 1000 espiras e N₂ = 100 espiras.\nCálculo: V₂ = V₁ · (N₂ / N₁) = 220 · (100 / 1000) = 22 V.\nResultado Final: transformador abaixador para 22 V.',
+      quickQuestion:
+        'Um transformador convencional funciona com corrente contínua constante de uma pilha ou apenas com corrente alternada?',
+    };
+  }
+  if (kind === 'grounding_schema') {
+    return {
+      title: 'Aterramento Elétrico de Proteção',
+      summary:
+        'O aterramento liga as massas metálicas e o condutor PE (terra) a um elétrodo no solo para escoar correntes de fuga e proteger pessoas contra choques.',
+      sections: [
+        {
+          heading: 'Caminho de Menor Resistência',
+          body: 'Se um fio fase tocar na carcaça metálica de um equipamento, a corrente escoa para a terra evitando tensão perigosa na pessoa.',
+        },
+        {
+          heading: 'Parceria com o Diferencial',
+          body: 'O interruptor diferencial (DR 30 mA) deteta imediatamente a fuga para a terra e desliga o circuito em milissegundos.',
+        },
+      ],
+      formula: 'U_c = R_T \\cdot I_f \\le 50\\text{ V}',
+      formulaLegend: [
+        'U_c: tensão de contacto máxima admissível em local seco (V)',
+        'R_T: resistência da malha/haste de aterramento (Ω)',
+        'I_f: corrente de defeito ou disparo do diferencial (A)',
+      ],
+      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleBody:
+        'Dados: haste de terra com R_T = 8 Ω e corrente de disparo diferencial I_f = 30 mA = 0,03 A.\nCálculo: U_c = 8 · 0,03 = 0,24 V.\nResultado Final: 0,24 V está muito abaixo do limite de segurança de 50 V.',
+      quickQuestion:
+        'Qual é a cor normalizada do condutor de proteção elétrica (terra) numa instalação?',
+    };
+  }
+  return null;
+}
+
+function enrichScientificExplanation(
+  prompt: string,
+  act: JarvisActionPayload,
+  replyFallback?: string
+): JarvisActionPayload {
+  const ctx = `${prompt} ${act.title || ''} ${act.summary || act.description || ''}`;
+  const inferred = inferDetailedDiagramSubject(ctx, act.title);
+  const preset = getDomainExplanationPreset(inferred, ctx);
+
+  const rawSvg = act.visualSvg || act.svgCode;
+  const finalVisualSvg =
+    rawSvg && isSvgComplexEnough(rawSvg)
+      ? rawSvg
+      : resolveComplexSvgForDiagram(
+          {
+            kind: inferred,
+            title: act.title || preset?.title || prompt.slice(0, 64),
+            caption: act.summary || act.description || preset?.summary,
+            nodes: [],
+          },
+          ctx
+        );
+
+  const rawSections = Array.isArray(act.sections)
+    ? act.sections.filter((s) => s && (s.heading || s.body))
+    : [];
+  let sections = rawSections.slice(0, 3);
+  if (sections.length === 0) {
+    sections = preset?.sections || [
+      {
+        heading: 'Conceito Central',
+        body:
+          sanitizeAssistantPlainText(act.description || replyFallback || '').slice(0, 220) ||
+          `Princípio fundamental de ${act.title || preset?.title || prompt.slice(0, 48)}.`,
+      },
+      {
+        heading: 'Aplicação Prática',
+        body: 'Permite analisar o comportamento físico ou técnico do sistema e prever grandezas reais com segurança.',
+      },
+    ];
+  } else if (sections.length === 1 && preset?.sections?.[1]) {
+    sections = [sections[0], preset.sections[1]];
+  }
+
+  const summary =
+    String(act.summary || act.simpleExplanation || act.description || '').trim() ||
+    preset?.summary ||
+    sanitizeAssistantPlainText(replyFallback || '').split(/(?<=[.!?])\s+/).slice(0, 2).join(' ') ||
+    `Explicação visual estruturada sobre ${act.title || prompt.slice(0, 56)}.`;
+
+  const formula = act.formula || act.formulas?.[0] || preset?.formula;
+  const formulaLegend =
+    act.formulaLegend && act.formulaLegend.length > 0
+      ? act.formulaLegend
+      : formula
+      ? preset?.formulaLegend
+      : undefined;
+
+  const exampleTitle = act.exampleTitle || (preset?.exampleBody ? preset.exampleTitle : undefined);
+  const exampleBody = act.exampleBody || preset?.exampleBody;
+  const quickQuestion =
+    act.quickQuestion ||
+    preset?.quickQuestion ||
+    `Podes dar um exemplo do dia a dia onde aplicas ${(act.title || preset?.title || 'este conceito').toLowerCase()}?`;
+
+  return {
+    ...act,
+    type: 'show_explanation',
+    title: act.title || preset?.title || 'Explicação Visual',
+    summary,
+    visualSvg: finalVisualSvg,
+    sections,
+    formula,
+    formulaLegend,
+    exampleTitle,
+    exampleBody,
+    quickQuestion,
+  };
+}
+
 export function maybeExtractVisualActions(
   prompt: string,
   reply: string,
@@ -773,41 +1182,42 @@ export function maybeExtractVisualActions(
 ): JarvisActionPayload[] {
   let list = [...actions];
   const engSubject = isEngineeringSvgSubject(prompt);
+  const asksConceptualExplanation =
+    /\b(o\s+que\s+[eé]|explic\w*|como\s+funciona|diferen[çc]a\s+entre|compara\w*|eletrost[aá]tic\w*|eletrodin[aâ]mic\w*|coulomb|lei\s+de\s+ohm)\b/i.test(
+      prompt
+    );
 
   // 0) Valida e eleva qualquer show_svg / show_explanation com SVG pobre (<18 elementos ou sem <defs>)
   list = list.map((act) => {
     if (act.type === 'show_svg') {
       const ctx = `${prompt} ${act.title || ''}`;
-      if (!isSvgComplexEnough(act.svgCode)) {
-        const inferred = inferDetailedDiagramSubject(ctx, act.title);
-        const complexSvg = resolveComplexSvgForDiagram(
-          { kind: inferred, title: act.title || prompt.slice(0, 64), svgMarkup: act.svgCode, nodes: [] },
-          ctx
+      const inferred = inferDetailedDiagramSubject(ctx, act.title);
+      const complexSvg = isSvgComplexEnough(act.svgCode)
+        ? act.svgCode!
+        : resolveComplexSvgForDiagram(
+            { kind: inferred, title: act.title || prompt.slice(0, 64), svgMarkup: act.svgCode, nodes: [] },
+            ctx
+          );
+      if (asksConceptualExplanation) {
+        return enrichScientificExplanation(
+          prompt,
+          {
+            ...act,
+            type: 'show_explanation',
+            visualSvg: complexSvg,
+          },
+          reply
         );
-        return {
-          ...act,
-          title: act.title || 'Esquema Técnico Vetorial SARA',
-          svgCode: complexSvg,
-        };
       }
-      return act;
+      return {
+        ...act,
+        title: act.title || 'Esquema Técnico Vetorial',
+        svgCode: complexSvg,
+      };
     }
 
     if (act.type === 'show_explanation') {
-      const ctx = `${prompt} ${act.title || ''} ${act.summary || ''}`;
-      const subj = isEngineeringSvgSubject(ctx);
-      if ((act.visualSvg && !isSvgComplexEnough(act.visualSvg)) || (subj && !act.visualSvg)) {
-        const inferred = subj || inferDetailedDiagramSubject(ctx, act.title);
-        const complexSvg = resolveComplexSvgForDiagram(
-          { kind: inferred, title: act.title || prompt.slice(0, 64), svgMarkup: act.visualSvg, nodes: [] },
-          ctx
-        );
-        return {
-          ...act,
-          visualSvg: complexSvg,
-        };
-      }
-      return act;
+      return enrichScientificExplanation(prompt, act, reply);
     }
 
     if (act.type === 'show_3d' && engSubject && act.shape === 'cylinder') {
@@ -815,16 +1225,18 @@ export function maybeExtractVisualActions(
         { kind: engSubject, title: act.title || prompt.slice(0, 64), nodes: [] },
         prompt
       );
-      return {
-        type: 'show_svg',
-        title: act.title || 'Esquema Técnico em Corte Longitudinal',
-        description: act.simpleExplanation || act.description,
-        svgCode: complexSvg,
-        formulas: act.formulas,
-        steps: act.steps,
-        finalAnswer: act.finalAnswer,
-        studyTip: act.studyTip,
-      };
+      return enrichScientificExplanation(
+        prompt,
+        {
+          type: 'show_explanation',
+          title: act.title || 'Esquema Técnico em Corte Longitudinal',
+          summary: act.simpleExplanation || act.description,
+          visualSvg: complexSvg,
+          formula: act.formulas?.[0],
+          studyTip: act.studyTip,
+        },
+        reply
+      );
     }
 
     return act;
@@ -871,33 +1283,65 @@ export function maybeExtractVisualActions(
             { kind: inferred, title: prompt.slice(0, 60), svgMarkup: svgMatch[0], nodes: [] },
             ctx
           );
-      list.push({
-        type: 'show_svg',
-        title: prompt.slice(0, 60) || 'Ilustração Vetorial SARA',
-        svgCode: complexSvg,
-      });
+      if (asksConceptualExplanation) {
+        list.push(
+          enrichScientificExplanation(
+            prompt,
+            {
+              type: 'show_explanation',
+              title: prompt.slice(0, 64),
+              visualSvg: complexSvg,
+            },
+            reply
+          )
+        );
+      } else {
+        list.push({
+          type: 'show_svg',
+          title: prompt.slice(0, 60) || 'Ilustração Vetorial',
+          svgCode: complexSvg,
+        });
+      }
       return list;
     }
   }
 
-  // 4) Se pediu explicação/desenho de componente técnico (bobina, íman, cilindro pneumático, motor, transformador, disjuntor)
-  //    e ainda não há figura SVG complexa, injeta automaticamente o esquema técnico detalhado
+  // 4) Se pediu explicação/desenho de componente técnico/físico e ainda não há figura/explicação estruturada,
+  //    injeta show_explanation completa (5 partes) ou show_svg detalhada
+  const hasExplanationOrMath = list.some(
+    (a) => a.type === 'show_explanation' || a.type === 'show_math' || a.type === 'show_3d'
+  );
   const stillMissingVisual = !list.some(
     (a) =>
       (a.type === 'show_svg' && isSvgComplexEnough(a.svgCode)) ||
       (a.type === 'show_explanation' && isSvgComplexEnough(a.visualSvg))
   );
-  if (engSubject && asksToDrawOrShow && stillMissingVisual) {
+  if ((engSubject || asksConceptualExplanation) && !hasExplanationOrMath && stillMissingVisual) {
+    const inferred = engSubject || inferDetailedDiagramSubject(prompt);
     const complexSvg = resolveComplexSvgForDiagram(
-      { kind: engSubject, title: prompt.slice(0, 64), nodes: [] },
+      { kind: inferred, title: prompt.slice(0, 64), nodes: [] },
       prompt
     );
-    list.push({
-      type: 'show_svg',
-      title: prompt.slice(0, 64) || 'Esquema Técnico Detalhado',
-      description: reply ? reply.slice(0, 240) : undefined,
-      svgCode: complexSvg,
-    });
+    if (asksConceptualExplanation) {
+      list.push(
+        enrichScientificExplanation(
+          prompt,
+          {
+            type: 'show_explanation',
+            title: prompt.slice(0, 64),
+            visualSvg: complexSvg,
+          },
+          reply
+        )
+      );
+    } else if (asksToDrawOrShow) {
+      list.push({
+        type: 'show_svg',
+        title: prompt.slice(0, 64) || 'Esquema Técnico Detalhado',
+        description: reply ? reply.slice(0, 240) : undefined,
+        svgCode: complexSvg,
+      });
+    }
   }
 
   return list;
