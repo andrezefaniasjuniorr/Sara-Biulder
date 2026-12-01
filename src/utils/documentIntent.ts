@@ -134,6 +134,36 @@ export function parseStorageVoiceIntent(rawPrompt: string): StorageVoiceIntent |
   return null;
 }
 
+const PT_NUMBER_WORDS: Record<string, number> = {
+  um: 1,
+  uma: 1,
+  dois: 2,
+  duas: 2,
+  tres: 3,
+  quatro: 4,
+  cinco: 5,
+  seis: 6,
+  sete: 7,
+  oito: 8,
+  nove: 9,
+  dez: 10,
+  onze: 11,
+  doze: 12,
+  treze: 13,
+  catorze: 14,
+  quatorze: 14,
+  quinze: 15,
+  dezasseis: 16,
+  dezesseis: 16,
+  dezassete: 17,
+  dezessete: 17,
+  dezoito: 18,
+  dezanove: 19,
+  dezenove: 19,
+  vinte: 20,
+  trinta: 30,
+};
+
 export function parseDocumentRequest(rawPrompt: string): ParsedDocumentRequest | null {
   const clean = String(rawPrompt || '').trim();
   if (!clean) return null;
@@ -146,16 +176,22 @@ export function parseDocumentRequest(rawPrompt: string): ParsedDocumentRequest |
       norm
     );
 
+  const docNounPattern =
+    '(?:pdf|slide|slides|apresentacao|powerpoint|pptx|documento|word|docx|excel|planilha|folha\\s+de\\s+calculo|xlsx|relatorio\\s+completo|relatorio|resumo\\s+rapido|curriculo|curriculum|cv|proposta\\s+de\\s+negocio|proposta\\s+comercial|trabalho\\s+escolar|trabalho\\s+academico|trabalho|monografia|manual\\s+tecnico|manual|apostila)';
+
   const explicitDocCommand =
-    /\b(cria|criar|crie|faz|fazer|gera|gerar|gere|prepara|preparar|monta|montar|elabora|elaborar|exporta|exportar)\s+(?:um|uma|o|a|os|as)?\s*(pdf|slide|slides|apresentacao|powerpoint|pptx|documento|word|docx|excel|planilha|folha\s+de\s+calculo|xlsx|relatorio\s+completo|relatorio|resumo\s+rapido|curriculo|curriculum|cv|proposta\s+de\s+negocio|proposta\s+comercial)\b/i.test(
-      norm
-    ) ||
-    /^(?:por\s+favor[,\s]+)?(?:sara[,\s]+)?(?:quero|preciso\s+de|faz|cria|gera)\s+(?:um|uma)\s+(?:pdf|slide|slides|apresentacao|powerpoint|documento|word|excel|planilha|curriculo|relatorio|resumo|proposta)\b/i.test(
-      norm
-    ) ||
+    new RegExp(
+      `\\b(cria(?:-me)?|criar|crie|faz(?:-me)?|fazer|gera(?:-me)?|gerar|gere|prepara(?:-me)?|preparar|monta(?:-me)?|montar|elabora(?:-me)?|elaborar|escreve(?:-me)?|escrever|redige|produz|exporta|exportar)\\s+(?:um|uma|o|a|os|as)?\\s*(?:novo|nova|bom|boa|grande|completo|completa|profissional\\s+)?${docNounPattern}\\b`,
+      'i'
+    ).test(norm) ||
+    new RegExp(
+      `^(?:por\\s+favor[,\\s]+)?(?:sara[,\\s]+)?(?:quero|preciso\\s+de|faz|cria|gera|escreve)\\s+(?:um|uma)\\s+(?:novo|nova|bom|boa|grande|completo|completa\\s+)?${docNounPattern}\\b`,
+      'i'
+    ).test(norm) ||
     /\b(pdf|slide|slides|apresentacao|powerpoint|word|docx|excel|planilha)\s+(?:deste\s+site|desta\s+pagina|do\s+site|da\s+tela|do\s+ecra|do\s+preview|deste\s+projeto)\b/i.test(
       norm
-    );
+    ) ||
+    /\b(?:documento|trabalho|relatorio|manual)\s+em\s+pdf\b/i.test(norm);
 
   if (!explicitDocCommand) {
     return null;
@@ -168,9 +204,10 @@ export function parseDocumentRequest(rawPrompt: string): ParsedDocumentRequest |
 
   if (explicitWebSystemBuild && !fromCurrentSite) {
     const startsWithDocVerb =
-      /^(?:sara[,\s]+)?(?:cria|criar|faz|fazer|gera|gerar|elabora|prepara)\s+(?:um|uma)\s+(pdf|slide|slides|apresentacao|powerpoint|documento|word|excel|planilha|curriculo|relatorio|resumo)\b/i.test(
-        norm
-      );
+      new RegExp(
+        `^(?:sara[,\\s]+)?(?:cria(?:-me)?|criar|faz(?:-me)?|fazer|gera(?:-me)?|gerar|elabora|prepara|escreve)\\s+(?:um|uma)\\s+${docNounPattern}\\b`,
+        'i'
+      ).test(norm);
     if (!startsWithDocVerb) {
       return null;
     }
@@ -182,15 +219,15 @@ export function parseDocumentRequest(rawPrompt: string): ParsedDocumentRequest |
     format = 'excel';
   } else if (/\b(slide|slides|powerpoint|pptx|apresentacao)\b/i.test(norm)) {
     format = 'slides';
-  } else if (/\b(documento|word|docx)\b/i.test(norm) && !/\bpdf\b/i.test(norm)) {
+  } else if (/\b(word|docx)\b/i.test(norm) && !/\bpdf\b/i.test(norm)) {
     format = 'word';
   } else if (/\bpdf\b/i.test(norm)) {
     format = 'pdf';
-  } else if (/\b(curriculo|curriculum|cv|relatorio|resumo\s+rapido|proposta)\b/i.test(norm)) {
+  } else if (/\b(documento|curriculo|curriculum|cv|relatorio|resumo\s+rapido|proposta|trabalho|monografia|manual|apostila)\b/i.test(norm)) {
     format = 'pdf';
   }
 
-  // Extrair contagem pedida pelo utilizador
+  // Extrair contagem pedida pelo utilizador (dígitos OU numerais por extenso falados por voz)
   let requestedCount: number | undefined;
   const countMatch = norm.match(
     /\b(?:de\s+|com\s+)?(\d{1,2})\s*(paginas|pagina|pag|pags|slides|slide|diapositivos|diapositivo|folhas|folha)\b/i
@@ -199,6 +236,20 @@ export function parseDocumentRequest(rawPrompt: string): ParsedDocumentRequest |
     const parsedNum = Number(countMatch[1]);
     if (Number.isFinite(parsedNum) && parsedNum >= 1 && parsedNum <= 40) {
       requestedCount = Math.trunc(parsedNum);
+    }
+  } else {
+    const wordKeys = Object.keys(PT_NUMBER_WORDS).join('|');
+    const wordMatch = norm.match(
+      new RegExp(
+        `\\b(?:de\\s+|com\\s+)?(${wordKeys})\\s*(paginas|pagina|pag|pags|slides|slide|diapositivos|diapositivo|folhas|folha)\\b`,
+        'i'
+      )
+    );
+    if (wordMatch?.[1]) {
+      const mapped = PT_NUMBER_WORDS[wordMatch[1].toLowerCase()];
+      if (mapped && mapped >= 1 && mapped <= 40) {
+        requestedCount = mapped;
+      }
     }
   }
 

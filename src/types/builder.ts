@@ -255,6 +255,11 @@ export type DocumentDiagramKind =
   | 'electric_motor'
   | 'transformer'
   | 'circuit_breaker'
+  | 'resistor_circuit'
+  | 'capacitor'
+  | 'relay_contactor'
+  | 'pump_valve'
+  | 'solar_battery'
   | 'architecture'
   | 'cycle';
 

@@ -1,3 +1,5 @@
+import type { AdaptiveDocumentBlueprint } from './builder';
+
 export type WorkspaceMode = 'jarvis' | 'builder';
 
 export type JarvisModuleTab = 'voz' | 'sistema' | 'agenda' | 'musica' | 'documentos' | 'tarefas';
@@ -299,6 +301,11 @@ export interface JarvisConversationEntry {
   generatedImageTopQuality?: boolean;
   awaitingImageStyle?: boolean;
   isGeneratingImage?: boolean;
+  figureSvg?: string;
+  figureTitle?: string;
+  figureSubtitle?: string;
+  figureDescription?: string;
+  generatedDocument?: AdaptiveDocumentBlueprint;
 }
 
 export type JarvisDomainTopic =

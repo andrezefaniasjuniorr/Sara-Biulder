@@ -308,9 +308,14 @@ function createDomainDiagramBlock(
     grounding_schema: 'Esquema Técnico de Aterramento e Equipotencialização',
     electrical_panel: 'Diagrama Funcional de Quadro de Distribuição DIN',
     overload_curve: 'Curva Característica de Resposta Térmica e Sobrecarga',
-    architecture: 'Arquitetura Modular de Sistemas Integrados',
-    cycle: 'Ciclo Operacional de Melhoria Contínua',
-    flowchart: `Fluxograma Técnico Operacional — ${topic.slice(0, 32)}`,
+    resistor_circuit: 'Circuito Elétrico Resistivo — Fonte, Amperímetro A e Voltímetro V',
+    capacitor: 'Condensador / Capacitor de Placas Paralelas e Campo Elétrico E',
+    relay_contactor: 'Contator Eletromagnético — Bobina A1/A2 e Polos L1–T3',
+    pump_valve: 'Bomba Centrífuga, Manómetro e Válvula de Retenção',
+    solar_battery: 'Sistema Fotovoltaico com MPPT, Banco de Baterias e Inversor',
+    architecture: `Arquitetura Técnica Específica — ${topic.slice(0, 32)}`,
+    cycle: `Dinâmica Cíclica Aplicada — ${topic.slice(0, 32)}`,
+    flowchart: `Esquema Técnico Dedicado — ${topic.slice(0, 32)}`,
   };
   const nodesByKind: Record<DocumentDiagramKind, Array<{ badge: string; title: string; detail: string }>> = {
     coil: [
@@ -367,24 +372,38 @@ function createDomainDiagramBlock(
       { badge: '3-5x', title: 'Disparo Magnético', detail: 'Curva B/C atua em milissegundos' },
       { badge: '>10x', title: 'Corte Imediato', detail: 'Isolamento total de curto-circuito' },
     ],
-    architecture: [
-      { badge: 'UI', title: 'Camada de Apresentação', detail: 'Interface responsiva e acessível' },
-      { badge: 'API', title: 'Núcleo de Serviço', detail: 'Validação, regras e segurança' },
-      { badge: 'DB', title: 'Persistência Estruturada', detail: 'Armazenamento íntegro e auditado' },
-      { badge: 'MON', title: 'Observabilidade', detail: 'Métricas, alertas e failover' },
+    resistor_circuit: [
+      { badge: 'V', title: 'Fonte & Seccionador S1', detail: 'Alimentação DC controlada com proteção por fusível' },
+      { badge: 'A', title: 'Amperímetro em Série', detail: 'Medição direta da intensidade de corrente I' },
+      { badge: 'R', title: 'Resistor com Código Cores', detail: 'Oposição controlada ao fluxo de cargas (V = R × I)' },
+      { badge: 'V_p', title: 'Voltímetro em Paralelo', detail: 'Queda de potencial aos terminais da carga' },
     ],
-    cycle: [
-      { badge: 'P', title: 'Planear', detail: 'Definir metas e critérios técnicos' },
-      { badge: 'D', title: 'Executar', detail: 'Implementar com controlo de qualidade' },
-      { badge: 'C', title: 'Verificar', detail: 'Medir resultados e auditar desvios' },
-      { badge: 'A', title: 'Atuar', detail: 'Corrigir e padronizar ganhos' },
+    capacitor: [
+      { badge: '+Q', title: 'Armadura Positiva', detail: 'Placa condutora carregada sob potencial positivo' },
+      { badge: 'ε', title: 'Dielétrico Isolante', detail: 'Polarização elétrica entre placas (C = ε·A/d)' },
+      { badge: '-Q', title: 'Armadura Oposta', detail: 'Acumulação de carga elétrica simétrica negativa' },
     ],
-    flowchart: [
-      { badge: '01', title: 'Diagnóstico Inicial', detail: 'Levantamento de requisitos reais' },
-      { badge: '02', title: 'Estruturação Técnica', detail: 'Dimensionamento e seleção de recursos' },
-      { badge: '03', title: 'Execução Validada', detail: 'Aplicação prática em terreno' },
-      { badge: '04', title: 'Inspeção & Entrega', detail: 'Testes finais e documentação' },
+    relay_contactor: [
+      { badge: 'A1/A2', title: 'Bobina de Comando', detail: 'Eletroíman de atração do núcleo móvel' },
+      { badge: 'MOLA', title: 'Mola de Retorno', detail: 'Reposiciona os contactos ao desenergizar' },
+      { badge: 'L1-T3', title: 'Polos de Potência', detail: 'Comutação tripolar de carga principal' },
+      { badge: '13-14', title: 'Contacto Auxiliar NO', detail: 'Sinalização e auto-retenção de comando' },
     ],
+    pump_valve: [
+      { badge: 'SUC', title: 'Flange de Sucção', detail: 'Admissão axial do fluido a baixa pressão' },
+      { badge: 'IMP', title: 'Impulsor em Voluta', detail: 'Pás centrífugas transferem energia cinética' },
+      { badge: 'RET', title: 'Válvula Antirretorno', detail: 'Impede inversão de caudal na paragem' },
+      { badge: 'BAR', title: 'Manómetro de Descarga', detail: 'Leitura contínua da pressão manométrica' },
+    ],
+    solar_battery: [
+      { badge: 'PV', title: 'Módulo Fotovoltaico', detail: 'Geração de corrente contínua solar' },
+      { badge: 'MPPT', title: 'Controlador MPPT', detail: 'Rastreamento do ponto de máxima potência' },
+      { badge: 'BAT', title: 'Banco de Baterias 48V', detail: 'Armazenamento LiFePO4 para autonomia' },
+      { badge: 'INV', title: 'Inversor DC/AC 230V', detail: 'Saída sinusoidal pura para cargas finais' },
+    ],
+    architecture: [],
+    cycle: [],
+    flowchart: [],
   };
 
   const spec = {

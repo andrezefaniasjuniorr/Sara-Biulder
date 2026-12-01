@@ -18,14 +18,46 @@ function escXml(raw: string): string {
     .replace(/"/g, '&quot;');
 }
 
+const BANNED_TEMPLATE_MARKERS = [
+  'entrada & análise',
+  'entrada & analise',
+  'levantamento de parâmetros',
+  'levantamento de parametros',
+  'aplicação técnica controlada',
+  'aplicacao tecnica controlada',
+  'inspeção de conformidade',
+  'inspecao de conformidade',
+  'operação validada',
+  'operacao validada',
+  'arquitetura modular e fluxo operacional',
+  'diagnóstico inicial',
+  'diagnostico inicial',
+  'estruturação técnica',
+  'estruturacao tecnica',
+  'execução validada',
+  'execucao validada',
+];
+
+export function containsBannedFourBoxTemplate(svgOrText: string | undefined | null): boolean {
+  const norm = String(svgOrText || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  return BANNED_TEMPLATE_MARKERS.some((marker) => {
+    const mNorm = marker.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    return norm.includes(mNorm);
+  });
+}
+
 /**
  * Valida se um SVG tem complexidade técnica real (gradientes, sombras, múltiplos elementos e etiquetas).
- * Rejeita desenhos pobres como 1 quadrado ou 1 círculo isolado.
+ * Rejeita desenhos pobres como 1 quadrado ou 1 círculo isolado, e rejeita qualquer template genérico de 4 caixas.
  */
 export function isSvgComplexEnough(svg: string | undefined | null): boolean {
   if (!svg || typeof svg !== 'string') return false;
   const trimmed = svg.trim();
   if (!/<svg[\s>]/i.test(trimmed) || !/<\/svg>/i.test(trimmed)) return false;
+  if (containsBannedFourBoxTemplate(trimmed)) return false;
 
   const hasDefs = /<defs[\s>]/i.test(trimmed) && /<(linearGradient|radialGradient)[\s>]/i.test(trimmed);
   const primitiveMatches = trimmed.match(/<(path|circle|ellipse|polygon|polyline|rect|line)\b/gi) || [];
@@ -47,13 +79,16 @@ export function inferDetailedDiagramSubject(
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
 
-  if (/\b(cilindro|pneumatic|atuador|simples acao|valvula\s*3\/2|ar comprimido|mola de retorno)\b/.test(combined)) {
+  if (/\b(cilindro|pneumatic|atuador|simples acao|dupla acao|valvula\s*3\/2|ar comprimido|mola de retorno|embolo|pistao)\b/.test(combined)) {
     return 'pneumatic_cylinder';
   }
-  if (/\b(bobina|enrolamento|indutor|solenoide|espiras|eletroiman|eletroima)\b/.test(combined)) {
+  if (/\b(contator|contactor|rele|relais|contato auxiliar|l1|t1|a1 a2)\b/.test(combined)) {
+    return 'relay_contactor';
+  }
+  if (/\b(bobina|enrolamento|indutor|solenoide|espiras|eletroiman|eletroima|indutancia)\b/.test(combined)) {
     return 'coil';
   }
-  if (/\b(iman|ima|magneto|campo magnetico|polo norte|polo sul|ferradura)\b/.test(combined)) {
+  if (/\b(iman|ima|magneto|campo magnetico|polo norte|polo sul|ferradura|fluxo magnetico)\b/.test(combined)) {
     return 'magnet';
   }
   if (/\b(transformador|trafo|nucleo magnetico|primario|secundario|relacao de transformacao)\b/.test(combined)) {
@@ -65,7 +100,7 @@ export function inferDetailedDiagramSubject(
   if (/\b(motor eletrico|estator|rotor|gaiola de esquilo|trifasico|inducao|rolamento|veio|eixo)\b/.test(combined)) {
     return 'electric_motor';
   }
-  if (/\b(aterramento|haste de terra|bep|equipotencial|eletrodo de terra)\b/.test(combined)) {
+  if (/\b(aterramento|haste de terra|bep|equipotencial|eletrodo de terra|ligacao a terra)\b/.test(combined)) {
     return 'grounding_schema';
   }
   if (/\b(quadro eletrico|quadro de distribuicao|barramento|dps|diferencial|din)\b/.test(combined)) {
@@ -73,6 +108,18 @@ export function inferDetailedDiagramSubject(
   }
   if (/\b(curva|sobrecarga|tempo[- ]?corrente|disparo|curva b|curva c|curva d)\b/.test(combined)) {
     return 'overload_curve';
+  }
+  if (/\b(condensador|capacitor|capacitancia|dielectrico|farad|banco de condensadores)\b/.test(combined)) {
+    return 'capacitor';
+  }
+  if (/\b(resistor|resistencia|lei de ohm|ohm|circuito eletrico|diodo|led|amperimetro|voltimetro|tensao eletrica)\b/.test(combined)) {
+    return 'resistor_circuit';
+  }
+  if (/\b(bomba|compressor|hidraulic|impulsor|manometro|caudal|turbina|valvula de retencao)\b/.test(combined)) {
+    return 'pump_valve';
+  }
+  if (/\b(solar|fotovoltaico|painel solar|bateria|inversor|mppt|acumulador|autonomia energetica)\b/.test(combined)) {
+    return 'solar_battery';
   }
   if (kindHint) return kindHint;
   if (/\b(arquitetura|servidor|api|cloud|microsservico|rede|dados)\b/.test(combined)) return 'architecture';
@@ -828,56 +875,489 @@ function buildOverloadCurveSvg(title: string, palette: DocumentPalette): string 
   );
 }
 
-function buildDetailedFlowSvg(diagram: DocumentDiagramSpec, palette: DocumentPalette): string {
-  const nodes = (diagram.nodes || []).slice(0, 5);
-  const safeNodes =
-    nodes.length > 0
-      ? nodes
-      : [
-          { badge: '01', title: 'Entrada & Análise', detail: 'Levantamento de parâmetros' },
-          { badge: '02', title: 'Processamento', detail: 'Aplicação técnica controlada' },
-          { badge: '03', title: 'Controlo', detail: 'Inspeção de conformidade' },
-          { badge: '04', title: 'Entrega Final', detail: 'Operação validada' },
-        ];
+function buildResistorCircuitSvg(title: string, palette: DocumentPalette): string {
+  const body = `
+    <!-- Malha principal do circuito elétrico DC/Ohm -->
+    <path d="M 160 175 L 160 120 L 340 120" fill="none" stroke="#DC2626" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M 380 120 L 760 120 L 760 185" fill="none" stroke="#DC2626" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M 760 285 L 760 365 L 160 365 L 160 295" fill="none" stroke="#0F172A" stroke-width="5" stroke-linejoin="round"/>
 
-  const count = safeNodes.length;
-  const startX = 48;
-  const gap = 26;
-  const boxW = Math.floor((824 - gap * (count - 1)) / count);
+    <!-- Fonte de Alimentação DC -->
+    <g filter="url(#shadowSoft)">
+      <rect x="118" y="175" width="84" height="120" rx="8" fill="url(#metalDark)" stroke="#0F172A" stroke-width="2"/>
+      <line x1="138" y1="215" x2="182" y2="215" stroke="#EF4444" stroke-width="5"/>
+      <line x1="148" y1="235" x2="172" y2="235" stroke="#60A5FA" stroke-width="4"/>
+      <line x1="138" y1="255" x2="182" y2="255" stroke="#EF4444" stroke-width="5"/>
+      <line x1="148" y1="275" x2="172" y2="275" stroke="#60A5FA" stroke-width="4"/>
+      <text x="160" y="198" text-anchor="middle" font-family="monospace" font-size="11" font-weight="800" fill="#F8FAFC">FONTE V</text>
+      <text x="188" y="192" font-family="monospace" font-size="13" font-weight="900" fill="#EF4444">+</text>
+      <text x="188" y="286" font-family="monospace" font-size="14" font-weight="900" fill="#93C5FD">-</text>
+    </g>
 
-  const cards = safeNodes
-    .map((nd, i) => {
-      const x = startX + i * (boxW + gap);
-      const y = 148 + (i % 2 === 1 && diagram.kind === 'cycle' ? 32 : 0);
-      const arrow =
-        i < count - 1
-          ? `<line x1="${x + boxW}" y1="${y + 84}" x2="${x + boxW + gap - 4}" y2="${y + 84}" stroke="#0284C7" stroke-width="3" marker-end="url(#arrowBlue)"/>`
-          : '';
-      return `<g filter="url(#shadowSoft)">
-        <rect x="${x}" y="${y}" width="${boxW}" height="176" rx="10" fill="#FFFFFF" stroke="${i === 0 ? '#0284C7' : '#334155'}" stroke-width="2"/>
-        <rect x="${x}" y="${y}" width="${boxW}" height="40" rx="10" fill="${i % 2 === 0 ? 'url(#headerBar)' : 'url(#metalDark)'}"/>
-        <circle cx="${x + 22}" cy="${y + 20}" r="12" fill="#FFFFFF" fill-opacity="0.22"/>
-        <text x="${x + 22}" y="${y + 24}" text-anchor="middle" font-family="monospace" font-size="11" font-weight="800" fill="#FFFFFF">${escXml(String(nd.badge || `0${i + 1}`).slice(0, 5))}</text>
-        <text x="${x + 42}" y="${y + 24}" font-family="Arial, sans-serif" font-size="11.5" font-weight="700" fill="#FFFFFF">${escXml(String(nd.title).slice(0, 18))}</text>
-        <rect x="${x + 12}" y="${y + 52}" width="${boxW - 24}" height="82" rx="6" fill="#F8FAFC" stroke="#E2E8F0"/>
-        <text x="${x + 18}" y="${y + 74}" font-family="Arial, sans-serif" font-size="11" font-weight="700" fill="#0F172A">${escXml(String(nd.title).slice(0, 22))}</text>
-        <text x="${x + 18}" y="${y + 98}" font-family="Arial, sans-serif" font-size="10" fill="#475569">${escXml(String(nd.detail || 'Etapa estruturada').slice(0, 28))}</text>
-        ${screwHead(x + boxW - 14, y + 158, 4.5)}
-      </g>
-      ${arrow}`;
+    <!-- Interruptor / Fusível S1 -->
+    <g>
+      <circle cx="340" cy="120" r="6" fill="url(#brassGrad)" stroke="#713F12" stroke-width="1.5"/>
+      <circle cx="382" cy="120" r="6" fill="url(#brassGrad)" stroke="#713F12" stroke-width="1.5"/>
+      <line x1="340" y1="120" x2="379" y2="108" stroke="#0F172A" stroke-width="4" stroke-linecap="round"/>
+      <text x="361" y="96" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#0F172A">Interruptor S1</text>
+    </g>
+
+    <!-- Amperímetro em Série (A) -->
+    <g filter="url(#shadowSoft)">
+      <circle cx="520" cy="120" r="28" fill="#FFFFFF" stroke="#0284C7" stroke-width="3"/>
+      <text x="520" y="128" text-anchor="middle" font-family="Arial, sans-serif" font-size="22" font-weight="900" fill="#0284C7">A</text>
+      <text x="520" y="162" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#0369A1">Série: Corrente (I)</text>
+    </g>
+
+    <!-- Resistor Cerâmico Detalhado com 4 Faixas de Cor -->
+    <g filter="url(#shadowSoft)">
+      <path d="M 730 185 Q 722 185, 722 195 L 722 275 Q 722 285, 730 285 L 790 285 Q 798 285, 798 275 L 798 195 Q 798 185, 790 185 Z" fill="#FDE68A" stroke="#92400E" stroke-width="2"/>
+      <rect x="722" y="202" width="76" height="10" fill="#78350F"/>
+      <rect x="722" y="220" width="76" height="10" fill="#1E293B"/>
+      <rect x="722" y="238" width="76" height="10" fill="#DC2626"/>
+      <rect x="722" y="260" width="76" height="8" fill="#CA8A04"/>
+      <text x="710" y="236" text-anchor="end" font-family="Arial, sans-serif" font-size="12" font-weight="800" fill="#78350F">Resistor (R)</text>
+      <text x="710" y="252" text-anchor="end" font-family="monospace" font-size="10.5" font-weight="700" fill="#475569">Código de Cores</text>
+    </g>
+
+    <!-- Voltímetro em Paralelo (V) -->
+    <path d="M 760 165 L 855 165 L 855 305 L 760 305" fill="none" stroke="#16A34A" stroke-width="2.5" stroke-dasharray="5,3"/>
+    <circle cx="855" cy="235" r="24" fill="#FFFFFF" stroke="#16A34A" stroke-width="3" filter="url(#shadowSoft)"/>
+    <text x="855" y="243" text-anchor="middle" font-family="Arial, sans-serif" font-size="20" font-weight="900" fill="#15803D">V</text>
+
+    <!-- Sentido da corrente e Bloco Lei de Ohm -->
+    <line x1="230" y1="106" x2="295" y2="106" stroke="#DC2626" stroke-width="2.5" marker-end="url(#arrowRed)"/>
+    <text x="262" y="96" text-anchor="middle" font-family="monospace" font-size="11" font-weight="800" fill="#DC2626">I = V / R</text>
+    <line x1="540" y1="382" x2="430" y2="382" stroke="#0F172A" stroke-width="2.5" marker-end="url(#arrowDark)"/>
+
+    <rect x="305" y="205" width="290" height="110" rx="10" fill="#FFFFFF" stroke="#0284C7" stroke-width="2" filter="url(#shadowSoft)"/>
+    <text x="450" y="234" text-anchor="middle" font-family="Arial, sans-serif" font-size="14" font-weight="800" fill="#0F172A">Relação Fundamental (Lei de Ohm)</text>
+    <text x="450" y="264" text-anchor="middle" font-family="monospace" font-size="20" font-weight="900" fill="#0284C7">V = R × I   |   P = V × I</text>
+    <text x="450" y="294" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" fill="#475569">Tensão medida em paralelo (V) · Corrente em série (A)</text>
+
+    ${calloutPin(112, 140, 1, 145, 195)}
+    ${calloutPin(361, 152, 2, 361, 122)}
+    ${calloutPin(615, 165, 3, 542, 126)}
+    ${calloutPin(655, 295, 4, 725, 240)}
+    ${calloutPin(855, 145, 5, 855, 210)}
+  `;
+
+  return buildSvgShell(
+    title || 'Circuito Elétrico de Carga Resistiva e Medição',
+    'Fonte DC, seccionador S1, amperímetro em série, resistor com faixas coloridas e voltímetro em paralelo',
+    [
+      'Fonte de tensão contínua (V)',
+      'Interruptor de manobra S1',
+      'Amperímetro A ligado em série',
+      'Resistor com faixas de tolerância (R)',
+      'Voltímetro V ligado em paralelo',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildCapacitorSvg(title: string, palette: DocumentPalette): string {
+  const eLines = Array.from({ length: 6 }, (_, i) => {
+    const y = 165 + i * 32;
+    return `<line x1="368" y1="${y}" x2="548" y2="${y}" stroke="#0284C7" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrowBlue)"/>`;
+  }).join('\n');
+
+  const body = `
+    <!-- Terminais condutores externos -->
+    <path d="M 150 245 L 330 245" fill="none" stroke="#DC2626" stroke-width="6" stroke-linecap="round"/>
+    <path d="M 590 245 L 770 245" fill="none" stroke="#0F172A" stroke-width="6" stroke-linecap="round"/>
+    <rect x="130" y="226" width="34" height="38" rx="5" fill="url(#brassGrad)" stroke="#713F12" stroke-width="1.5"/>
+    <rect x="756" y="226" width="34" height="38" rx="5" fill="url(#brassGrad)" stroke="#713F12" stroke-width="1.5"/>
+    ${screwHead(147, 245, 6)}
+    ${screwHead(773, 245, 6)}
+    <text x="118" y="250" text-anchor="end" font-family="monospace" font-size="14" font-weight="900" fill="#DC2626">+Q</text>
+    <text x="802" y="250" font-family="monospace" font-size="14" font-weight="900" fill="#0F172A">-Q</text>
+
+    <!-- Invólucro em corte seccional -->
+    <rect x="295" y="122" width="330" height="248" rx="14" fill="url(#metalSilver)" fill-opacity="0.3" stroke="#334155" stroke-width="2.4" filter="url(#shadowSoft)"/>
+
+    <!-- Placa Positiva (+Q) -->
+    <rect x="330" y="142" width="30" height="208" rx="4" fill="url(#redPole)" stroke="#7F1D1D" stroke-width="2"/>
+    <text x="345" y="176" text-anchor="middle" font-family="monospace" font-size="16" font-weight="900" fill="#FFFFFF">+</text>
+    <text x="345" y="248" text-anchor="middle" font-family="monospace" font-size="16" font-weight="900" fill="#FFFFFF">+</text>
+    <text x="345" y="322" text-anchor="middle" font-family="monospace" font-size="16" font-weight="900" fill="#FFFFFF">+</text>
+
+    <!-- Camada Dielétrica Isolante Central -->
+    <rect x="364" y="146" width="192" height="200" rx="4" fill="#FEF3C7" fill-opacity="0.82" stroke="#D97706" stroke-width="1.5"/>
+    <rect x="364" y="146" width="192" height="200" rx="4" fill="url(#hatchCut)" opacity="0.22"/>
+    ${eLines}
+    <rect x="392" y="220" width="136" height="44" rx="6" fill="#FFFFFF" fill-opacity="0.92" stroke="#0284C7" stroke-width="1.5"/>
+    <text x="460" y="239" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#0369A1">Campo Elétrico E</text>
+    <text x="460" y="255" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="700" fill="#0F172A">C = ε · A / d</text>
+
+    <!-- Placa Negativa (-Q) -->
+    <rect x="560" y="142" width="30" height="208" rx="4" fill="url(#bluePole)" stroke="#1E3A8A" stroke-width="2"/>
+    <text x="575" y="176" text-anchor="middle" font-family="monospace" font-size="18" font-weight="900" fill="#FFFFFF">-</text>
+    <text x="575" y="248" text-anchor="middle" font-family="monospace" font-size="18" font-weight="900" fill="#FFFFFF">-</text>
+    <text x="575" y="322" text-anchor="middle" font-family="monospace" font-size="18" font-weight="900" fill="#FFFFFF">-</text>
+
+    <!-- Cota de distância d -->
+    <line x1="360" y1="392" x2="560" y2="392" stroke="#0F172A" stroke-width="1.8" marker-start="url(#arrowDark)" marker-end="url(#arrowDark)"/>
+    <text x="460" y="410" text-anchor="middle" font-family="monospace" font-size="11.5" font-weight="800" fill="#0F172A">Espessura Dielétrica (d)</text>
+
+    ${calloutPin(250, 128, 1, 345, 162)}
+    ${calloutPin(460, 96, 2, 460, 152)}
+    ${calloutPin(670, 128, 3, 575, 162)}
+    ${calloutPin(215, 340, 4, 298, 320)}
+  `;
+
+  return buildSvgShell(
+    title || 'Condensador / Capacitor de Placas Paralelas em Corte',
+    'Armazenamento de energia em campo eletrostático entre armaduras separadas por dielétrico',
+    [
+      'Armadura positiva (+Q) de elevada área A',
+      'Material dielétrico isolante e linhas de campo E',
+      'Armadura negativa (-Q) oposta',
+      'Invólucro isolado e terminais de ligação',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildRelayContactorSvg(title: string, palette: DocumentPalette): string {
+  const coilTurns = Array.from({ length: 12 }, (_, i) => {
+    const y = 266 + i * 7.5;
+    return `<rect x="210" y="${y}" width="110" height="5.5" rx="2.5" fill="url(#copperCoil)" stroke="#78350F" stroke-width="0.9"/>`;
+  }).join('\n');
+
+  const body = `
+    <!-- Corpo modular do Contator / Relé de Potência -->
+    <rect x="130" y="108" width="660" height="292" rx="12" fill="url(#metalSilver)" stroke="#334155" stroke-width="2.4" filter="url(#shadowSoft)"/>
+    <rect x="148" y="124" width="624" height="260" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+
+    <!-- Bloco Eletromagnético Esquerdo (Bobina + Núcleo Móvel + Mola) -->
+    <rect x="172" y="250" width="186" height="114" rx="6" fill="#E2E8F0" stroke="#64748B" stroke-width="1.8"/>
+    <path d="M 192 270 L 192 350 L 338 350 L 338 270" fill="none" stroke="#334155" stroke-width="12"/>
+    ${coilTurns}
+    <rect x="242" y="220" width="46" height="56" rx="4" fill="url(#metalDark)" stroke="#0F172A" stroke-width="1.5"/>
+    <!-- Mola de retorno -->
+    <path d="M 265 220 L 252 210 L 278 200 L 252 190 L 278 180 L 265 170" fill="none" stroke="#475569" stroke-width="3"/>
+    <text x="265" y="158" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#0F172A">Mola de Retorno</text>
+
+    <!-- Bornes A1 / A2 da bobina -->
+    <rect x="160" y="346" width="28" height="24" rx="3" fill="url(#brassGrad)" stroke="#713F12"/>
+    <rect x="342" y="346" width="28" height="24" rx="3" fill="url(#brassGrad)" stroke="#713F12"/>
+    <text x="174" y="384" text-anchor="middle" font-family="monospace" font-size="11" font-weight="800" fill="#DC2626">A1</text>
+    <text x="356" y="384" text-anchor="middle" font-family="monospace" font-size="11" font-weight="800" fill="#0F172A">A2</text>
+
+    <!-- Haste de acoplamento mecânico -->
+    <rect x="288" y="196" width="380" height="12" rx="4" fill="url(#chromeRod)" stroke="#475569" stroke-width="1.4"/>
+    <line x1="265" y1="242" x2="265" y2="212" stroke="#DC2626" stroke-width="2.5" marker-end="url(#arrowRed)"/>
+
+    <!-- Polos de Potência L1-T1, L2-T2, L3-T3 e Auxiliar 13-14 -->
+    ${[
+      { x: 430, top: 'L1', bot: 'T1', aux: false },
+      { x: 525, top: 'L2', bot: 'T2', aux: false },
+      { x: 620, top: 'L3', bot: 'T3', aux: false },
+      { x: 715, top: '13 NO', bot: '14 NO', aux: true },
+    ]
+      .map(
+        (p) => `
+      <g>
+        <rect x="${p.x - 24}" y="136" width="48" height="30" rx="4" fill="url(#brassGrad)" stroke="#713F12" stroke-width="1.4"/>
+        ${screwHead(p.x, 151, 5.5)}
+        <text x="${p.x}" y="120" text-anchor="middle" font-family="monospace" font-size="11" font-weight="800" fill="${p.aux ? '#0284C7' : '#DC2626'}">${p.top}</text>
+        <!-- Contacto fixo e ponte móvel -->
+        <rect x="${p.x - 16}" y="176" width="32" height="10" rx="2" fill="#CBD5E1" stroke="#334155"/>
+        <rect x="${p.x - 18}" y="206" width="36" height="14" rx="3" fill="${p.aux ? '#0284C7' : 'url(#copperCoil)'}" stroke="#0F172A"/>
+        <rect x="${p.x - 16}" y="294" width="32" height="10" rx="2" fill="#CBD5E1" stroke="#334155"/>
+        <rect x="${p.x - 24}" y="314" width="48" height="30" rx="4" fill="url(#brassGrad)" stroke="#713F12" stroke-width="1.4"/>
+        ${screwHead(p.x, 329, 5.5)}
+        <text x="${p.x}" y="362" text-anchor="middle" font-family="monospace" font-size="11" font-weight="800" fill="#0F172A">${p.bot}</text>
+      </g>`
+      )
+      .join('\n')}
+
+    ${calloutPin(105, 310, 1, 210, 310)}
+    ${calloutPin(265, 95, 2, 265, 178)}
+    ${calloutPin(525, 92, 3, 525, 148)}
+    ${calloutPin(785, 210, 4, 735, 212)}
+  `;
+
+  return buildSvgShell(
+    title || 'Contator Eletromagnético de Potência e Contacto Auxiliar',
+    'Bobina de comando A1/A2, armadura móvel com mola de retorno e pontes de contacto L1–L3 / 13–14',
+    [
+      'Bobina eletromagnética de comando (A1/A2)',
+      'Núcleo móvel e mola mecânica de reposição',
+      'Contactos principais de potência (L1/T1 a L3/T3)',
+      'Contacto auxiliar normalmente aberto (13–14 NO)',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildPumpValveSvg(title: string, palette: DocumentPalette): string {
+  const blades = [0, 60, 120, 180, 240, 300]
+    .map((deg) => {
+      const rad = (deg * Math.PI) / 180;
+      const x2 = 430 + Math.cos(rad) * 68;
+      const y2 = 265 + Math.sin(rad) * 68;
+      return `<line x1="430" y1="265" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="#0284C7" stroke-width="8" stroke-linecap="round"/>`;
     })
     .join('\n');
 
-  const returnLine =
-    diagram.kind === 'cycle'
-      ? `<path d="M 850 356 C 850 404, 68 404, 68 336" fill="none" stroke="#DC2626" stroke-width="2.2" stroke-dasharray="6,4" marker-end="url(#arrowRed)"/>`
-      : '';
+  const body = `
+    <!-- Tubagem de Sucção (Entrada Esquerda) e Descarga (Saída Superior) -->
+    <rect x="110" y="232" width="180" height="66" rx="4" fill="url(#metalSilver)" stroke="#334155" stroke-width="2.2"/>
+    <rect x="104" y="220" width="18" height="90" rx="3" fill="url(#metalDark)" stroke="#0F172A"/>
+    <rect x="462" y="96" width="66" height="120" rx="4" fill="url(#metalSilver)" stroke="#334155" stroke-width="2.2"/>
+    <rect x="450" y="90" width="90" height="18" rx="3" fill="url(#metalDark)" stroke="#0F172A"/>
+
+    <!-- Voluta / Carcaça Espiral da Bomba em Corte -->
+    <circle cx="430" cy="265" r="118" fill="url(#metalSilver)" stroke="#1E293B" stroke-width="3" filter="url(#shadowSoft)"/>
+    <circle cx="430" cy="265" r="96" fill="#0F172A" stroke="#475569" stroke-width="2"/>
+    <circle cx="430" cy="265" r="84" fill="#E0F2FE" stroke="#0284C7" stroke-width="2"/>
+
+    <!-- Impulsor / Rotor com pás curvas -->
+    ${blades}
+    <circle cx="430" cy="265" r="24" fill="url(#brassGrad)" stroke="#713F12" stroke-width="2"/>
+    <circle cx="430" cy="265" r="9" fill="url(#metalDark)"/>
+
+    <!-- Válvula de Retenção na Descarga -->
+    <rect x="572" y="114" width="188" height="58" rx="6" fill="url(#metalSilver)" stroke="#334155" stroke-width="2"/>
+    <path d="M 528 143 L 572 143" stroke="#334155" stroke-width="18"/>
+    <polygon points="642,118 690,143 642,168" fill="#FFFFFF" stroke="#DC2626" stroke-width="2.5"/>
+    <text x="666" y="192" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#991B1B">Válvula de Retenção</text>
+
+    <!-- Manómetro Analógico de Pressão -->
+    <line x1="600" y1="220" x2="600" y2="255" stroke="#334155" stroke-width="6"/>
+    <path d="M 520 265 L 600 265 L 600 250" fill="none" stroke="#475569" stroke-width="4"/>
+    <circle cx="675" cy="285" r="46" fill="#FFFFFF" stroke="#0F172A" stroke-width="3" filter="url(#shadowSoft)"/>
+    <circle cx="675" cy="285" r="38" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+    <line x1="675" y1="285" x2="698" y2="262" stroke="#DC2626" stroke-width="3" stroke-linecap="round"/>
+    <circle cx="675" cy="285" r="5" fill="#0F172A"/>
+    <text x="675" y="312" text-anchor="middle" font-family="monospace" font-size="11" font-weight="800" fill="#0F172A">BAR / PSI</text>
+
+    <!-- Fluxo do Fluido -->
+    <line x1="138" y1="265" x2="238" y2="265" stroke="#0284C7" stroke-width="3" marker-end="url(#arrowBlue)"/>
+    <text x="188" y="216" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#0369A1">Sucção (Baixa P)</text>
+    <line x1="495" y1="195" x2="495" y2="120" stroke="#DC2626" stroke-width="3" marker-end="url(#arrowRed)"/>
+    <text x="768" y="147" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#DC2626">Descarga →</text>
+
+    ${calloutPin(270, 145, 1, 355, 195)}
+    ${calloutPin(345, 375, 2, 425, 280)}
+    ${calloutPin(666, 92, 3, 666, 128)}
+    ${calloutPin(765, 285, 4, 720, 285)}
+  `;
 
   return buildSvgShell(
-    diagram.title || 'Diagrama Técnico Estruturado',
-    diagram.caption || 'Arquitetura modular e fluxo operacional em etapas validadas',
-    safeNodes.map((n) => `${n.title}${n.detail ? ` — ${n.detail}` : ''}`),
-    `${cards}\n${returnLine}`,
+    title || 'Sistema Hidráulico: Bomba Centrífuga, Manómetro e Retenção',
+    'Impulsor rotativo em carcaça voluta, entrada de sucção, saída pressurizada e válvula antirretorno',
+    [
+      'Carcaça voluta e câmara de compressão',
+      'Impulsor centrífugo com pás radiais',
+      'Válvula de retenção unidirecional',
+      'Manómetro analógico de leitura em bar',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildSolarBatterySvg(title: string, palette: DocumentPalette): string {
+  const cells = Array.from({ length: 12 }, (_, i) => {
+    const col = i % 3;
+    const row = Math.floor(i / 3);
+    const x = 116 + col * 52;
+    const y = 148 + row * 46;
+    return `<rect x="${x}" y="${y}" width="46" height="40" rx="3" fill="#1E3A8A" stroke="#93C5FD" stroke-width="1.2"/>`;
+  }).join('\n');
+
+  const body = `
+    <!-- Painel Fotovoltaico -->
+    <g filter="url(#shadowSoft)">
+      <rect x="104" y="132" width="176" height="212" rx="8" fill="url(#metalSilver)" stroke="#334155" stroke-width="2.2"/>
+      ${cells}
+      <text x="192" y="366" text-anchor="middle" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#0F172A">Módulo Solar PV (DC)</text>
+    </g>
+
+    <!-- Controlador MPPT -->
+    <g filter="url(#shadowSoft)">
+      <rect x="352" y="138" width="144" height="104" rx="8" fill="url(#metalDark)" stroke="#0F172A" stroke-width="2"/>
+      <rect x="372" y="156" width="104" height="36" rx="4" fill="#064E3B" stroke="#34D399" stroke-width="1.2"/>
+      <text x="424" y="179" text-anchor="middle" font-family="monospace" font-size="13" font-weight="800" fill="#6EE7B7">MPPT 98%</text>
+      <text x="424" y="218" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="700" fill="#F8FAFC">Controlador Carga</text>
+    </g>
+
+    <!-- Banco de Baterias LiFePO4 -->
+    <g filter="url(#shadowSoft)">
+      <rect x="352" y="280" width="144" height="96" rx="8" fill="url(#metalSilver)" stroke="#334155" stroke-width="2"/>
+      <rect x="372" y="268" width="22" height="12" rx="2" fill="#DC2626"/>
+      <rect x="454" y="268" width="22" height="12" rx="2" fill="#0F172A"/>
+      <rect x="372" y="302" width="104" height="24" rx="4" fill="#10B981"/>
+      <text x="424" y="318" text-anchor="middle" font-family="monospace" font-size="11" font-weight="800" fill="#FFFFFF">48V · 100Ah</text>
+      <text x="424" y="352" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#0F172A">Banco Baterias</text>
+    </g>
+
+    <!-- Inversor Híbrido DC/AC -->
+    <g filter="url(#shadowSoft)">
+      <rect x="572" y="154" width="150" height="176" rx="10" fill="#FFFFFF" stroke="#0284C7" stroke-width="2.5"/>
+      <rect x="572" y="154" width="150" height="34" rx="8" fill="url(#headerBar)"/>
+      <text x="647" y="176" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="800" fill="#FFFFFF">INVERSOR DC/AC</text>
+      <text x="647" y="226" text-anchor="middle" font-family="monospace" font-size="18" font-weight="900" fill="#0284C7">230V ~ 50Hz</text>
+      <path d="M 602 268 Q 624 238, 647 268 T 692 268" fill="none" stroke="#16A34A" stroke-width="3.2"/>
+      <text x="647" y="304" text-anchor="middle" font-family="Arial, sans-serif" font-size="10.5" font-weight="700" fill="#475569">Onda Sinusoidal Pura</text>
+    </g>
+
+    <!-- Quadro de Cargas AC -->
+    <rect x="774" y="190" width="96" height="104" rx="8" fill="url(#metalDark)" stroke="#0F172A" stroke-width="2" filter="url(#shadowSoft)"/>
+    <text x="822" y="236" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="800" fill="#FFFFFF">Cargas AC</text>
+    <text x="822" y="256" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#93C5FD">230V Utilização</text>
+
+    <!-- Ligações de Energia -->
+    <line x1="280" y1="190" x2="348" y2="190" stroke="#DC2626" stroke-width="3.2" marker-end="url(#arrowRed)"/>
+    <line x1="424" y1="242" x2="424" y2="276" stroke="#0284C7" stroke-width="3" marker-end="url(#arrowBlue)"/>
+    <line x1="496" y1="190" x2="568" y2="190" stroke="#DC2626" stroke-width="3" marker-end="url(#arrowRed)"/>
+    <line x1="496" y1="316" x2="568" y2="274" stroke="#0F172A" stroke-width="3" marker-end="url(#arrowDark)"/>
+    <line x1="722" y1="242" x2="770" y2="242" stroke="#0284C7" stroke-width="3.2" marker-end="url(#arrowBlue)"/>
+
+    ${calloutPin(192, 102, 1, 192, 134)}
+    ${calloutPin(424, 104, 2, 424, 138)}
+    ${calloutPin(424, 404, 3, 424, 374)}
+    ${calloutPin(647, 114, 4, 647, 154)}
+  `;
+
+  return buildSvgShell(
+    title || 'Sistema Fotovoltaico com Controlador MPPT, Baterias e Inversor',
+    'Conversão solar fotovoltaica em corrente contínua, regulação MPPT, acumulação e inversão AC 230V',
+    [
+      'Painel solar fotovoltaico (DC)',
+      'Regulador de carga MPPT de alta eficiência',
+      'Banco de baterias de armazenamento (48V)',
+      'Inversor DC/AC de onda sinusoidal pura',
+    ],
+    body,
+    palette
+  );
+}
+
+function deriveDynamicSchematicLabels(topicTitle: string): {
+  coreTitle: string;
+  inputLabel: string;
+  stageLabel: string;
+  outputLabel: string;
+  metricFormula: string;
+} {
+  const clean = String(topicTitle || 'Sistema Técnico')
+    .replace(/^(esquema|diagrama|figura|ilustra[çc][aã]o|explica[çc][aã]o|como funciona)\s+(de|do|da|o|a)?\s*/i, '')
+    .trim();
+  const shortCore = (clean || 'Unidade Principal').slice(0, 34);
+  return {
+    coreTitle: shortCore,
+    inputLabel: `Entrada / Alimentação (${shortCore.slice(0, 16)})`,
+    stageLabel: `Núcleo Funcional (${shortCore.slice(0, 18)})`,
+    outputLabel: `Saída Útil & Proteção`,
+    metricFormula: `η = (P_útil / P_entrada) × 100%`,
+  };
+}
+
+function buildDetailedFlowSvg(diagram: DocumentDiagramSpec, palette: DocumentPalette): string {
+  // PROIBIDO usar template padrão de 4 caixas ("01 Entrada & Análise -> ... -> 04 Entrega Final")
+  const explicitValidNodes = (diagram.nodes || [])
+    .filter((nd) => nd && nd.title && !containsBannedFourBoxTemplate(`${nd.title} ${nd.detail}`))
+    .slice(0, 5);
+
+  if (explicitValidNodes.length >= 2) {
+    const count = explicitValidNodes.length;
+    const startX = 48;
+    const gap = 26;
+    const boxW = Math.floor((824 - gap * (count - 1)) / count);
+
+    const cards = explicitValidNodes
+      .map((nd, i) => {
+        const x = startX + i * (boxW + gap);
+        const y = 148 + (i % 2 === 1 && diagram.kind === 'cycle' ? 32 : 0);
+        const arrow =
+          i < count - 1
+            ? `<line x1="${x + boxW}" y1="${y + 84}" x2="${x + boxW + gap - 4}" y2="${y + 84}" stroke="#0284C7" stroke-width="3" marker-end="url(#arrowBlue)"/>`
+            : '';
+        return `<g filter="url(#shadowSoft)">
+          <rect x="${x}" y="${y}" width="${boxW}" height="176" rx="10" fill="#FFFFFF" stroke="${i === 0 ? '#0284C7' : '#334155'}" stroke-width="2"/>
+          <rect x="${x}" y="${y}" width="${boxW}" height="40" rx="10" fill="${i % 2 === 0 ? 'url(#headerBar)' : 'url(#metalDark)'}"/>
+          <circle cx="${x + 22}" cy="${y + 20}" r="12" fill="#FFFFFF" fill-opacity="0.22"/>
+          <text x="${x + 22}" y="${y + 24}" text-anchor="middle" font-family="monospace" font-size="11" font-weight="800" fill="#FFFFFF">${escXml(String(nd.badge || `0${i + 1}`).slice(0, 5))}</text>
+          <text x="${x + 42}" y="${y + 24}" font-family="Arial, sans-serif" font-size="11.5" font-weight="700" fill="#FFFFFF">${escXml(String(nd.title).slice(0, 18))}</text>
+          <rect x="${x + 12}" y="${y + 52}" width="${boxW - 24}" height="82" rx="6" fill="#F8FAFC" stroke="#E2E8F0"/>
+          <text x="${x + 18}" y="${y + 74}" font-family="Arial, sans-serif" font-size="11" font-weight="700" fill="#0F172A">${escXml(String(nd.title).slice(0, 22))}</text>
+          <text x="${x + 18}" y="${y + 98}" font-family="Arial, sans-serif" font-size="10" fill="#475569">${escXml(String(nd.detail || 'Componente específico').slice(0, 28))}</text>
+          ${screwHead(x + boxW - 14, y + 158, 4.5)}
+        </g>
+        ${arrow}`;
+      })
+      .join('\n');
+
+    const returnLine =
+      diagram.kind === 'cycle'
+        ? `<path d="M 850 356 C 850 404, 68 404, 68 336" fill="none" stroke="#DC2626" stroke-width="2.2" stroke-dasharray="6,4" marker-end="url(#arrowRed)"/>`
+        : '';
+
+    return buildSvgShell(
+      diagram.title || 'Esquema Técnico Dedicado',
+      diagram.caption || 'Representação específica dos componentes e ligações do tema pedido',
+      explicitValidNodes.map((n) => `${n.title}${n.detail ? ` — ${n.detail}` : ''}`),
+      `${cards}\n${returnLine}`,
+      palette
+    );
+  }
+
+  // Fallback específico em corte vetorial único (nunca 4 caixas genéricas)
+  const labels = deriveDynamicSchematicLabels(diagram.title || diagram.caption || 'Sistema Técnico');
+  const body = `
+    <!-- Chassis principal em corte vetorial dedicado ao tema -->
+    <g filter="url(#shadowSoft)">
+      <rect x="240" y="132" width="440" height="236" rx="14" fill="url(#metalSilver)" stroke="#334155" stroke-width="2.6"/>
+      <rect x="260" y="152" width="400" height="196" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.5"/>
+      ${screwHead(252, 144, 5)}
+      ${screwHead(668, 144, 5)}
+      ${screwHead(252, 356, 5)}
+      ${screwHead(668, 356, 5)}
+    </g>
+
+    <!-- Entrada / Acoplamento Primário -->
+    <rect x="78" y="214" width="128" height="72" rx="8" fill="url(#metalDark)" stroke="#0F172A" stroke-width="2" filter="url(#shadowSoft)"/>
+    <text x="142" y="246" text-anchor="middle" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#FFFFFF">ENTRADA</text>
+    <text x="142" y="264" text-anchor="middle" font-family="monospace" font-size="10" fill="#93C5FD">${escXml(labels.coreTitle.slice(0, 16))}</text>
+    <line x1="206" y1="250" x2="274" y2="250" stroke="#DC2626" stroke-width="4" marker-end="url(#arrowRed)"/>
+
+    <!-- Núcleo Interno / Elemento Ativo -->
+    <circle cx="460" cy="250" r="72" fill="#E0F2FE" stroke="#0284C7" stroke-width="3"/>
+    <circle cx="460" cy="250" r="52" fill="url(#headerBar)" stroke="#0F172A" stroke-width="2"/>
+    <text x="460" y="246" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="800" fill="#FFFFFF">${escXml(labels.coreTitle.slice(0, 20))}</text>
+    <text x="460" y="266" text-anchor="middle" font-family="monospace" font-size="10" fill="#DBEAFE">${escXml(labels.metricFormula)}</text>
+
+    <!-- Anel de realimentação e sensores internos -->
+    <path d="M 320 210 C 370 164, 550 164, 600 210" fill="none" stroke="#0284C7" stroke-width="2.4" stroke-dasharray="6,4" marker-end="url(#arrowBlue)"/>
+    <path d="M 600 290 C 550 336, 370 336, 320 290" fill="none" stroke="#16A34A" stroke-width="2.2" stroke-dasharray="5,4" marker-end="url(#arrowDark)"/>
+
+    <!-- Saída Útil -->
+    <line x1="646" y1="250" x2="710" y2="250" stroke="#0284C7" stroke-width="4" marker-end="url(#arrowBlue)"/>
+    <rect x="714" y="214" width="128" height="72" rx="8" fill="url(#brassGrad)" stroke="#713F12" stroke-width="2" filter="url(#shadowSoft)"/>
+    <text x="778" y="246" text-anchor="middle" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#0F172A">SAÍDA ÚTIL</text>
+    <text x="778" y="264" text-anchor="middle" font-family="monospace" font-size="10" fill="#451A03">Carga / Medição</text>
+
+    ${calloutPin(142, 178, 1, 142, 214)}
+    ${calloutPin(460, 114, 2, 460, 178)}
+    ${calloutPin(778, 178, 3, 778, 214)}
+  `;
+
+  return buildSvgShell(
+    diagram.title || `Esquema Técnico: ${labels.coreTitle}`,
+    diagram.caption || `Representação funcional específica de ${labels.coreTitle}`,
+    [
+      labels.inputLabel,
+      labels.stageLabel,
+      labels.outputLabel,
+    ],
+    body,
     palette
   );
 }
@@ -914,6 +1394,16 @@ export function resolveComplexSvgForDiagram(
       return buildPanelSvg(diagram.title, palette);
     case 'overload_curve':
       return buildOverloadCurveSvg(diagram.title, palette);
+    case 'resistor_circuit':
+      return buildResistorCircuitSvg(diagram.title, palette);
+    case 'capacitor':
+      return buildCapacitorSvg(diagram.title, palette);
+    case 'relay_contactor':
+      return buildRelayContactorSvg(diagram.title, palette);
+    case 'pump_valve':
+      return buildPumpValveSvg(diagram.title, palette);
+    case 'solar_battery':
+      return buildSolarBatterySvg(diagram.title, palette);
     default:
       return buildDetailedFlowSvg({ ...diagram, kind: effectiveKind }, palette);
   }

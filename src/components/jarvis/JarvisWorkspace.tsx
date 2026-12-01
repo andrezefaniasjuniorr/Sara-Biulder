@@ -57,7 +57,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import type { LiveBuildInfo } from '../../types/builder';
+import type { AdaptiveDocumentBlueprint, LiveBuildInfo } from '../../types/builder';
 import type {
   JarvisActionPayload,
   JarvisAgendaItem,
@@ -214,6 +214,11 @@ import {
   isSvgComplexEnough,
   resolveComplexSvgForDiagram,
 } from '../../services/technicalSvgEngine';
+import { GeneratedDocumentCard } from '../GeneratedDocumentCard';
+import { parseDocumentRequest } from '../../utils/documentIntent';
+import { planAdaptiveDocument } from '../../services/documentPlannerService';
+import { generateDocumentBinaryArtifact } from '../../services/documentExporter';
+import { saveGeneratedDocumentToStorage } from '../../services/documentStorageService';
 
 interface JarvisWorkspaceProps {
   session: SaraSession;
@@ -367,11 +372,130 @@ function formatUptimeHMS(totalSeconds: number): string {
   return `${hrs}:${mins}:${secs}`;
 }
 
+function normalizeChatInlineSvg(rawSvg: string): string {
+  const cleaned = String(rawSvg || '')
+    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*(['"]).*?\1/gi, '')
+    .trim();
+
+  const match = cleaned.match(/<svg\b([^>]*)>([\s\S]*?)<\/svg>/i);
+  if (!match) return '';
+
+  let attrs = match[1] || '';
+  const inner = match[2] || '';
+  if (!/\bviewBox\s*=/i.test(attrs)) {
+    attrs += ' viewBox="0 0 920 520"';
+  }
+  attrs = attrs
+    .replace(/\bwidth\s*=\s*(['"])[^'"]*\1/gi, '')
+    .replace(/\bheight\s*=\s*(['"])[^'"]*\1/gi, '')
+    .replace(/\bpreserveAspectRatio\s*=\s*(['"])[^'"]*\1/gi, '');
+
+  return `<svg ${attrs.trim()} width="100%" height="100%" preserveAspectRatio="xMidYMid meet" style="display:block;width:100%;height:100%;max-width:100%;max-height:100%;">${inner}</svg>`;
+}
+
+function extractChatVisualFigure(
+  actions: JarvisActionPayload[] | undefined,
+  promptHint: string
+): {
+  svgMarkup: string;
+  title: string;
+  subtitle?: string;
+  description?: string;
+} | null {
+  if (!Array.isArray(actions)) return null;
+  for (const act of actions) {
+    if (act.type === 'show_svg') {
+      const rawSvg = String(act.svgCode || '');
+      const ctxText = `${promptHint} ${act.title || ''} ${act.notes || ''} ${act.description || ''}`;
+      const finalSvg =
+        rawSvg && isSvgComplexEnough(rawSvg)
+          ? rawSvg
+          : resolveComplexSvgForDiagram(
+              {
+                kind: inferDetailedDiagramSubject(ctxText),
+                title: act.title || 'Esquema Técnico SARA',
+                caption: act.notes || act.description,
+                nodes: [],
+              },
+              ctxText
+            );
+      return {
+        svgMarkup: finalSvg,
+        title: act.title || 'Figura Técnica SARA',
+        subtitle: act.notes,
+        description: act.description,
+      };
+    }
+    if (act.type === 'show_explanation' && act.visualSvg) {
+      const ctxText = `${promptHint} ${act.title || ''} ${act.summary || act.description || ''}`;
+      const finalExpSvg = isSvgComplexEnough(act.visualSvg)
+        ? act.visualSvg
+        : resolveComplexSvgForDiagram(
+            {
+              kind: inferDetailedDiagramSubject(ctxText),
+              title: act.title || 'Explicação Visual',
+              caption: act.summary || act.description,
+              nodes: [],
+            },
+            ctxText
+          );
+      return {
+        svgMarkup: finalExpSvg,
+        title: act.title || 'Explicação Visual',
+        subtitle: act.summary || act.description,
+        description: act.summary || act.description,
+      };
+    }
+    if (act.type === 'show_math' && act.svgCode) {
+      const ctxText = `${promptHint} ${act.title || ''} ${act.problem || ''}`;
+      const finalMathSvg = isSvgComplexEnough(act.svgCode)
+        ? act.svgCode
+        : resolveComplexSvgForDiagram(
+            {
+              kind: inferDetailedDiagramSubject(ctxText),
+              title: act.title || 'Diagrama de Apoio',
+              caption: act.problem,
+              nodes: [],
+            },
+            ctxText
+          );
+      return {
+        svgMarkup: finalMathSvg,
+        title: act.title || 'Diagrama de Apoio',
+        subtitle: act.problem,
+        description: act.notes || act.finalAnswer,
+      };
+    }
+  }
+  return null;
+}
+
 function buildCompactChatSummary(res: {
   chatSummary?: string;
   reply?: string;
   actions?: JarvisActionPayload[];
 }): string {
+  const actions = Array.isArray(res.actions) ? res.actions : [];
+  const hasInlineFigure = actions.some(
+    (a) => a.type === 'show_svg' || (a.type === 'show_explanation' && Boolean(a.visualSvg))
+  );
+  if (hasInlineFigure) {
+    const expAct = actions.find((a) => a.type === 'show_explanation');
+    const svgAct = actions.find((a) => a.type === 'show_svg');
+    const fullBody = sanitizeAssistantPlainText(
+      res.reply ||
+        expAct?.summary ||
+        expAct?.description ||
+        svgAct?.description ||
+        res.chatSummary ||
+        ''
+    ).trim();
+    if (fullBody) {
+      return fullBody;
+    }
+  }
+
   const cleanExplicit = sanitizeAssistantPlainText(res.chatSummary || '')
     .split('\n')[0]
     .trim();
@@ -379,7 +503,6 @@ function buildCompactChatSummary(res: {
     return cleanExplicit;
   }
 
-  const actions = Array.isArray(res.actions) ? res.actions : [];
   const primary = actions.find((a) =>
     [
       'show_3d',
@@ -403,11 +526,11 @@ function buildCompactChatSummary(res: {
       case 'show_3d':
         return `${primary.title || 'Modelo 3D'} desenhado com cálculos no preview.`;
       case 'show_svg':
-        return `${primary.title || 'Desenho'} mostrado no preview.`;
+        return `${primary.title || 'Figura técnica'} apresentada abaixo.`;
       case 'show_math':
         return `${primary.title || 'Cálculo'} resolvido no preview.`;
       case 'show_explanation':
-        return `Explicação dada por voz: ${primary.title || 'Tema'}.`;
+        return `${primary.summary || primary.title || 'Explicação apresentada abaixo.'}`;
       case 'show_chart':
         return `Gráfico "${primary.title || 'Dados'}" gerado no preview.`;
       case 'show_quiz':
@@ -454,7 +577,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   isListening,
   isSaraSpeaking,
   isSaraSilenced,
-  isVoiceProcessing = false,
+  isVoiceProcessing: _isVoiceProcessing = false,
   isCallMode = false,
   activeBuilderProjectName,
   activeBuilderFiles,
@@ -2862,39 +2985,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             break;
           }
           case 'show_svg': {
-            const rawSvg = String(act.svgCode || '');
-            const ctxText = `${act.title || ''} ${act.notes || ''} ${act.description || ''}`;
-            const finalSvg =
-              rawSvg && isSvgComplexEnough(rawSvg)
-                ? rawSvg
-                : resolveComplexSvgForDiagram(
-                    {
-                      kind: inferDetailedDiagramSubject(ctxText),
-                      title: act.title || 'Esquema Técnico SARA',
-                      caption: act.notes || act.description,
-                      nodes: [],
-                    },
-                    ctxText
-                  );
-            const stgId = `stg_svg_${Date.now()}`;
-            setStageContent({
-              id: stgId,
-              kind: 'svg',
-              title: act.title || 'Ilustração Vetorial SARA',
-              subtitle: act.notes,
-              svgCode: finalSvg,
-              description: act.description,
-              formulas: Array.isArray(act.formulas) ? act.formulas : undefined,
-              steps: Array.isArray(act.steps) ? act.steps : undefined,
-              finalAnswer: act.finalAnswer,
-            });
-            setCenteredFigure({
-              id: stgId,
-              title: act.title || 'Ilustração Vetorial SARA',
-              subtitle: act.notes,
-              svgMarkup: finalSvg,
-              description: act.description,
-            });
+            // PROIBIDO abrir figura logo em tela cheia/modal ou painel grande: aparece DENTRO DO CHAT por baixo da explicação
+            onUserActivity?.('calc');
             break;
           }
           case 'show_math': {
@@ -2924,50 +3016,21 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               finalAnswer: act.finalAnswer || '',
               notes: act.notes,
             });
-            if (finalMathSvg) {
-              setCenteredFigure({
-                id: mathId,
-                title: act.title || 'Diagrama de Apoio',
-                subtitle: act.problem,
-                svgMarkup: finalMathSvg,
-                description: act.notes || act.finalAnswer,
-              });
-            }
             break;
           }
           case 'show_explanation': {
-            let finalExpSvg = act.visualSvg;
-            if (finalExpSvg && !isSvgComplexEnough(finalExpSvg)) {
-              const ctxText = `${act.title || ''} ${act.summary || act.description || ''}`;
-              finalExpSvg = resolveComplexSvgForDiagram(
-                {
-                  kind: inferDetailedDiagramSubject(ctxText),
-                  title: act.title || 'Explicação Técnica',
-                  caption: act.summary || act.description,
-                  nodes: [],
-                },
-                ctxText
-              );
-            }
-            const expId = `stg_exp_${Date.now()}`;
-            setStageContent({
-              id: expId,
-              kind: 'explanation',
-              title: act.title || 'Explicação Visual',
-              summary: act.summary || act.description || '',
-              visualSvg: finalExpSvg,
-              formula: act.formula,
-              sections: Array.isArray(act.sections) ? act.sections : [],
-              exampleTitle: act.exampleTitle,
-              exampleBody: act.exampleBody,
-            });
-            if (finalExpSvg) {
-              setCenteredFigure({
+            // Quando inclui figura visual, renderiza diretamente no chat por baixo da explicação (sem tela cheia/modal automático)
+            if (!act.visualSvg) {
+              const expId = `stg_exp_${Date.now()}`;
+              setStageContent({
                 id: expId,
+                kind: 'explanation',
                 title: act.title || 'Explicação Visual',
-                subtitle: act.summary || act.description,
-                svgMarkup: finalExpSvg,
-                description: act.summary || act.description,
+                summary: act.summary || act.description || '',
+                formula: act.formula,
+                sections: Array.isArray(act.sections) ? act.sections : [],
+                exampleTitle: act.exampleTitle,
+                exampleBody: act.exampleBody,
               });
             }
             break;
@@ -3483,6 +3546,86 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         return;
       }
 
+      // DOCUMENTOS, PDF, SLIDES, WORD, EXCEL NA CONVERSA: gera o número exato de páginas/capítulos (>=450 palavras/pág), nunca 1 página de tópicos
+      if (clean && !docToSend) {
+        const docReq = parseDocumentRequest(clean);
+        if (docReq) {
+          onUserActivity?.('docs');
+          const docTime = new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' });
+          if (source === 'text') {
+            setInputText('');
+            setConversation((prev) => [
+              ...prev,
+              { id: `usr_doc_${Date.now()}`, sender: 'user', text: clean, timestamp: docTime },
+            ]);
+          }
+          setIsThinking(true);
+          setMood('thinking');
+          try {
+            const { blueprint } = await planAdaptiveDocument({
+              request: docReq,
+              userName: session.callName || session.fullName || userIdentity?.callName || 'Utilizador',
+            });
+            const artifact = await generateDocumentBinaryArtifact(blueprint);
+            const savedEntry = await saveGeneratedDocumentToStorage({
+              blueprint,
+              binaryBlob: artifact.blob,
+              extraImages: artifact.generatedImages,
+            });
+            const finalBlueprint: AdaptiveDocumentBlueprint = {
+              ...blueprint,
+              savedStoragePath: savedEntry.caminho,
+              savedFileName: savedEntry.nome,
+            };
+            const countDetail =
+              finalBlueprint.format === 'slides'
+                ? `${finalBlueprint.slides.length} slide(s)`
+                : finalBlueprint.format === 'excel'
+                ? `${finalBlueprint.sheets.length} folha(s)`
+                : `${artifact.pageCount || finalBlueprint.estimatedPages || 1} página(s)`;
+            const formatPt =
+              finalBlueprint.format === 'slides'
+                ? 'a tua apresentação'
+                : finalBlueprint.format === 'excel'
+                ? 'a tua planilha Excel'
+                : finalBlueprint.format === 'word'
+                ? 'o teu documento Word'
+                : 'o teu documento PDF';
+            const docSummaryText = `Pronto, gerei ${formatPt} "${finalBlueprint.title}" com ${countDetail} completas. Podes descarregar diretamente abaixo.`;
+
+            setConversation((prev) => [
+              ...prev,
+              {
+                id: `sara_doc_${Date.now()}`,
+                sender: 'sara',
+                text: docSummaryText,
+                timestamp: new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' }),
+                generatedDocument: finalBlueprint,
+              },
+            ]);
+            speakAsSara(`Pronto, gerei ${formatPt} com ${countDetail}. Já está disponível no chat.`, voiceEnabled, {
+              level: 'short',
+              forceSpeak: true,
+            });
+          } catch (docErr) {
+            const errMsg = docErr instanceof Error ? docErr.message : 'Erro ao gerar documento.';
+            setConversation((prev) => [
+              ...prev,
+              {
+                id: `sara_doc_err_${Date.now()}`,
+                sender: 'sara',
+                text: `Não consegui concluir o documento: ${errMsg}`,
+                timestamp: new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' }),
+              },
+            ]);
+          } finally {
+            setIsThinking(false);
+            setMood('idle');
+          }
+          return;
+        }
+      }
+
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         const offlineMsg = 'Ligação à internet indisponível.';
         if (source === 'text') setInputText('');
@@ -3643,8 +3786,16 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       }));
 
       const cleanFinalReply = sanitizeAssistantPlainText(res.reply) || 'Feito.';
+      const extractedFigure = extractChatVisualFigure(res.actions, userLabel);
+      const cleanVoiceFallback = sanitizeAssistantPlainText(res.voiceSummary || '');
+      const figureExplainFallback =
+        extractedFigure && /^(feito\.?|mostrei no preview\.?)$/i.test(cleanFinalReply)
+          ? extractedFigure.description || cleanVoiceFallback || cleanFinalReply
+          : cleanFinalReply;
       const chatEntryText = wantsFullTextInChat
         ? cleanFinalReply
+        : extractedFigure
+        ? figureExplainFallback
         : buildCompactChatSummary({
             chatSummary: res.chatSummary,
             reply: cleanFinalReply,
@@ -3669,6 +3820,14 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           sender: 'sara',
           text: chatEntryText,
           timestamp: saraTime,
+          ...(extractedFigure
+            ? {
+                figureSvg: extractedFigure.svgMarkup,
+                figureTitle: extractedFigure.title,
+                figureSubtitle: extractedFigure.subtitle,
+                figureDescription: extractedFigure.description || cleanFinalReply,
+              }
+            : {}),
         },
       ]);
 
@@ -5145,7 +5304,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             className={`flex-1 min-h-0 flex flex-col ${
               focusMode
                 ? 'lg:flex'
-                : 'lg:grid lg:grid-cols-[305px_1fr_315px] xl:grid-cols-[325px_1fr_335px]'
+                : 'lg:grid lg:grid-cols-[305px_1fr_335px] xl:grid-cols-[315px_1fr_370px]'
             } overflow-hidden`}
           >
         {/* =======================================================
@@ -5854,13 +6013,6 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     </div>
                   )}
 
-                  {(isVoiceProcessing || isThinking) && (
-                    <div className="mt-2 px-4 py-1.5 rounded-xl bg-cyan-500/20 border border-cyan-400/60 text-xs font-bold text-cyan-100 flex items-center gap-2 shadow-[0_0_20px_rgba(0,229,255,0.25)]">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-300" />
-                      <span>A processar...</span>
-                    </div>
-                  )}
-
                   {/* Identidade limpa e não clicável por baixo do holograma */}
                   <div className="mt-3 flex flex-col items-center text-center pointer-events-none select-none">
                     <div className="text-base sm:text-lg font-extrabold tracking-[0.28em] uppercase text-white drop-shadow-[0_0_12px_rgba(0,229,255,0.5)]">
@@ -6390,6 +6542,44 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                           ? sanitizeAssistantPlainText(entry.text)
                           : entry.text}
                       </div>
+                      {entry.sender === 'sara' && entry.figureSvg && (
+                        <div className="mt-2.5 rounded-xl bg-[#040914] border border-cyan-400/40 overflow-hidden shadow-[0_0_20px_rgba(0,229,255,0.12)]">
+                          {entry.figureTitle && (
+                            <div className="px-2.5 py-1.5 bg-[#071226] border-b border-cyan-500/25 flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-bold text-cyan-200 truncate">
+                                {entry.figureTitle}
+                              </span>
+                              <span className="text-[10px] font-mono text-cyan-300/80 shrink-0">
+                                Clica para ampliar
+                              </span>
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCenteredFigure({
+                                id: entry.id,
+                                title: entry.figureTitle || 'Figura Técnica SARA',
+                                subtitle: entry.figureSubtitle,
+                                svgMarkup: entry.figureSvg!,
+                                description: entry.figureDescription || entry.text,
+                              })
+                            }
+                            className="w-full aspect-[16/9] min-h-[175px] p-2 bg-[#FFFFFF] flex items-center justify-center cursor-pointer hover:brightness-[0.98] transition"
+                            title="Clica na figura para ampliar em tela cheia"
+                          >
+                            <div
+                              className="w-full h-full flex items-center justify-center"
+                              dangerouslySetInnerHTML={{
+                                __html: normalizeChatInlineSvg(entry.figureSvg),
+                              }}
+                            />
+                          </button>
+                        </div>
+                      )}
+                      {entry.sender === 'sara' && entry.generatedDocument && (
+                        <GeneratedDocumentCard doc={entry.generatedDocument} />
+                      )}
                       {entry.sender === 'sara' &&
                         (entry.isGeneratingImage ||
                           entry.awaitingImageStyle ||

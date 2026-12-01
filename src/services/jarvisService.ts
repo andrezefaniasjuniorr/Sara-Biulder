@@ -54,6 +54,11 @@ const ENGINEERING_DIAGRAM_KINDS = new Set<DocumentDiagramKind>([
   'grounding_schema',
   'electrical_panel',
   'overload_curve',
+  'resistor_circuit',
+  'capacitor',
+  'relay_contactor',
+  'pump_valve',
+  'solar_battery',
 ]);
 
 const JARVIS_STORAGE_KEYS = {
@@ -617,7 +622,7 @@ function detect3DShapeIntent(text: string): JarvisActionPayload['shape'] | null 
 
   // Objetos e componentes técnicos/engenharia devem ir para SVG complexo, nunca sólido 3D pobre
   if (
-    /\b(pneumatic|simples acao|dupla acao|hidraulic|valvula|embolo|pistao|mola|ar comprimido|bobina|enrolamento|espiras|solenoide|indutor|iman|magneto|ferradura|campo magnetico|motor eletric|transformador|disjuntor|quadro eletric|aterramento)\b/.test(
+    /\b(pneumatic|simples acao|dupla acao|hidraulic|valvula|embolo|pistao|mola|ar comprimido|bobina|enrolamento|espiras|solenoide|indutor|iman|magneto|ferradura|campo magnetico|motor eletric|transformador|disjuntor|quadro eletric|aterramento|contator|contactor|condensador|capacitor|resistor|lei de ohm|bomba|compressor|fotovoltaico|painel solar)\b/.test(
       sNorm
     )
   ) {
@@ -1151,9 +1156,9 @@ async function runSingleJarvisAttempt(
             (a.type === 'show_svg' && Boolean(a.svgCode)) ||
             (a.type === 'show_explanation' && Boolean(a.visualSvg))
         );
-        const figureAck = 'Gerei a figura, já abri aqui no centro para veres todos os detalhes.';
+        const figureAck = 'Deixei a figura logo aqui no chat por baixo da explicação; se quiseres ampliar, basta clicar nela.';
         const cleanSpeak =
-          hasCenteredFigureAction && !/gerei a figura/i.test(cleanSpeakBase)
+          hasCenteredFigureAction && !/(figura|chat|ampliar|clicar)/i.test(cleanSpeakBase)
             ? `${cleanSpeakBase} ${figureAck}`.trim()
             : cleanSpeakBase;
 
@@ -1171,7 +1176,7 @@ async function runSingleJarvisAttempt(
                 callbacks.onSpeakSentence(cleanSent);
               }
             }
-            if (hasCenteredFigureAction && !/gerei a figura/i.test(finalParsed.speak)) {
+            if (hasCenteredFigureAction && !/(figura|chat|ampliar|clicar)/i.test(finalParsed.speak)) {
               sentenceCountEmitted += 1;
               speakEmitted = true;
               callbacks.onSpeakSentence(figureAck);
@@ -1361,8 +1366,8 @@ async function askJarvisAssistantFallbackJson(
             (a.type === 'show_explanation' && Boolean(a.visualSvg))
         );
         const spoken =
-          hasCenteredFigureAction && !/gerei a figura/i.test(spokenBase)
-            ? `${spokenBase} Gerei a figura, já abri aqui no centro para veres todos os detalhes.`.trim()
+          hasCenteredFigureAction && !/(figura|chat|ampliar|clicar)/i.test(spokenBase)
+            ? `${spokenBase} Deixei a figura logo aqui no chat por baixo da explicação; se quiseres ampliar, basta clicar nela.`.trim()
             : spokenBase;
         callbacks?.onSpeakReady?.(spoken);
         return {

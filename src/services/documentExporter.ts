@@ -580,6 +580,7 @@ interface PdfLayoutCalibration {
   bannerH?: number;
   inlineToc?: boolean;
   skipPadding?: boolean;
+  targetPages?: number;
 }
 
 function renderPdfSinglePass(
@@ -1330,8 +1331,11 @@ function renderPdfSinglePass(
     }
   }
 
-  // Calibração de páginas completas quando utilizador especificou N páginas explicitamente
-  const targetPages = blueprint.requestedCount;
+  // Calibração de páginas completas quando utilizador especificou N páginas ou documento completo multi-página
+  const targetPages =
+    cal?.targetPages ??
+    blueprint.requestedCount ??
+    (!compactMode && (blueprint.estimatedPages ?? 0) >= 3 ? blueprint.estimatedPages : undefined);
   if (targetPages && targetPages > 0 && !cal?.skipPadding) {
     let extIdx = 0;
     while (doc.getNumberOfPages() < targetPages && extIdx < 16) {
@@ -1379,8 +1383,14 @@ export async function buildPdfArtifact(
   blueprint: AdaptiveDocumentBlueprint
 ): Promise<GeneratedExportArtifact> {
   const diagramPngMap = await preRasterizeBlueprintDiagrams(blueprint);
-  const targetPages = blueprint.requestedCount;
-  const shortForced = Boolean(targetPages && targetPages <= 2);
+  const isShortTheme =
+    (blueprint.requestedCount !== undefined && blueprint.requestedCount <= 2) ||
+    blueprint.themeCategory === 'quick_summary' ||
+    blueprint.themeCategory === 'resume';
+  const targetPages =
+    blueprint.requestedCount ||
+    (!isShortTheme ? Math.max(5, blueprint.estimatedPages || 8) : undefined);
+  const shortForced = Boolean(isShortTheme || (targetPages !== undefined && targetPages <= 2));
 
   let result: { doc: jsPDF; generatedImages: Array<{ caption: string; dataUrl: string }> };
 
@@ -1397,17 +1407,25 @@ export async function buildPdfArtifact(
 
     let chosenPreset = calibrationPresets[calibrationPresets.length - 1];
     for (const preset of calibrationPresets) {
-      const probe = renderPdfSinglePass(blueprint, false, diagramPngMap, { ...preset, skipPadding: true });
+      const probe = renderPdfSinglePass(blueprint, false, diagramPngMap, {
+        ...preset,
+        skipPadding: true,
+        targetPages,
+      });
       if (probe.doc.getNumberOfPages() <= targetPages) {
         chosenPreset = preset;
         break;
       }
     }
-    result = renderPdfSinglePass(blueprint, false, diagramPngMap, { ...chosenPreset, skipPadding: false });
+    result = renderPdfSinglePass(blueprint, false, diagramPngMap, {
+      ...chosenPreset,
+      skipPadding: false,
+      targetPages,
+    });
   } else {
-    result = renderPdfSinglePass(blueprint, shortForced, diagramPngMap);
+    result = renderPdfSinglePass(blueprint, shortForced, diagramPngMap, { targetPages });
     if (shortForced && targetPages && result.doc.getNumberOfPages() > targetPages) {
-      result = renderPdfSinglePass(blueprint, true, diagramPngMap);
+      result = renderPdfSinglePass(blueprint, true, diagramPngMap, { targetPages });
     }
   }
 
