@@ -65,14 +65,11 @@ const SlideCanvasView: React.FC<{
     const spec = slide.diagram || {
       kind: 'flowchart' as const,
       title: slide.title,
-      nodes: [
-        { badge: '01', title: 'Entrada', detail: 'Contexto inicial' },
-        { badge: '02', title: 'Execução', detail: 'Aplicação prática' },
-        { badge: '03', title: 'Resultado', detail: 'Valor gerado' },
-      ],
+      nodes: [],
     };
     const svg = resolveComplexSvgForDiagram(spec, `${doc.title} ${slide.title}`, p);
-    return svgMarkupToDataUrl(svg) || renderDiagramToPngDataUrl(spec, p);
+    if (svg) return svgMarkupToDataUrl(svg);
+    return renderDiagramToPngDataUrl(spec, p);
   }, [slide.diagram, slide.layout, slide.title, doc.title, p]);
   const bannerUrl = useMemo(
     () =>
@@ -438,7 +435,8 @@ const DocumentBlockView: React.FC<{
   const diagramUrl = useMemo(() => {
     if (blk.type !== 'diagram' || !blk.diagram) return null;
     const svg = resolveComplexSvgForDiagram(blk.diagram, `${doc.title} ${blk.title || ''}`, p);
-    return svgMarkupToDataUrl(svg) || renderDiagramToPngDataUrl(blk.diagram, p);
+    if (svg) return svgMarkupToDataUrl(svg);
+    return renderDiagramToPngDataUrl(blk.diagram, p);
   }, [blk, doc.title, p]);
 
   if (blk.type === 'page_break') {

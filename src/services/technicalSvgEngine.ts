@@ -52,7 +52,31 @@ const BANNED_TEMPLATE_MARKERS = [
   '02 processamento',
   '03 controlo',
   '04 entrega',
+  'fonte / excitacao',
+  'fonte / excitação',
+  'meio / elemento ativo',
+  'controlo / protecao',
+  'controlo / proteção',
+  'efeito / aplicacao',
+  'efeito / aplicação',
+  'origem da grandeza',
+  'interacao principal, campo',
+  'interação principal, campo',
+  'regulacao de limites',
+  'regulação de limites',
+  'trabalho util mensuravel',
+  'trabalho útil mensurável',
+  'subconjunto dedicado',
 ];
+
+export function hasTruncatedSvgText(svg: string | undefined | null): boolean {
+  if (!svg || typeof svg !== 'string') return false;
+  const textMatches = svg.match(/<text\b[^>]*>([\s\S]*?)<\/text>/gi) || [];
+  return textMatches.some((node) => {
+    const plain = node.replace(/<[^>]+>/g, '').trim();
+    return /\.\.\.$|…$/.test(plain);
+  });
+}
 
 export function containsBannedFourBoxTemplate(svgOrText: string | undefined | null): boolean {
   const withoutComments = String(svgOrText || '').replace(/<!--[\s\S]*?-->/g, ' ');
@@ -78,15 +102,58 @@ export function containsBannedFourBoxTemplate(svgOrText: string | undefined | nu
   return false;
 }
 
+const researchedSvgCache = new Map<string, string>();
+
+function normalizeSvgTopicKey(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\b(o que e|explica|como funciona|desenha|mostra|cria|faz|figura|diagrama|pdf|slide|sobre|de|da|do|dos|das|a|o|um|uma)\b/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+export function registerResearchedSvg(topicOrTitle: string, svgMarkup: string): void {
+  const key = normalizeSvgTopicKey(topicOrTitle);
+  if (!key || !isSvgComplexEnough(svgMarkup)) return;
+  researchedSvgCache.set(key, sanitizeSvgNoSara(svgMarkup));
+}
+
+export function getRegisteredResearchedSvg(topicContext: string, titleHint?: string): string | null {
+  const candidates = [
+    normalizeSvgTopicKey(`${topicContext} ${titleHint || ''}`),
+    normalizeSvgTopicKey(titleHint || ''),
+    normalizeSvgTopicKey(topicContext),
+  ].filter(Boolean);
+
+  for (const key of candidates) {
+    const exact = researchedSvgCache.get(key);
+    if (exact && isSvgComplexEnough(exact)) return exact;
+  }
+
+  for (const key of candidates) {
+    const tokens = key.split(' ').filter((w) => w.length >= 4);
+    if (tokens.length === 0) continue;
+    for (const [cachedKey, cachedSvg] of researchedSvgCache.entries()) {
+      if (tokens.every((t) => cachedKey.includes(t)) && isSvgComplexEnough(cachedSvg)) {
+        return cachedSvg;
+      }
+    }
+  }
+  return null;
+}
+
 /**
- * Valida se um SVG tem complexidade técnica real (gradientes, sombras, múltiplos elementos e etiquetas).
- * Rejeita desenhos pobres como 1 quadrado ou 1 círculo isolado, e rejeita qualquer template genérico de 4 caixas.
+ * Valida se um SVG tem complexidade técnica real (gradientes, sombras, múltiplos elementos e etiquetas completas).
+ * Rejeita desenhos pobres, qualquer template genérico de 4 caixas e qualquer texto cortado com "...".
  */
 export function isSvgComplexEnough(svg: string | undefined | null): boolean {
   if (!svg || typeof svg !== 'string') return false;
   const trimmed = svg.trim();
   if (!/<svg[\s>]/i.test(trimmed) || !/<\/svg>/i.test(trimmed)) return false;
   if (containsBannedFourBoxTemplate(trimmed)) return false;
+  if (hasTruncatedSvgText(trimmed)) return false;
 
   const hasDefs = /<defs[\s>]/i.test(trimmed) && /<(linearGradient|radialGradient)[\s>]/i.test(trimmed);
   const primitiveMatches = trimmed.match(/<(path|circle|ellipse|polygon|polyline|rect|line)\b/gi) || [];
@@ -95,8 +162,42 @@ export function isSvgComplexEnough(svg: string | undefined | null): boolean {
   return hasDefs && primitiveMatches.length >= 18 && textMatches.length >= 5;
 }
 
+const BUILTIN_DETAILED_KINDS = new Set<DocumentDiagramKind>([
+  'electrostatics',
+  'electrodynamics',
+  'electrostatics_vs_electrodynamics',
+  'oersted',
+  'faraday_induction',
+  'photosynthesis',
+  'water_cycle',
+  'joule_effect',
+  'pneumatic_cylinder',
+  'relay_contactor',
+  'coil',
+  'magnet',
+  'transformer',
+  'circuit_breaker',
+  'electric_motor',
+  'grounding_schema',
+  'electrical_panel',
+  'overload_curve',
+  'capacitor',
+  'resistor_circuit',
+  'pump_valve',
+  'solar_battery',
+]);
+
+export function hasKnownBuiltInDiagram(
+  topicText: string,
+  titleHint?: string,
+  kindHint?: DocumentDiagramKind
+): boolean {
+  const inferred = inferDetailedDiagramSubject(topicText, titleHint, kindHint);
+  return BUILTIN_DETAILED_KINDS.has(inferred);
+}
+
 /**
- * Identifica o equipamento ou esquema técnico exato com base no título/tópico.
+ * Identifica o equipamento, experiência ou fenómeno exato com base no título/tópico.
  */
 export function inferDetailedDiagramSubject(
   topicText: string,
@@ -107,6 +208,22 @@ export function inferDetailedDiagramSubject(
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
+
+  if (/\b(oersted|hans\s+christian\s+oersted|bussola.*corrente|corrente.*bussola|desvio\s+da\s+bussola)\b/.test(combined)) {
+    return 'oersted';
+  }
+  if (/\b(faraday|inducao\s+eletromagnetica|inducao\s+magnetica|galvanometro|lenz|fem\s+induzida)\b/.test(combined)) {
+    return 'faraday_induction';
+  }
+  if (/\b(fotossintese|cloroplasto|clorofila|estomas|glicose\s+e\s+oxigenio)\b/.test(combined)) {
+    return 'photosynthesis';
+  }
+  if (/\b(ciclo\s+da\s+agua|ciclo\s+hidrologico|evaporacao.*precipitacao|precipitacao.*evaporacao|condensacao.*chuva)\b/.test(combined)) {
+    return 'water_cycle';
+  }
+  if (/\b(efeito\s+joule|lei\s+de\s+joule|aquecimento\s+por\s+corrente|dissipacao\s+termica)\b/.test(combined)) {
+    return 'joule_effect';
+  }
 
   const hasElectrostatics = /\b(eletrostatica|cargas?\s+em\s+repouso|cargas?\s+paradas?|bastao\s+eletrizado|eletrizacao|atrito\s+eletrico|lei\s+de\s+coulomb|eletroscopio|triboeletrico)\b/.test(combined);
   const hasElectrodynamics = /\b(eletrodinamica|cargas?\s+em\s+movimento|corrente\s+eletrica\s+continua|fluxo\s+de\s+eletroes|deriva\s+de\s+eletroes|pilha\s+e\s+lampada|circuito\s+fechado)\b/.test(combined);
@@ -1587,48 +1704,438 @@ function buildElectrostaticsVsElectrodynamicsSvg(title: string, palette: Documen
   );
 }
 
+function buildOerstedSvg(title: string, palette: DocumentPalette): string {
+  const body = `
+    <!-- Painel Esquerdo: ANTES (Chave Aberta, I = 0 A) -->
+    <g filter="url(#shadowSoft)">
+      <rect x="44" y="88" width="404" height="320" rx="12" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.8"/>
+      <rect x="44" y="88" width="404" height="36" rx="12" fill="#334155"/>
+      <text x="246" y="111" text-anchor="middle" font-family="Arial, sans-serif" font-size="13" font-weight="800" fill="#FFFFFF">ANTES: Chave Aberta (I = 0 A) — Agulha para o Norte</text>
+
+      <!-- Pilha 1,5V -->
+      <rect x="74" y="210" width="46" height="82" rx="6" fill="url(#brassGrad)" stroke="#713F12" stroke-width="1.8"/>
+      <rect x="87" y="198" width="20" height="12" rx="3" fill="#CBD5E1" stroke="#334155"/>
+      <text x="97" y="246" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#0F172A">1,5 V</text>
+      <text x="97" y="264" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" fill="#DC2626">+   -</text>
+
+      <!-- Circuito com fio reto superior e interruptor aberto -->
+      <path d="M 97 198 L 97 154 L 392 154 L 392 344 L 250 344" fill="none" stroke="url(#copperCoil)" stroke-width="5.5" stroke-linecap="round"/>
+      <path d="M 97 292 L 97 344 L 185 344" fill="none" stroke="#334155" stroke-width="4.5" stroke-linecap="round"/>
+      <!-- Interruptor aberto -->
+      <circle cx="185" cy="344" r="4.5" fill="#0F172A"/>
+      <circle cx="250" cy="344" r="4.5" fill="#0F172A"/>
+      <line x1="185" y1="344" x2="238" y2="318" stroke="#DC2626" stroke-width="3.5" stroke-linecap="round"/>
+      <text x="218" y="366" text-anchor="middle" font-family="Arial, sans-serif" font-size="10.5" font-weight="700" fill="#475569">Chave aberta (sem corrente)</text>
+
+      <!-- Fio condutor reto acima da bússola -->
+      <line x1="168" y1="154" x2="342" y2="154" stroke="#B45309" stroke-width="7"/>
+      <text x="255" y="142" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="700" fill="#78350F">Fio condutor reto (I = 0)</text>
+
+      <!-- Bússola abaixo do fio com agulha apontando Norte (vertical/paralela) -->
+      <circle cx="255" cy="242" r="56" fill="#FFFFFF" stroke="#334155" stroke-width="3"/>
+      <circle cx="255" cy="242" r="48" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1.2"/>
+      <text x="255" y="206" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#DC2626">N</text>
+      <text x="255" y="286" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#1D4ED8">S</text>
+      <text x="216" y="246" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" font-weight="700" fill="#64748B">O</text>
+      <text x="294" y="246" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" font-weight="700" fill="#64748B">E</text>
+      <!-- Agulha alinhada ao Norte (0 graus) -->
+      <polygon points="255,208 263,242 247,242" fill="#DC2626"/>
+      <polygon points="255,276 263,242 247,242" fill="#1D4ED8"/>
+      <circle cx="255" cy="242" r="4.5" fill="#0F172A"/>
+      <text x="255" y="314" text-anchor="middle" font-family="Arial, sans-serif" font-size="10.5" font-weight="700" fill="#0F172A">Agulha imóvel rumo ao Norte</text>
+    </g>
+
+    <!-- Seta de transição -->
+    <line x1="452" y1="248" x2="468" y2="248" stroke="#0284C7" stroke-width="3" marker-end="url(#arrowBlue)"/>
+
+    <!-- Painel Direito: DEPOIS (Chave Fechada, I > 0 -> Agulha Desviada + Campo Circular B) -->
+    <g filter="url(#shadowSoft)">
+      <rect x="472" y="88" width="404" height="320" rx="12" fill="#EFF6FF" stroke="#0284C7" stroke-width="2"/>
+      <rect x="472" y="88" width="404" height="36" rx="12" fill="#0369A1"/>
+      <text x="674" y="111" text-anchor="middle" font-family="Arial, sans-serif" font-size="13" font-weight="800" fill="#FFFFFF">DEPOIS: Corrente Ativa (I &gt; 0) — Agulha Desvia</text>
+
+      <!-- Pilha 1,5V -->
+      <rect x="502" y="210" width="46" height="82" rx="6" fill="url(#brassGrad)" stroke="#713F12" stroke-width="1.8"/>
+      <rect x="515" y="198" width="20" height="12" rx="3" fill="#CBD5E1" stroke="#334155"/>
+      <text x="525" y="246" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#0F172A">1,5 V</text>
+      <text x="525" y="264" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" fill="#DC2626">+   -</text>
+
+      <!-- Circuito fechado com corrente I -->
+      <path d="M 525 198 L 525 154 L 820 154 L 820 344 L 525 344 L 525 292" fill="none" stroke="url(#copperCoil)" stroke-width="5.5" stroke-linecap="round"/>
+      <!-- Interruptor fechado -->
+      <circle cx="615" cy="344" r="4.5" fill="#16A34A"/>
+      <circle cx="680" cy="344" r="4.5" fill="#16A34A"/>
+      <line x1="615" y1="344" x2="680" y2="344" stroke="#16A34A" stroke-width="4"/>
+      <text x="648" y="366" text-anchor="middle" font-family="Arial, sans-serif" font-size="10.5" font-weight="700" fill="#15803D">Chave fechada (corrente I)</text>
+
+      <!-- Setas de corrente no fio reto -->
+      <line x1="590" y1="154" x2="645" y2="154" stroke="#DC2626" stroke-width="3" marker-end="url(#arrowRed)"/>
+      <line x1="695" y1="154" x2="755" y2="154" stroke="#DC2626" stroke-width="3" marker-end="url(#arrowRed)"/>
+      <text x="675" y="141" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#DC2626">Corrente elétrica I no fio reto</text>
+
+      <!-- Linhas circulares de Campo Magnético B à volta do fio -->
+      <ellipse cx="680" cy="154" rx="22" ry="42" fill="none" stroke="#0284C7" stroke-width="2" stroke-dasharray="5,3"/>
+      <ellipse cx="720" cy="154" rx="16" ry="30" fill="none" stroke="#0284C7" stroke-width="1.8" stroke-dasharray="4,3"/>
+      <polygon points="702,154 696,144 708,144" fill="#0284C7"/>
+      <text x="772" y="180" font-family="Arial, sans-serif" font-size="10.5" font-weight="800" fill="#0369A1">Campo B circular</text>
+
+      <!-- Bússola com agulha CLARAMENTE DESVIADA (~70 graus) -->
+      <circle cx="680" cy="248" r="56" fill="#FFFFFF" stroke="#0369A1" stroke-width="3"/>
+      <circle cx="680" cy="248" r="48" fill="#F0F9FF" stroke="#BAE6FD" stroke-width="1.2"/>
+      <text x="680" y="212" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#64748B">N</text>
+      <text x="680" y="292" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#64748B">S</text>
+      <text x="641" y="252" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" font-weight="700" fill="#64748B">O</text>
+      <text x="719" y="252" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" font-weight="700" fill="#64748B">E</text>
+      <!-- Arco do ângulo de desvio -->
+      <path d="M 680 222 A 26 26 0 0 1 704 239" fill="none" stroke="#F59E0B" stroke-width="2.5"/>
+      <!-- Agulha desviada a ~70 graus -->
+      <g transform="rotate(70 680 248)">
+        <polygon points="680,213 688,248 672,248" fill="#DC2626"/>
+        <polygon points="680,283 688,248 672,248" fill="#1D4ED8"/>
+      </g>
+      <circle cx="680" cy="248" r="4.5" fill="#0F172A"/>
+      <text x="680" y="319" text-anchor="middle" font-family="Arial, sans-serif" font-size="10.5" font-weight="800" fill="#B45309">Agulha DESVIA perpendicular ao fio</text>
+    </g>
+
+    <!-- Barra da lei física real -->
+    <rect x="170" y="412" width="580" height="22" rx="6" fill="#0F172A"/>
+    <text x="460" y="427" text-anchor="middle" font-family="monospace" font-size="11.5" font-weight="700" fill="#38BDF8">Lei de Biot-Savart: B = (mu0 * I) / (2 * pi * r)   |   Corrente gera Campo Magnético</text>
+  `;
+
+  return buildSvgShell(
+    title || 'Experiência de Oersted — Corrente Elétrica Gera Campo Magnético',
+    'Comparação antes e depois: circuito com pilha, fio condutor reto, campo circular B e desvio real da bússola',
+    [
+      'Pilha CC (1,5 V) e interruptor de circuito',
+      'Fio condutor reto acima da bússola',
+      'Linhas de campo magnético circulares B ao redor do fio',
+      'Bússola graduada: imóvel no Norte (I = 0) e desviada com corrente (I > 0)',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildFaradayInductionSvg(title: string, palette: DocumentPalette): string {
+  const turns = 12;
+  const coilLoops = Array.from({ length: turns }, (_, i) => {
+    const x = 490 + i * 18;
+    return `<path d="M ${x} 188 C ${x + 7} 188, ${x + 11} 206, ${x + 11} 248 C ${x + 11} 290, ${x + 7} 308, ${x} 308 C ${x - 6} 308, ${x - 7} 290, ${x - 7} 248 C ${x - 7} 206, ${x - 6} 188, ${x} 188 Z" fill="url(#copperCoil)" stroke="#78350F" stroke-width="1.2"/>`;
+  }).join('\n');
+
+  const body = `
+    <!-- Painel Esquerdo: Íman parado vs em movimento -->
+    <g filter="url(#shadowSoft)">
+      <rect x="44" y="88" width="832" height="316" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.8"/>
+      <!-- Íman permanente em barra em movimento -->
+      <rect x="148" y="218" width="128" height="60" rx="5" fill="url(#bluePole)" stroke="#1E3A8A" stroke-width="2"/>
+      <rect x="276" y="218" width="128" height="60" rx="5" fill="url(#redPole)" stroke="#7F1D1D" stroke-width="2"/>
+      <text x="212" y="255" text-anchor="middle" font-family="Arial, sans-serif" font-size="22" font-weight="800" fill="#FFFFFF">S</text>
+      <text x="340" y="255" text-anchor="middle" font-family="Arial, sans-serif" font-size="22" font-weight="800" fill="#FFFFFF">N</text>
+      <!-- Seta de movimento v -->
+      <line x1="390" y1="194" x2="474" y2="194" stroke="#16A34A" stroke-width="3.5" marker-end="url(#arrowGreen)"/>
+      <text x="432" y="182" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="800" fill="#15803D">Movimento v</text>
+
+      <!-- Linhas de fluxo magnético entrando na bobina -->
+      <path d="M 404 232 C 450 220, 495 215, 560 228" fill="none" stroke="#0284C7" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arrowBlue)"/>
+      <path d="M 404 248 L 570 248" fill="none" stroke="#0284C7" stroke-width="2.2" stroke-dasharray="6,4" marker-end="url(#arrowBlue)"/>
+      <path d="M 404 264 C 450 276, 495 282, 560 268" fill="none" stroke="#0284C7" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arrowBlue)"/>
+      <text x="442" y="302" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="700" fill="#0369A1">Variação de fluxo ΔΦ</text>
+
+      <!-- Tubo isolante da bobina + espiras -->
+      <rect x="478" y="196" width="234" height="104" rx="10" fill="url(#metalSilver)" stroke="#475569" stroke-width="1.8"/>
+      ${coilLoops}
+      <text x="595" y="164" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="800" fill="#78350F">Bobina com N espiras</text>
+
+      <!-- Ligações ao galvanómetro -->
+      <path d="M 490 308 L 490 364 L 744 364 L 744 294" fill="none" stroke="#DC2626" stroke-width="4" stroke-linecap="round"/>
+      <path d="M 688 308 L 688 340 L 814 340 L 814 294" fill="none" stroke="#0F172A" stroke-width="4" stroke-linecap="round"/>
+
+      <!-- Galvanómetro com ponteiro defletido -->
+      <rect x="714" y="158" width="132" height="136" rx="12" fill="#FFFFFF" stroke="#0F172A" stroke-width="2.5"/>
+      <path d="M 734 236 A 46 46 0 0 1 826 236" fill="none" stroke="#334155" stroke-width="2"/>
+      <text x="780" y="180" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="800" fill="#0F172A">Galvanómetro</text>
+      <text x="780" y="274" text-anchor="middle" font-family="monospace" font-size="13" font-weight="800" fill="#0284C7">mA / mV</text>
+      <!-- Ponteiro desviado -->
+      <line x1="780" y1="242" x2="812" y2="198" stroke="#DC2626" stroke-width="3.2" stroke-linecap="round"/>
+      <circle cx="780" cy="242" r="5" fill="#0F172A"/>
+
+      <!-- Quadro comparativo antes / durante -->
+      <rect x="74" y="330" width="368" height="58" rx="8" fill="#EFF6FF" stroke="#93C5FD"/>
+      <text x="90" y="352" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#1E3A8A">Íman parado (v = 0): Fluxo constante → Tensão induzida = 0 V</text>
+      <text x="90" y="374" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#15803D">Íman a mover-se (v ≠ 0): Ponteiro desvia → Corrente induzida</text>
+    </g>
+
+    <rect x="190" y="410" width="540" height="22" rx="6" fill="#0F172A"/>
+    <text x="460" y="425" text-anchor="middle" font-family="monospace" font-size="11.5" font-weight="700" fill="#38BDF8">Lei de Faraday-Lenz: epsilon = -N * (Delta Phi / Delta t)</text>
+  `;
+
+  return buildSvgShell(
+    title || 'Indução Eletromagnética — Experiência de Faraday',
+    'Movimento relativo entre íman N/S e bobina varia o fluxo magnético e gera corrente elétrica medida no galvanómetro',
+    [
+      'Íman permanente N/S em movimento relativo (v)',
+      'Bobina enrolada em cobre com N espiras',
+      'Linhas de fluxo magnético variável ΔΦ',
+      'Galvanómetro com ponteiro desviado durante o movimento',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildPhotosynthesisSvg(title: string, palette: DocumentPalette): string {
+  const body = `
+    <!-- Céu, Sol e Folha / Planta real -->
+    <g filter="url(#shadowSoft)">
+      <rect x="44" y="88" width="832" height="316" rx="14" fill="#F0FDF4" stroke="#86EFAC" stroke-width="1.8"/>
+      <!-- Solo / raízes -->
+      <rect x="44" y="328" width="832" height="76" rx="10" fill="#78350F" fill-opacity="0.88"/>
+      <path d="M 380 328 Q 365 360 330 385 M 380 328 Q 382 365 385 392 M 380 328 Q 405 358 438 386" fill="none" stroke="#FDE68A" stroke-width="3" stroke-linecap="round"/>
+
+      <!-- Sol e raios luminosos -->
+      <circle cx="132" cy="148" r="38" fill="#FACC15" stroke="#EAB308" stroke-width="2.5"/>
+      <line x1="176" y1="168" x2="296" y2="214" stroke="#EAB308" stroke-width="3.5" stroke-dasharray="6,4" marker-end="url(#arrowOrange)"/>
+      <line x1="166" y1="186" x2="282" y2="236" stroke="#EAB308" stroke-width="3.5" stroke-dasharray="6,4" marker-end="url(#arrowOrange)"/>
+      <text x="132" y="206" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="800" fill="#B45309">Energia Luminosa (Sol)</text>
+
+      <!-- Caule e Folha principal detalhada -->
+      <path d="M 380 328 L 380 230" stroke="#15803D" stroke-width="9" stroke-linecap="round"/>
+      <path d="M 380 250 C 260 220, 230 142, 345 142 C 440 142, 465 210, 380 250 Z" fill="#22C55E" stroke="#166534" stroke-width="2.5"/>
+      <line x1="380" y1="248" x2="332" y2="164" stroke="#DCFCE7" stroke-width="2.5"/>
+      <line x1="358" y1="210" x2="310" y2="195" stroke="#DCFCE7" stroke-width="1.6"/>
+      <line x1="346" y1="190" x2="386" y2="176" stroke="#DCFCE7" stroke-width="1.6"/>
+      <text x="348" y="128" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="800" fill="#166534">Folha (Estomas e Clorofila)</text>
+
+      <!-- Cloroplasto Ampliado à Direita -->
+      <ellipse cx="678" cy="222" rx="166" ry="88" fill="#DCFCE7" stroke="#15803D" stroke-width="3"/>
+      <ellipse cx="678" cy="222" rx="150" ry="74" fill="#86EFAC" fill-opacity="0.45" stroke="#16A34A" stroke-width="1.5"/>
+      <text x="678" y="158" text-anchor="middle" font-family="Arial, sans-serif" font-size="12.5" font-weight="800" fill="#14532D">Cloroplasto (Tilacoides + Estroma)</text>
+      <!-- Pilhas de tilacoides (grana) -->
+      <rect x="590" y="196" width="44" height="10" rx="4" fill="#15803D"/>
+      <rect x="590" y="210" width="44" height="10" rx="4" fill="#15803D"/>
+      <rect x="590" y="224" width="44" height="10" rx="4" fill="#15803D"/>
+      <rect x="660" y="204" width="44" height="10" rx="4" fill="#15803D"/>
+      <rect x="660" y="218" width="44" height="10" rx="4" fill="#15803D"/>
+      <rect x="730" y="196" width="44" height="10" rx="4" fill="#15803D"/>
+      <rect x="730" y="210" width="44" height="10" rx="4" fill="#15803D"/>
+      <line x1="634" y1="215" x2="660" y2="215" stroke="#166534" stroke-width="2.5"/>
+      <line x1="704" y1="215" x2="730" y2="215" stroke="#166534" stroke-width="2.5"/>
+
+      <!-- Entradas e Saídas reais -->
+      <line x1="458" y1="184" x2="528" y2="198" stroke="#475569" stroke-width="3" marker-end="url(#arrowDark)"/>
+      <text x="488" y="176" text-anchor="middle" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#334155">Entrada de CO2</text>
+
+      <line x1="388" y1="358" x2="388" y2="294" stroke="#0284C7" stroke-width="3.2" marker-end="url(#arrowBlue)"/>
+      <text x="456" y="356" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#BAE6FD">Água (H2O) pelas raízes</text>
+
+      <line x1="762" y1="266" x2="838" y2="286" stroke="#0284C7" stroke-width="3" marker-end="url(#arrowBlue)"/>
+      <text x="772" y="304" text-anchor="middle" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#0369A1">Liberta Oxigénio (O2)</text>
+
+      <text x="678" y="264" text-anchor="middle" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#78350F">Produz Glicose (C6H12O6)</text>
+    </g>
+
+    <rect x="165" y="410" width="590" height="22" rx="6" fill="#14532D"/>
+    <text x="460" y="425" text-anchor="middle" font-family="monospace" font-size="11.5" font-weight="700" fill="#DCFCE7">Equação Global: 6 CO2 + 6 H2O + Energia Solar -> C6H12O6 (Glicose) + 6 O2</text>
+  `;
+
+  return buildSvgShell(
+    title || 'Fotossíntese — Conversão de Luz Solar em Energia Química',
+    'Processo real na folha e cloroplasto: absorção de luz solar, CO2 e H2O para produzir glicose e oxigénio O2',
+    [
+      'Sol fornecendo energia luminosa à clorofila',
+      'Folha com estomas (entrada CO2 / saída O2) e raízes (H2O)',
+      'Cloroplasto ampliado com tilacoides e estroma',
+      'Produtos finais: glicose (C6H12O6) e oxigénio (O2)',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildWaterCycleSvg(title: string, palette: DocumentPalette): string {
+  const body = `
+    <g filter="url(#shadowSoft)">
+      <rect x="44" y="88" width="832" height="316" rx="14" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.8"/>
+      <!-- Sol aquecendo o mar -->
+      <circle cx="122" cy="146" r="34" fill="#FACC15" stroke="#EAB308" stroke-width="2.5"/>
+      <line x1="154" y1="176" x2="210" y2="262" stroke="#F59E0B" stroke-width="2.8" stroke-dasharray="5,4"/>
+      <text x="122" y="198" text-anchor="middle" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#B45309">Calor Solar</text>
+
+      <!-- Montanhas e solo à direita -->
+      <polygon points="480,322 620,168 740,322" fill="#64748B" stroke="#334155" stroke-width="2"/>
+      <polygon points="620,168 656,210 584,210" fill="#FFFFFF"/>
+      <polygon points="648,322 778,192 876,322" fill="#475569" stroke="#334155" stroke-width="2"/>
+      <rect x="44" y="322" width="832" height="82" rx="8" fill="#78350F" fill-opacity="0.85"/>
+      <!-- Oceano / Mar à esquerda -->
+      <rect x="44" y="302" width="420" height="58" fill="#0284C7"/>
+      <path d="M 44 306 Q 110 296 176 306 T 308 306 T 464 306" fill="none" stroke="#BAE6FD" stroke-width="2.5"/>
+      <text x="230" y="336" text-anchor="middle" font-family="Arial, sans-serif" font-size="13" font-weight="800" fill="#FFFFFF">Oceano / Rio (Estado Líquido)</text>
+
+      <!-- Setas de Evaporação -->
+      <path d="M 164 294 C 150 264, 178 238, 164 208" fill="none" stroke="#0369A1" stroke-width="3" marker-end="url(#arrowBlue)"/>
+      <path d="M 244 294 C 230 264, 258 238, 244 208" fill="none" stroke="#0369A1" stroke-width="3" marker-end="url(#arrowBlue)"/>
+      <text x="206" y="252" text-anchor="middle" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#0369A1">Evaporação (Vapor)</text>
+
+      <!-- Transpiração (árvore na encosta) -->
+      <rect x="488" y="274" width="12" height="30" fill="#78350F"/>
+      <circle cx="494" cy="258" r="24" fill="#16A34A"/>
+      <line x1="494" y1="226" x2="494" y2="188" stroke="#15803D" stroke-width="2.8" marker-end="url(#arrowGreen)"/>
+      <text x="488" y="218" text-anchor="middle" font-family="Arial, sans-serif" font-size="10.5" font-weight="800" fill="#15803D">Transpiração</text>
+
+      <!-- Nuvens e Condensação -->
+      <path d="M 285 154 C 268 154, 260 132, 282 126 C 290 105, 326 105, 336 124 C 358 122, 366 154, 344 154 Z" fill="#CBD5E1" stroke="#64748B" stroke-width="2"/>
+      <line x1="368" y1="138" x2="476" y2="138" stroke="#0284C7" stroke-width="2.5" stroke-dasharray="5,3" marker-end="url(#arrowBlue)"/>
+      <text x="422" y="126" text-anchor="middle" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#0F172A">Condensação</text>
+
+      <!-- Nuvem carregada + Precipitação -->
+      <path d="M 520 156 C 498 156, 488 128, 514 120 C 526 94, 578 94, 594 118 C 624 116, 634 156, 604 156 Z" fill="#64748B" stroke="#334155" stroke-width="2"/>
+      <line x1="532" y1="164" x2="522" y2="198" stroke="#2563EB" stroke-width="2.5"/>
+      <line x1="556" y1="164" x2="546" y2="202" stroke="#2563EB" stroke-width="2.5"/>
+      <line x1="580" y1="164" x2="570" y2="198" stroke="#2563EB" stroke-width="2.5"/>
+      <text x="556" y="138" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#FFFFFF">Precipitação</text>
+
+      <!-- Escoamento e Infiltração de volta ao mar -->
+      <path d="M 590 250 L 456 314" fill="none" stroke="#38BDF8" stroke-width="4" marker-end="url(#arrowBlue)"/>
+      <text x="692" y="346" text-anchor="middle" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#BAE6FD">Infiltração e Lençol Freático -> Volta ao Mar</text>
+      <path d="M 650 368 L 410 368" fill="none" stroke="#38BDF8" stroke-width="3" stroke-dasharray="6,4" marker-end="url(#arrowBlue)"/>
+    </g>
+
+    <rect x="180" y="410" width="560" height="22" rx="6" fill="#0F172A"/>
+    <text x="460" y="425" text-anchor="middle" font-family="monospace" font-size="11.5" font-weight="700" fill="#38BDF8">Conservação da Massa Hídrica: Evaporação + Transpiração = Precipitação + Escoamento</text>
+  `;
+
+  return buildSvgShell(
+    title || 'Ciclo Hidrológico (Ciclo da Água)',
+    'Movimento contínuo da água na Terra entre os estados líquido, vapor e sólido impulsionado pelo Sol e pela gravidade',
+    [
+      'Evaporação nos oceanos e transpiração das plantas',
+      'Condensação do vapor formando nuvens',
+      'Precipitação (chuva e neve) sobre o relevo',
+      'Escoamento superficial e infiltração para o lençol freático',
+    ],
+    body,
+    palette
+  );
+}
+
+function buildJouleEffectSvg(title: string, palette: DocumentPalette): string {
+  const body = `
+    <g filter="url(#shadowSoft)">
+      <rect x="44" y="88" width="832" height="316" rx="14" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.8"/>
+      <!-- Fonte CC à esquerda -->
+      <rect x="76" y="180" width="76" height="122" rx="8" fill="#0F172A" stroke="#334155" stroke-width="2"/>
+      <text x="114" y="230" text-anchor="middle" font-family="Arial, sans-serif" font-size="13" font-weight="800" fill="#FBBF24">Fonte U</text>
+      <text x="114" y="254" text-anchor="middle" font-family="monospace" font-size="12" font-weight="700" fill="#FFFFFF">I constante</text>
+
+      <!-- Condutor em corte ampliado com rede cristalina e colisões de eletrões -->
+      <path d="M 152 212 L 245 212 M 152 278 L 245 278" stroke="#B45309" stroke-width="5"/>
+      <rect x="245" y="170" width="420" height="148" rx="14" fill="url(#copperCoil)" fill-opacity="0.22" stroke="#C2410C" stroke-width="3"/>
+      <text x="455" y="154" text-anchor="middle" font-family="Arial, sans-serif" font-size="12.5" font-weight="800" fill="#9A3412">Condutor Resistivo R (Eletrões a colidir com Átomos da Rede)</text>
+
+      <!-- Átomos da rede vibrando -->
+      <circle cx="320" cy="215" r="14" fill="#EA580C" stroke="#7C2D12" stroke-width="2"/>
+      <circle cx="430" cy="215" r="14" fill="#EA580C" stroke="#7C2D12" stroke-width="2"/>
+      <circle cx="540" cy="215" r="14" fill="#EA580C" stroke="#7C2D12" stroke-width="2"/>
+      <circle cx="375" cy="272" r="14" fill="#EA580C" stroke="#7C2D12" stroke-width="2"/>
+      <circle cx="485" cy="272" r="14" fill="#EA580C" stroke="#7C2D12" stroke-width="2"/>
+      <circle cx="595" cy="272" r="14" fill="#EA580C" stroke="#7C2D12" stroke-width="2"/>
+
+      <!-- Eletrões em movimento colidindo -->
+      <circle cx="282" cy="242" r="8" fill="#0284C7"/>
+      <line x1="292" y1="242" x2="314" y2="225" stroke="#0284C7" stroke-width="2.4" marker-end="url(#arrowBlue)"/>
+      <circle cx="395" cy="242" r="8" fill="#0284C7"/>
+      <line x1="405" y1="242" x2="424" y2="225" stroke="#0284C7" stroke-width="2.4" marker-end="url(#arrowBlue)"/>
+      <circle cx="508" cy="242" r="8" fill="#0284C7"/>
+      <line x1="518" y1="242" x2="534" y2="225" stroke="#0284C7" stroke-width="2.4" marker-end="url(#arrowBlue)"/>
+
+      <!-- Ondas térmicas Q libertadas -->
+      <path d="M 350 164 Q 340 140 356 118" fill="none" stroke="#DC2626" stroke-width="3"/>
+      <path d="M 455 164 Q 445 140 461 118" fill="none" stroke="#DC2626" stroke-width="3"/>
+      <path d="M 560 164 Q 550 140 566 118" fill="none" stroke="#DC2626" stroke-width="3"/>
+      <text x="455" y="108" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="800" fill="#DC2626">Libertação de Calor (Energia Térmica Q)</text>
+
+      <!-- Termómetro Antes / Depois -->
+      <rect x="708" y="142" width="136" height="218" rx="10" fill="#FFFFFF" stroke="#EA580C" stroke-width="2"/>
+      <text x="776" y="166" text-anchor="middle" font-family="Arial, sans-serif" font-size="11.5" font-weight="800" fill="#0F172A">Temperatura T</text>
+      <rect x="766" y="182" width="20" height="122" rx="10" fill="#F1F5F9" stroke="#475569" stroke-width="2"/>
+      <rect x="770" y="210" width="12" height="94" rx="6" fill="#DC2626"/>
+      <circle cx="776" cy="310" r="15" fill="#DC2626" stroke="#7F1D1D" stroke-width="2"/>
+      <text x="776" y="346" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="800" fill="#B91C1C">Sobe de 25 °C -> 85 °C</text>
+    </g>
+
+    <rect x="190" y="410" width="540" height="22" rx="6" fill="#0F172A"/>
+    <text x="460" y="425" text-anchor="middle" font-family="monospace" font-size="11.5" font-weight="700" fill="#FCA5A5">Lei de Joule: Q = I^2 * R * t   (Joules)</text>
+  `;
+
+  return buildSvgShell(
+    title || 'Efeito Joule — Conversão de Energia Elétrica em Calor',
+    'Colisões dos eletrões com os iões da rede metálica convertem energia elétrica em calor proporcional a I² · R · t',
+    [
+      'Fonte de tensão U impulsionando corrente I',
+      'Condutor de resistência R com rede cristalina',
+      'Colisão de eletrões livres gerando calor Q',
+      'Termómetro registando o aumento real de temperatura',
+    ],
+    body,
+    palette
+  );
+}
+
+function wrapSvgNodeLine(text: string, maxCharsPerLine: number): [string, string] {
+  const clean = sanitizeSvgNoSara(String(text || '')).trim();
+  if (clean.length <= maxCharsPerLine) return [clean, ''];
+  const words = clean.split(/\s+/);
+  let line1 = '';
+  let line2 = '';
+  for (const w of words) {
+    if (!line2 && (line1 ? `${line1} ${w}` : w).length <= maxCharsPerLine) {
+      line1 = line1 ? `${line1} ${w}` : w;
+    } else {
+      line2 = line2 ? `${line2} ${w}` : w;
+    }
+  }
+  return [line1 || clean.slice(0, maxCharsPerLine), line2];
+}
+
 function buildDetailedFlowSvg(diagram: DocumentDiagramSpec, palette: DocumentPalette): string {
-  // PROIBIDO usar template padrão de 4 caixas ou "ENTRADA -> PROCESSAMENTO -> SAÍDA ÚTIL"
+  // PROIBIDO inventar template padrão de 4 caixas ("01 Fonte / Excitação -> 02 Meio -> 03 Controlo -> 04 Efeito")
   const explicitValidNodes = (diagram.nodes || [])
     .filter((nd) => nd && nd.title && !containsBannedFourBoxTemplate(`${nd.title} ${nd.detail}`))
     .slice(0, 4);
 
-  const safeTitle = sanitizeSvgNoSara(diagram.title || 'Sistema Técnico');
-  const safeCaption = sanitizeSvgNoSara(diagram.caption || 'Arquitetura detalhada dos elementos físicos e ligações reais do tema');
+  if (explicitValidNodes.length < 2) {
+    return '';
+  }
 
-  const nodesToRender =
-    explicitValidNodes.length >= 2
-      ? explicitValidNodes
-      : [
-          { badge: '01', title: 'Fonte / Excitação', detail: `Origem da grandeza física em ${safeTitle.slice(0, 20)}` },
-          { badge: '02', title: 'Meio / Elemento Ativo', detail: 'Interação principal, campo ou condução' },
-          { badge: '03', title: 'Controlo / Proteção', detail: 'Regulação de limites e segurança' },
-          { badge: '04', title: 'Efeito / Aplicação', detail: 'Trabalho útil mensurável no sistema' },
-        ];
+  const safeTitle = sanitizeSvgNoSara(diagram.title || 'Esquema Técnico');
+  const safeCaption = sanitizeSvgNoSara(diagram.caption || 'Relação entre os componentes reais do fenómeno');
 
-  const count = nodesToRender.length;
-  const startX = 48;
-  const gap = 26;
-  const boxW = Math.floor((824 - gap * (count - 1)) / count);
+  const count = explicitValidNodes.length;
+  const startX = 44;
+  const gap = 22;
+  const boxW = Math.floor((832 - gap * (count - 1)) / count);
+  const maxChars = Math.max(18, Math.floor((boxW - 24) / 6.2));
 
-  const cards = nodesToRender
+  const cards = explicitValidNodes
     .map((nd, i) => {
       const x = startX + i * (boxW + gap);
-      const y = 138 + (i % 2 === 1 && diagram.kind === 'cycle' ? 30 : 0);
+      const y = 132 + (i % 2 === 1 && diagram.kind === 'cycle' ? 28 : 0);
+      const [titleL1, titleL2] = wrapSvgNodeLine(nd.title, maxChars);
+      const [detL1, detL2] = wrapSvgNodeLine(nd.detail || '', maxChars + 2);
       const arrow =
         i < count - 1
-          ? `<line x1="${x + boxW}" y1="${y + 92}" x2="${x + boxW + gap - 4}" y2="${y + 92}" stroke="#0284C7" stroke-width="3" marker-end="url(#arrowBlue)"/>`
+          ? `<line x1="${x + boxW}" y1="${y + 96}" x2="${x + boxW + gap - 4}" y2="${y + 96}" stroke="#0284C7" stroke-width="3" marker-end="url(#arrowBlue)"/>`
           : '';
       return `<g filter="url(#shadowSoft)">
-        <rect x="${x}" y="${y}" width="${boxW}" height="186" rx="10" fill="#FFFFFF" stroke="${i === 0 ? '#0284C7' : '#334155'}" stroke-width="2"/>
-        <rect x="${x}" y="${y}" width="${boxW}" height="42" rx="10" fill="${i % 2 === 0 ? 'url(#headerBar)' : 'url(#metalDark)'}"/>
-        <circle cx="${x + 22}" cy="${y + 21}" r="12" fill="#FFFFFF" fill-opacity="0.22"/>
-        <text x="${x + 22}" y="${y + 25}" text-anchor="middle" font-family="monospace" font-size="11" font-weight="800" fill="#FFFFFF">${escXml(String(nd.badge || `0${i + 1}`).slice(0, 5))}</text>
-        <text x="${x + 42}" y="${y + 25}" font-family="Arial, sans-serif" font-size="11.5" font-weight="700" fill="#FFFFFF">${escXml(sanitizeSvgNoSara(String(nd.title)).slice(0, 18))}</text>
-        <rect x="${x + 12}" y="${y + 54}" width="${boxW - 24}" height="90" rx="6" fill="#F8FAFC" stroke="#E2E8F0"/>
-        <text x="${x + 18}" y="${y + 78}" font-family="Arial, sans-serif" font-size="11" font-weight="700" fill="#0F172A">${escXml(sanitizeSvgNoSara(String(nd.title)).slice(0, 22))}</text>
-        <text x="${x + 18}" y="${y + 102}" font-family="Arial, sans-serif" font-size="10" fill="#475569">${escXml(sanitizeSvgNoSara(String(nd.detail || 'Subconjunto dedicado')).slice(0, 30))}</text>
-        ${screwHead(x + boxW - 14, y + 168, 4.5)}
+        <rect x="${x}" y="${y}" width="${boxW}" height="196" rx="10" fill="#FFFFFF" stroke="${i === 0 ? '#0284C7' : '#334155'}" stroke-width="2"/>
+        <rect x="${x}" y="${y}" width="${boxW}" height="44" rx="10" fill="${i % 2 === 0 ? 'url(#headerBar)' : 'url(#metalDark)'}"/>
+        <circle cx="${x + 22}" cy="${y + 22}" r="12" fill="#FFFFFF" fill-opacity="0.22"/>
+        <text x="${x + 22}" y="${y + 26}" text-anchor="middle" font-family="monospace" font-size="11" font-weight="800" fill="#FFFFFF">${escXml(String(nd.badge || `0${i + 1}`))}</text>
+        <text x="${x + 42}" y="${y + 26}" font-family="Arial, sans-serif" font-size="11.5" font-weight="700" fill="#FFFFFF">${escXml(titleL1)}</text>
+        <rect x="${x + 10}" y="${y + 54}" width="${boxW - 20}" height="122" rx="6" fill="#F8FAFC" stroke="#E2E8F0"/>
+        <text x="${x + 16}" y="${y + 78}" font-family="Arial, sans-serif" font-size="11" font-weight="700" fill="#0F172A">${escXml(titleL1)}${titleL2 ? `<tspan x="${x + 16}" dy="15">${escXml(titleL2)}</tspan>` : ''}</text>
+        <text x="${x + 16}" y="${titleL2 ? y + 114 : y + 102}" font-family="Arial, sans-serif" font-size="10.2" fill="#334155">${escXml(detL1)}${detL2 ? `<tspan x="${x + 16}" dy="14">${escXml(detL2)}</tspan>` : ''}</text>
       </g>
       ${arrow}`;
     })
@@ -1642,7 +2149,7 @@ function buildDetailedFlowSvg(diagram: DocumentDiagramSpec, palette: DocumentPal
   return buildSvgShell(
     safeTitle,
     safeCaption,
-    nodesToRender.map((n) => `${sanitizeSvgNoSara(n.title)}${n.detail ? ` — ${sanitizeSvgNoSara(n.detail)}` : ''}`),
+    explicitValidNodes.map((n) => `${sanitizeSvgNoSara(n.title)}${n.detail ? ` — ${sanitizeSvgNoSara(n.detail)}` : ''}`),
     `${cards}\n${returnLine}`,
     palette
   );
@@ -1650,6 +2157,7 @@ function buildDetailedFlowSvg(diagram: DocumentDiagramSpec, palette: DocumentPal
 
 /**
  * Gera ou valida SVG complexo para qualquer diagrama técnico pedido.
+ * Nunca devolve template genérico de 4 caixas; se não houver modelo específico nem SVG pesquisado, devolve '' para disparar pesquisa na internet.
  */
 export function resolveComplexSvgForDiagram(
   diagram: DocumentDiagramSpec,
@@ -1659,6 +2167,11 @@ export function resolveComplexSvgForDiagram(
   const cleanTitle = sanitizeSvgNoSara(diagram.title);
   if (isSvgComplexEnough(diagram.svgMarkup)) {
     return sanitizeSvgNoSara(diagram.svgMarkup!.trim());
+  }
+
+  const cachedResearched = getRegisteredResearchedSvg(topicContext, cleanTitle);
+  if (cachedResearched) {
+    return sanitizeSvgNoSara(cachedResearched);
   }
 
   const effectiveKind = inferDetailedDiagramSubject(topicContext, cleanTitle, diagram.kind);
@@ -1672,6 +2185,21 @@ export function resolveComplexSvgForDiagram(
       break;
     case 'electrostatics_vs_electrodynamics':
       rawSvg = buildElectrostaticsVsElectrodynamicsSvg(cleanTitle, palette);
+      break;
+    case 'oersted':
+      rawSvg = buildOerstedSvg(cleanTitle, palette);
+      break;
+    case 'faraday_induction':
+      rawSvg = buildFaradayInductionSvg(cleanTitle, palette);
+      break;
+    case 'photosynthesis':
+      rawSvg = buildPhotosynthesisSvg(cleanTitle, palette);
+      break;
+    case 'water_cycle':
+      rawSvg = buildWaterCycleSvg(cleanTitle, palette);
+      break;
+    case 'joule_effect':
+      rawSvg = buildJouleEffectSvg(cleanTitle, palette);
       break;
     case 'coil':
       rawSvg = buildCoilSvg(cleanTitle, palette);
@@ -1719,11 +2247,13 @@ export function resolveComplexSvgForDiagram(
       rawSvg = buildDetailedFlowSvg({ ...diagram, title: cleanTitle, kind: effectiveKind }, palette);
       break;
   }
-  return sanitizeSvgNoSara(rawSvg);
+  return rawSvg ? sanitizeSvgNoSara(rawSvg) : '';
 }
 
 export function svgMarkupToDataUrl(svg: string): string {
-  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  const clean = String(svg || '').trim();
+  if (!clean) return '';
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(clean)}`;
 }
 
 /**

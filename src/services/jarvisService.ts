@@ -39,9 +39,11 @@ import {
 } from './saraPrefsService';
 import type { DocumentDiagramKind } from '../types/builder';
 import {
+  hasKnownBuiltInDiagram,
   inferDetailedDiagramSubject,
   isSvgComplexEnough,
   resolveComplexSvgForDiagram,
+  sanitizeSvgNoSara,
 } from './technicalSvgEngine';
 
 const ENGINEERING_DIAGRAM_KINDS = new Set<DocumentDiagramKind>([
@@ -62,6 +64,11 @@ const ENGINEERING_DIAGRAM_KINDS = new Set<DocumentDiagramKind>([
   'electrostatics',
   'electrodynamics',
   'electrostatics_vs_electrodynamics',
+  'oersted',
+  'faraday_induction',
+  'photosynthesis',
+  'water_cycle',
+  'joule_effect',
 ]);
 
 const JARVIS_STORAGE_KEYS = {
@@ -368,6 +375,7 @@ export function sanitizeAssistantPlainText(raw: string): string {
     .replace(/<svg\b[\s\S]*?<\/svg>/gi, ' ')
     .replace(/`([^`]*)`/g, '$1')
     .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
+    .replace(/https?:\/\/[^\s)>"']+/gi, '')
     .replace(/\$\$([\s\S]*?)\$\$/g, '$1')
     .replace(/\$([^$\n]+)\$/g, '$1')
     .replace(/\*\*([\s\S]*?)\*\*/g, '$1')
@@ -409,19 +417,45 @@ function normalizeJarvisAction(act: any): JarvisActionPayload {
     }
   }
   if (normalized.type === 'show_explanation') {
+    normalized.summary = act?.summary ? sanitizeAssistantPlainText(String(act.summary)) : undefined;
+    normalized.visualImageDataUrl =
+      typeof act?.visualImageDataUrl === 'string' && act.visualImageDataUrl.startsWith('data:image/')
+        ? act.visualImageDataUrl
+        : undefined;
     normalized.sections = Array.isArray(act?.sections)
       ? act.sections
           .filter((s: any) => s && (s.heading || s.body))
+          .slice(0, 5)
           .map((s: any) => ({
-            heading: String(s?.heading || 'Conceito').trim(),
-            body: String(s?.body || '').trim(),
+            heading: sanitizeAssistantPlainText(String(s?.heading || 'Conceito')),
+            body: sanitizeAssistantPlainText(String(s?.body || '')),
+            practicalExample: s?.practicalExample
+              ? sanitizeAssistantPlainText(String(s.practicalExample))
+              : undefined,
           }))
       : [];
-    normalized.formulaLegend = Array.isArray(act?.formulaLegend)
-      ? act.formulaLegend.map((item: any) => String(item || '').trim()).filter(Boolean)
+    normalized.formula = act?.formula ? String(act.formula).trim() : undefined;
+    normalized.simplifiedFormula = act?.simplifiedFormula
+      ? String(act.simplifiedFormula).trim()
       : undefined;
+    normalized.simplifiedFormulaNote = act?.simplifiedFormulaNote
+      ? sanitizeAssistantPlainText(String(act.simplifiedFormulaNote))
+      : undefined;
+    normalized.formulaLegend = Array.isArray(act?.formulaLegend)
+      ? act.formulaLegend.map((item: any) => sanitizeAssistantPlainText(String(item || ''))).filter(Boolean)
+      : undefined;
+    normalized.exampleTitle = act?.exampleTitle
+      ? sanitizeAssistantPlainText(String(act.exampleTitle))
+      : undefined;
+    normalized.exampleBody = act?.exampleBody
+      ? sanitizeAssistantPlainText(String(act.exampleBody))
+      : undefined;
+    normalized.everydayExample = act?.everydayExample
+      ? sanitizeAssistantPlainText(String(act.everydayExample))
+      : undefined;
+    normalized.researchSources = undefined;
     if (act?.quickQuestion) {
-      normalized.quickQuestion = String(act.quickQuestion).trim();
+      normalized.quickQuestion = sanitizeAssistantPlainText(String(act.quickQuestion));
     }
   }
   if (normalized.type === 'show_quiz') {
@@ -785,11 +819,14 @@ function buildAuto3DAction(
 interface DomainExplanationPreset {
   title: string;
   summary: string;
-  sections: Array<{ heading: string; body: string }>;
+  sections: Array<{ heading: string; body: string; practicalExample: string }>;
   formula: string;
+  simplifiedFormula: string;
+  simplifiedFormulaNote: string;
   formulaLegend: string[];
   exampleTitle: string;
   exampleBody: string;
+  everydayExample: string;
   quickQuestion: string;
 }
 
@@ -799,33 +836,41 @@ function getDomainExplanationPreset(kind: DocumentDiagramKind | null, ctxText: s
     return {
       title: 'Eletrostática vs Eletrodinâmica',
       summary:
-        'A eletrostática estuda cargas elétricas em repouso acumuladas em corpos isolados, enquanto a eletrodinâmica estuda cargas em movimento ordenado formando corrente elétrica num circuito fechado.',
+        'A eletrostática estuda cargas elétricas paradas acumuladas num corpo, enquanto a eletrodinâmica estuda essas mesmas cargas em movimento contínuo e ordenado através de fios.',
       sections: [
         {
           heading: '1. Eletrostática (Cargas Paradas)',
-          body: 'As cargas (+ e -) acumulam-se na superfície por atrito, contacto ou indução. Gera campo elétrico estacionário e forças de atração ou repulsão sem fluxo contínuo.',
+          body: 'Ocorre quando cargas positivas (+) e negativas (-) ficam presas na superfície de um material isolante após atrito ou contacto. Como não há fio fechado ligando os dois lados, as cargas não circulam e criam apenas força de atração ou repulsão.',
+          practicalExample: 'Esfregar um balão no cabelo seco e vê-lo puxar os fios de cabelo sem nenhum fio elétrico ligado.',
         },
         {
           heading: '2. Eletrodinâmica (Cargas em Movimento)',
-          body: 'Uma fonte (pilha ou gerador) cria diferença de potencial e empurra os eletrões através de um condutor fechado, alimentando lâmpadas e motores.',
+          body: 'Quando ligamos uma pilha ou tomada num circuito fechado (caminho contínuo sem quebras), cria-se tensão elétrica (a força que empurra os eletrões) e nasce uma corrente contínua que transporta energia.',
+          practicalExample: 'A energia que sai da bateria e viaja pelo fio até acender uma lanterna ou carregar o telemóvel.',
         },
         {
-          heading: '3. Diferença Essencial',
-          body: 'Na eletrostática a corrente é nula (I = 0 A) e a tensão pode ser muito alta em descargas breves; na eletrodinâmica há fluxo contínuo mensurável em amperes.',
+          heading: '3. Diferença Essencial na Prática',
+          body: 'Na eletrostática a corrente contínua é zero (I = 0 A) e acontecem faíscas breves de milissegundos; na eletrodinâmica existe fluxo constante mensurável em amperes durante horas seguidas.',
+          practicalExample: 'Choque rápido ao tocar numa maçaneta metálica (eletrostática) vs frigorífico ligado 24 horas (eletrodinâmica).',
         },
       ],
       formula: 'F = k_e \\frac{|q_1 \\cdot q_2|}{d^2} \\qquad \\text{e} \\qquad I = \\frac{\\Delta Q}{\\Delta t}',
+      simplifiedFormula: 'I = \\frac{Q}{t} \\qquad \\text{(fluxo direto de carga no tempo)}',
+      simplifiedFormulaNote: 'Fórmula padrão dos manuais de Física',
       formulaLegend: [
-        'F: força eletrostática entre cargas em repouso (N)',
-        'kₑ ≈ 8,99 × 10⁹ N·m²/C²: constante eletrostática no vácuo',
-        'q₁, q₂: módulos das cargas elétricas (C)',
-        'd: distância entre as cargas (m)',
-        'I: intensidade da corrente elétrica na eletrodinâmica (A)',
-        'ΔQ / Δt: quantidade de carga deslocada pelo intervalo de tempo (C/s)',
+        'F = força elétrica entre duas cargas paradas, medida em Newton (N)',
+        'kₑ = constante eletrostática no vácuo, vale cerca de 8,99 × 10⁹ N·m²/C²',
+        'q₁ e q₂ = tamanho das duas cargas elétricas paradas, em Coulomb (C)',
+        'd = distância entre os centros das cargas, em metro (m)',
+        'I = intensidade da corrente elétrica na eletrodinâmica, em Ampere (A)',
+        'ΔQ (ou Q) = quantidade total de carga que passa no fio, em Coulomb (C)',
+        'Δt (ou t) = tempo gasto durante a passagem da carga, em segundo (s)',
       ],
-      exampleTitle: 'Exemplo Numérico Resolvido (2 Cenários)',
+      exampleTitle: 'Exemplo Numérico Resolvido Passo a Passo',
       exampleBody:
-        '1) Eletrostática: duas cargas q₁ = 2 μC e q₂ = 3 μC separadas por d = 0,3 m exercem F = 8,99×10⁹ · (2×10⁻⁶ · 3×10⁻⁶) / 0,3² ≈ 0,60 N.\n2) Eletrodinâmica: se ΔQ = 12 C atravessam um fio em Δt = 4 s, a corrente contínua é I = 12 / 4 = 3 A.',
+        'Passo 1 — Eletrostática: duas cargas q₁ = 2 μC (2×10⁻⁶ C) e q₂ = 3 μC (3×10⁻⁶ C) estão a d = 0,3 m.\nSubstituição: F = 8,99×10⁹ · (2×10⁻⁶ · 3×10⁻⁶) / (0,3)² = 8,99×10⁹ · 6×10⁻¹² / 0,09 ≈ 0,60 N.\nPasso 2 — Eletrodinâmica: num fio de lanterna passam Q = 12 C em t = 4 s.\nCálculo: I = 12 / 4 = 3 A contínuos.',
+      everydayExample:
+        'Imagina a água dentro de um balde parado: tem pressão mas não corre (eletrostática). Quando abres a torneira ligada a uma mangueira fechada até à horta, a água passa a correr sem parar (eletrodinâmica).',
       quickQuestion:
         'Quando ligas uma lanterna com pilha e a lâmpada permanece acesa, o fenómeno principal é eletrostática ou eletrodinâmica?',
     };
@@ -834,27 +879,38 @@ function getDomainExplanationPreset(kind: DocumentDiagramKind | null, ctxText: s
     return {
       title: 'Eletrostática e Lei de Coulomb',
       summary:
-        'A eletrostática analisa os fenómenos provocados por cargas elétricas em repouso ou equilíbrio, como atração entre cargas opostas, repulsão entre sinais iguais e descargas rápidas.',
+        'A eletrostática explica o comportamento das cargas elétricas quando estão paradas num corpo, causando atração, repulsão e pequenas descargas por atrito.',
       sections: [
         {
-          heading: 'Sinais e Interação',
-          body: 'Cargas de mesmo sinal (+ com + ou - com -) repelem-se; cargas de sinais opostos (+ com -) atraem-se ao longo da linha que as une.',
+          heading: '1. O que são Sinais e Interação',
+          body: 'Toda a matéria tem cargas positivas (+, protões) e negativas (-, eletrões). Sinais iguais (+ com + ou - com -) empurram-se para longe (repulsão), enquanto sinais contrários (+ com -) puxam-se um para o outro (atração).',
+          practicalExample: 'Duas tiras de plástico esfregadas com papel afastam-se uma da outra por terem ficado com o mesmo sinal.',
         },
         {
-          heading: 'Eletrização na Prática',
-          body: 'Ocorre por atrito (bastão e pano), contacto direto ou indução eletrostática sem haver circuito fechado nem corrente permanente.',
+          heading: '2. Como o Corpo Fica Eletrizado',
+          body: 'Por atrito (esfregar dois materiais faz eletrões saltarem de um para o outro), por contacto (tocar num corpo já carregado) ou por indução (aproximar sem tocar para separar cargas internas).',
+          practicalExample: 'Passar um pente plástico no cabelo seco e depois encostá-lo perto de pedacinhos leves de papel.',
+        },
+        {
+          heading: '3. O Efeito da Distância (Lei de Coulomb)',
+          body: 'Quanto mais perto duas cargas paradas estão, muito mais forte é o puxão ou empurrão entre elas; como a distância d está ao quadrado no divisor, afastar para o dobro reduz a força 4 vezes.',
+          practicalExample: 'A faísca estática só salta do dedo para o carro quando ficas a poucos milímetros da porta.',
         },
       ],
       formula: 'F = k_e \\frac{|q_1 \\cdot q_2|}{d^2}',
+      simplifiedFormula: 'F \\propto \\frac{1}{d^2} \\qquad \\text{(dobrar a distância divide a força por 4)}',
+      simplifiedFormulaNote: 'Fórmula padrão dos manuais (Lei de Coulomb)',
       formulaLegend: [
-        'F: módulo da força elétrica de atração ou repulsão (N)',
-        'kₑ = 8,99 × 10⁹ N·m²/C²: constante de Coulomb no vácuo',
-        'q₁, q₂: valores das cargas em repouso (C)',
-        'd: distância entre os centros das cargas (m)',
+        'F = força elétrica de atração ou repulsão, em Newton (N)',
+        'kₑ = constante eletrostática do vácuo (8,99 × 10⁹ N·m²/C²)',
+        'q₁ e q₂ = quantidade de carga elétrica de cada corpo, em Coulomb (C)',
+        'd = distância em linha reta entre os centros das cargas, em metro (m)',
       ],
-      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleTitle: 'Exemplo Numérico Resolvido Passo a Passo',
       exampleBody:
-        'Dados: q₁ = +4 μC = 4×10⁻⁶ C, q₂ = -2 μC = -2×10⁻⁶ C, d = 0,20 m.\nSubstituição: F = 8,99×10⁹ · (4×10⁻⁶ · 2×10⁻⁶) / (0,20)² = 8,99×10⁹ · 8×10⁻¹² / 0,04.\nResultado Final: F ≈ 1,80 N (força de atração, pois os sinais são opostos).',
+        'Dados: q₁ = +4 μC = 4×10⁻⁶ C, q₂ = -2 μC = -2×10⁻⁶ C, d = 0,20 m.\nPasso 1: Multiplicar os módulos das cargas -> |q₁ · q₂| = 4×10⁻⁶ · 2×10⁻⁶ = 8×10⁻¹² C².\nPasso 2: Elevar a distância ao quadrado -> d² = (0,20)² = 0,04 m².\nPasso 3: Aplicar a fórmula -> F = 8,99×10⁹ · (8×10⁻¹² / 0,04) = 8,99×10⁹ · 2×10⁻¹⁰ = 1,80 N (atração, pois os sinais são opostos).',
+      everydayExample:
+        'Ao tirar uma camisola de lã ou poliéster no escuro, ouve-se pequenos estalidos e sentem-se fios a atrair o braço: são eletrões acumulados pela fricção que procuram equilibrar-se.',
       quickQuestion:
         'Se aproximarmos duas cargas elétricas para metade da distância inicial, a força entre elas duplica ou quadruplica?',
     };
@@ -863,28 +919,39 @@ function getDomainExplanationPreset(kind: DocumentDiagramKind | null, ctxText: s
     return {
       title: 'Eletrodinâmica e Corrente Elétrica',
       summary:
-        'A eletrodinâmica estuda o movimento ordenado de cargas elétricas livres num circuito fechado impulsionado por uma fonte de tensão (DDP).',
+        'A eletrodinâmica estuda o movimento ordenado de cargas elétricas (corrente elétrica) dentro de fios condutores num circuito fechado por ação de uma pilha ou gerador.',
       sections: [
         {
-          heading: 'Fonte e Circuito Fechado',
-          body: 'Sem caminho fechado e diferença de potencial (V), os eletrões movimentam-se de forma caótica e não realizam trabalho elétrico útil.',
+          heading: '1. O que faz a Corrente Circular',
+          body: 'Num fio desligado, os eletrões (partículas negativas livres do cobre) movem-se ao acaso em todas as direções. Quando ligamos uma fonte de tensão (DDP, a "pressão elétrica" da pilha), todos passam a marchar na mesma direção.',
+          practicalExample: 'Ligar um fio de cobre dos dois polos de uma pilha AA até aos contactos de uma lâmpada.',
         },
         {
-          heading: 'Grandezas do Circuito',
-          body: 'A tensão V (volts) empurra a carga, a resistência R (ohms) limita o fluxo e a corrente I (amperes) transporta energia até à carga.',
+          heading: '2. Circuito Fechado vs Circuito Aberto',
+          body: 'Para existir corrente contínua, o caminho tem de sair do polo da fonte, passar pelo aparelho e regressar ao outro polo. Um interruptor aberto corta essa ponte e trava todas as cargas.',
+          practicalExample: 'Carregar no interruptor da parede interrompe o fio e a lâmpada do quarto apaga imediatamente.',
+        },
+        {
+          heading: '3. Grandezas que Controlam o Circuito',
+          body: 'A tensão V empurra os eletrões, a resistência R dificulta a passagem para proteger e limitar o fluxo, e a corrente I mede quantas cargas passam por segundo num ponto do fio.',
+          practicalExample: 'O carregador de 5 V limita a corrente certa para não queimar a bateria delicada do telefone.',
         },
       ],
       formula: 'I = \\frac{\\Delta Q}{\\Delta t} \\qquad \\text{e} \\qquad V = R \\cdot I',
+      simplifiedFormula: 'I = \\frac{V}{R}',
+      simplifiedFormulaNote: 'Fórmula padrão dos manuais',
       formulaLegend: [
-        'I: corrente elétrica (A)',
-        'ΔQ: carga elétrica que passa na secção do fio (C)',
-        'Δt: tempo de passagem da carga (s)',
-        'V: tensão ou diferença de potencial aplicada (V)',
-        'R: resistência elétrica do circuito (Ω)',
+        'I = intensidade da corrente elétrica no fio, em Ampere (A)',
+        'ΔQ = quantidade total de carga elétrica deslocada, em Coulomb (C)',
+        'Δt = duração da passagem da carga, em segundo (s)',
+        'V = tensão ou diferença de potencial aplicada pela fonte, em Volt (V)',
+        'R = resistência elétrica oferecida pelo aparelho/fio, em Ohm (Ω)',
       ],
-      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleTitle: 'Exemplo Numérico Resolvido Passo a Passo',
       exampleBody:
-        'Dados: uma lâmpada de resistência R = 24 Ω está ligada a uma fonte de V = 12 V durante Δt = 10 s.\n1) Corrente: I = V / R = 12 / 24 = 0,5 A.\n2) Carga deslocada: ΔQ = I · Δt = 0,5 · 10 = 5 C.',
+        'Dados: uma lâmpada de resistência R = 24 Ω está ligada a uma fonte de V = 12 V durante Δt = 10 s.\nPasso 1 (Corrente): I = V / R = 12 / 24 = 0,5 A.\nPasso 2 (Carga total): ΔQ = I · Δt = 0,5 · 10 = 5 C.\nResultado: circulam 0,5 amperes contínuos, somando 5 coulombs de carga em 10 segundos.',
+      everydayExample:
+        'Pensa numa pista circular de carros: a bateria é a rampa que empurra os carros (tensão V), a largura da estrada é a resistência (R) e o número de carros que passam na meta por minuto é a corrente (I).',
       quickQuestion:
         'Se abrires o interruptor de um circuito ligado à pilha, a corrente elétrica I continua a circular ou passa a 0 A?',
     };
@@ -893,29 +960,41 @@ function getDomainExplanationPreset(kind: DocumentDiagramKind | null, ctxText: s
     return {
       title: 'Bobina Elétrica e Indutância',
       summary:
-        'Uma bobina é um fio condutor enrolado em espiras que concentra campo magnético no interior sempre que é percorrida por corrente elétrica.',
+        'Uma bobina é um fio condutor enrolado em várias voltas (espiras) para concentrar um campo magnético forte no seu interior sempre que passa corrente elétrica.',
       sections: [
         {
-          heading: 'Estrutura Física',
-          body: 'Composta por espiras de cobre esmaltado enroladas sobre um núcleo de ar ou ferro laminado para multiplicar o fluxo magnético.',
+          heading: '1. O que é e Como é Construída',
+          body: 'Consiste em dezenas ou milhares de voltas (espiras) de fio de cobre com verniz isolante enroladas à volta de um núcleo (tubo vazio ou barra de ferro que multiplica a força do campo magnético).',
+          practicalExample: 'Enrolar 40 voltas de fio de cobre num prego de ferro e ligar numa pilha cria um eletroíman capaz de levantar clipes.',
         },
         {
-          heading: 'Comportamento Dinâmico',
-          body: 'Opõe-se a variações bruscas de corrente armazenando energia no campo magnético, base de relés, motores e transformadores.',
+          heading: '2. Porque Enrolar o Fio em Espiras',
+          body: 'Um fio esticado cria um campo magnético fraco à sua volta; ao enrolar o fio em espiras juntas, o campo de cada volta soma-se no centro da bobina multiplicando a força magnética.',
+          practicalExample: 'Os relés de carro e campainhas antigas usam bobinas compactas para puxar contactos metálicos com força.',
+        },
+        {
+          heading: '3. O que é Indutância (Inércia Elétrica)',
+          body: 'Indutância (L) é a propriedade de a bobina resistir a mudanças bruscas na corrente, guardando energia temporariamente no campo magnético e devolvendo-a quando a corrente tenta cair.',
+          practicalExample: 'Os motores de ventoinhas, bombas de água e carregadores sem fios funcionam com bobinas.',
         },
       ],
       formula: 'L = \\frac{\\mu \\cdot N^2 \\cdot A}{l} \\qquad \\text{e} \\qquad E = \\frac{1}{2} L \\cdot I^2',
+      simplifiedFormula: 'B \\approx \\frac{\\mu \\cdot N \\cdot I}{l} \\qquad \\text{(campo interno da bobina)}',
+      simplifiedFormulaNote: 'Fórmula padrão dos manuais',
       formulaLegend: [
-        'L: indutância da bobina (H - henry)',
-        'μ: permeabilidade magnética do núcleo (T·m/A)',
-        'N: número de espiras enroladas',
-        'A: área da secção transversal do núcleo (m²)',
-        'l: comprimento axial da bobina (m)',
-        'E: energia magnética armazenada com corrente I (J)',
+        'L = indutância da bobina, medida em Henry (H)',
+        'μ = permeabilidade magnética do núcleo (facilidade em conduzir magnetismo), em T·m/A',
+        'N = número total de voltas (espiras) enroladas',
+        'A = área da secção transversal da bobina, em metro quadrado (m²)',
+        'l = comprimento total do enrolamento, em metro (m)',
+        'E = energia armazenada no campo magnético, em Joule (J)',
+        'I = corrente elétrica que passa pelo fio, em Ampere (A)',
       ],
-      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleTitle: 'Exemplo Numérico Resolvido Passo a Passo',
       exampleBody:
-        'Dados: bobina com indutância L = 0,4 H atravessada por corrente I = 2,5 A.\nCálculo: E = 0,5 · 0,4 · (2,5)² = 0,2 · 6,25.\nResultado Final: E = 1,25 J armazenados no campo magnético.',
+        'Dados: bobina com indutância L = 0,4 H atravessada por corrente I = 2,5 A.\nPasso 1: Elevar a corrente ao quadrado -> I² = (2,5)² = 6,25 A².\nPasso 2: Aplicar na fórmula da energia -> E = 0,5 · 0,4 · 6,25 = 0,2 · 6,25 = 1,25 J.\nResultado Final: a bobina armazena 1,25 Joules de energia magnética.',
+      everydayExample:
+        'Na cozinha de indução, uma bobina escondida por baixo do vidro gera campo magnético variável que aquece diretamente a panela de ferro sem chama nem placa quente.',
       quickQuestion:
         'Se duplicares o número de espiras N mantendo o comprimento e a área, a indutância L duplica ou aumenta 4 vezes?',
     };
@@ -924,27 +1003,38 @@ function getDomainExplanationPreset(kind: DocumentDiagramKind | null, ctxText: s
     return {
       title: 'Íman e Campo Magnético',
       summary:
-        'Um íman gera um campo magnético permanente com dois polos inseparáveis (Norte e Sul) cujas linhas de campo saem do polo Norte e entram no polo Sul.',
+        'Um íman é um objeto que cria à sua volta um campo magnético invisível com dois polos inseparáveis (Norte e Sul), capaz de atrair materiais como ferro, níquel e cobalto.',
       sections: [
         {
-          heading: 'Polos e Força Magnética',
-          body: 'Polos iguais (N-N ou S-S) repelem-se; polos opostos (N-S) atraem-se através das linhas invisíveis de indução magnética.',
+          heading: '1. Polos Norte e Sul (Atração e Repulsão)',
+          body: 'Todo o íman tem dois polos opostos nas pontas: Norte (N) e Sul (S). Polos iguais (N-N ou S-S) repelem-se com força e polos diferentes (N-S) atraem-se imediatamente.',
+          practicalExample: 'Aproximar dois ímanes de altifalante pelo lado errado faz um empurrar o outro sem se deixarem tocar.',
         },
         {
-          heading: 'Inseparabilidade dos Polos',
-          body: 'Ao partir um íman ao meio, cada metade forma imediatamente um novo polo Norte e um novo polo Sul.',
+          heading: '2. Linhas de Campo Magnético',
+          body: 'São caminhos invisíveis de força que envolvem o íman no espaço: por convenção saem sempre do polo Norte e entram pelo polo Sul, sendo mais fortes junto às pontas.',
+          practicalExample: 'Espalhar limalha (pó) de ferro numa folha por cima de um íman revela os arcos perfeitos de linhas à sua volta.',
+        },
+        {
+          heading: '3. Polos Inseparáveis e Aplicação na Terra',
+          body: 'Nunca existe um polo Norte sozinho: se partires um íman ao meio, cada metade vira imediatamente dois ímanes completos com novo Norte e Sul. A própria Terra funciona como um íman gigante.',
+          practicalExample: 'A agulha de uma bússola alinha-se sozinha com os polos magnéticos da Terra para guiar navegadores.',
         },
       ],
       formula: '\\Phi_B = B \\cdot A \\cdot \\cos\\theta',
+      simplifiedFormula: '\\Phi_B = B \\cdot A \\qquad \\text{(quando perpendicular, } \\theta = 0^\\circ\\text{)}',
+      simplifiedFormulaNote: 'Fórmula padrão dos manuais',
       formulaLegend: [
-        'Φ_B: fluxo magnético que atravessa uma superfície (Wb - weber)',
-        'B: densidade de fluxo ou campo magnético (T - tesla)',
-        'A: área atravessada pelas linhas de campo (m²)',
-        'θ: ângulo entre o vetor campo B e a normal à superfície (°)',
+        'Φ_B = fluxo magnético (quantidade de linhas de campo que atravessa a área), em Weber (Wb)',
+        'B = intensidade/densidade do campo magnético, em Tesla (T)',
+        'A = área da superfície atravessada pelas linhas, em metro quadrado (m²)',
+        'θ = ângulo entre as linhas do campo e a direção perpendicular à superfície, em graus (°)',
       ],
-      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleTitle: 'Exemplo Numérico Resolvido Passo a Passo',
       exampleBody:
-        'Dados: campo magnético uniforme B = 0,8 T atravessa perpendicularmente (θ = 0°, cos 0° = 1) uma área A = 0,02 m².\nCálculo: Φ_B = 0,8 · 0,02 · 1 = 0,016 Wb.\nResultado Final: Φ_B = 16 mWb.',
+        'Dados: campo B = 0,8 T atravessa de frente (θ = 0°, logo cos 0° = 1) uma bobina de área A = 0,02 m².\nPasso 1: Substituir valores -> Φ_B = 0,8 · 0,02 · 1.\nPasso 2: Calcular -> Φ_B = 0,016 Wb = 16 mWb.\nResultado Final: atravessam a área 0,016 Weber de fluxo magnético.',
+      everydayExample:
+        'Os fechos magnéticos da porta do frigorífico, as colunas de som e os suportes de telemóvel no carro usam ímanes permanentes que seguram metal sem gastar eletricidade.',
       quickQuestion:
         'Se partires um íman de barra exatamente ao meio, ficas com um polo Norte isolado ou com dois ímanes completos?',
     };
@@ -953,27 +1043,38 @@ function getDomainExplanationPreset(kind: DocumentDiagramKind | null, ctxText: s
     return {
       title: 'Cilindro Pneumático (Simples e Dupla Ação)',
       summary:
-        'O cilindro pneumático converte a energia do ar comprimido em força e movimento linear através de um êmbolo e uma haste dentro de uma camisa vedada.',
+        'O cilindro pneumático é um atuador mecânico que transforma a pressão do ar comprimido em força e movimento em linha reta para empurrar, prender ou levantar peças.',
       sections: [
         {
-          heading: 'Simples Ação (com Mola)',
-          body: 'O ar comprimido empurra o êmbolo numa direção (avanço) e a mola interna garante o retorno quando a válvula despressuriza a câmara.',
+          heading: '1. Estrutura Interna Principal',
+          body: 'Tem um tubo fechado chamado camisa, um disco interno deslizante chamado êmbolo (pistão) vedado com anéis de borracha (O-rings) para o ar não escapar e uma haste metálica que sai para fazer o trabalho.',
+          practicalExample: 'As portas automáticas de autocarros abrem e fecham suavemente com um cilindro pneumático escondido acima da porta.',
         },
         {
-          heading: 'Dupla Ação',
-          body: 'Possui duas entradas de ar (avanço e recuo) controladas por válvula direcional, gerando força controlada nos dois sentidos.',
+          heading: '2. Cilindro de Simples Ação (com Mola)',
+          body: 'Recebe ar comprimido por apenas 1 entrada para empurrar a haste para fora (avanço); quando a válvula fecha e solta o ar, uma mola interna empurra o êmbolo de volta à posição inicial.',
+          practicalExample: 'Grampos rápidos de bancada ou carimbos automáticos que batem e recolhem logo de seguida.',
+        },
+        {
+          heading: '3. Cilindro de Dupla Ação',
+          body: 'Possui 2 entradas de ar (uma atrás e outra à frente do êmbolo) comandadas por válvula direcional: envia ar atrás para avançar com força e ar à frente para recuar também com força.',
+          practicalExample: 'Braços de máquinas de embalagem e linhas de fábrica que movem caixas pesadas nos dois sentidos.',
         },
       ],
       formula: 'F = P \\cdot A = P \\cdot \\frac{\\pi \\cdot D^2}{4}',
+      simplifiedFormula: 'F = P \\cdot A',
+      simplifiedFormulaNote: 'Fórmula padrão dos manuais de Pneumática',
       formulaLegend: [
-        'F: força teórica produzida pelo êmbolo no avanço (N)',
-        'P: pressão efetiva do ar comprimido (Pa ou N/m²)',
-        'A: área útil da secção do êmbolo (m²)',
-        'D: diâmetro interno do cilindro/êmbolo (m)',
+        'F = força mecânica produzida pela haste no avanço, em Newton (N)',
+        'P = pressão do ar comprimido dentro da câmara, em Pascal (Pa = N/m²)',
+        'A = área da face do êmbolo empurrada pelo ar, em metro quadrado (m²)',
+        'D = diâmetro interno da camisa/êmbolo, em metro (m)',
       ],
-      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleTitle: 'Exemplo Numérico Resolvido Passo a Passo',
       exampleBody:
-        'Dados: pressão P = 6 bar = 6×10⁵ Pa num cilindro de diâmetro D = 40 mm = 0,04 m.\n1) Área: A = π · (0,04)² / 4 ≈ 0,001257 m².\n2) Força: F = 6×10⁵ · 0,001257 ≈ 754 N.',
+        'Dados: ar a P = 6 bar = 600 000 Pa (6×10⁵ Pa) num cilindro de diâmetro D = 40 mm = 0,04 m.\nPasso 1 (Calcular área): A = π · (0,04)² / 4 = 3,1416 · 0,0016 / 4 ≈ 0,001257 m².\nPasso 2 (Calcular força): F = 600 000 · 0,001257 ≈ 754 N (cerca de 77 kg de força).',
+      everydayExample:
+        'Funciona como uma seringa sem agulha: quando sopras ar com força por trás, o êmbolo avança e empurra o que estiver à frente.',
       quickQuestion:
         'Num cilindro de dupla ação, a força de recuo é igual à força de avanço ou ligeiramente menor devido à área da haste?',
     };
@@ -982,27 +1083,38 @@ function getDomainExplanationPreset(kind: DocumentDiagramKind | null, ctxText: s
     return {
       title: 'Lei de Ohm e Circuito Elétrico',
       summary:
-        'A Lei de Ohm relaciona diretamente a tensão aplicada num condutor com a corrente elétrica que o atravessa e a oposição oferecida pela resistência.',
+        'A Lei de Ohm mostra a ligação direta entre tensão (força que empurra a eletricidade), corrente (fluxo de cargas) e resistência (dificuldade à passagem) num circuito.',
       sections: [
         {
-          heading: 'Tensão e Corrente',
-          body: 'Mantendo a resistência constante, se a tensão aumenta, a corrente elétrica cresce na mesma proporção.',
+          heading: '1. Os Três Elementos da Lei de Ohm',
+          body: 'Tensão (V) é a pressão elétrica fornecida pela bateria/tomada; Corrente (I) é a quantidade de eletrões a passar pelo fio; Resistência (R) é o "aperto" que trava parte da corrente para proteger componentes.',
+          practicalExample: 'Num LED ligado a uma pilha de 9 V, coloca-se uma resistência em série para o LED não receber corrente a mais e queimar.',
         },
         {
-          heading: 'Papel da Resistência',
-          body: 'Materiais ou resistores com maior Ω reduzem a corrente elétrica e dissipam parte da energia em calor (efeito Joule).',
+          heading: '2. Proporção Direta com a Tensão',
+          body: 'Mantendo o mesmo aparelho (mesma resistência R), quanto maior a tensão V aplicada, maior será a corrente elétrica I que atravessa o circuito.',
+          practicalExample: 'Uma lâmpada de lanterna brilha fraco com 1 pilha (1,5 V) e brilha muito mais com 2 pilhas em série (3 V).',
+        },
+        {
+          heading: '3. Papel Limitador da Resistência',
+          body: 'Se a tensão ficar fixa (ex.: 220 V da tomada) e ligares um aparelho com resistência maior, passa menos corrente; se houver curto-circuito (R quase zero), a corrente sobe muito e dispara o disjuntor.',
+          practicalExample: 'O regulador giratório de uma ventoinha varia a resistência para reduzir a corrente e fazê-la girar mais devagar.',
         },
       ],
       formula: 'V = R \\cdot I \\qquad \\text{e} \\qquad P = V \\cdot I',
+      simplifiedFormula: 'I = \\frac{V}{R} \\qquad \\text{(para achar a corrente direto)}',
+      simplifiedFormulaNote: 'Fórmula padrão dos manuais (1.ª Lei de Ohm)',
       formulaLegend: [
-        'V: tensão elétrica aplicada (V - volts)',
-        'R: resistência elétrica do componente (Ω - ohms)',
-        'I: intensidade de corrente elétrica (A - amperes)',
-        'P: potência elétrica dissipada (W - watts)',
+        'V = tensão elétrica aplicada no componente, medida em Volt (V)',
+        'R = resistência elétrica do condutor ou resistor, em Ohm (Ω)',
+        'I = intensidade da corrente elétrica que passa, em Ampere (A)',
+        'P = potência elétrica consumida ou dissipada, em Watt (W)',
       ],
-      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleTitle: 'Exemplo Numérico Resolvido Passo a Passo',
       exampleBody:
-        'Dados: resistor R = 44 Ω ligado a V = 220 V.\n1) Corrente: I = V / R = 220 / 44 = 5 A.\n2) Potência: P = 220 · 5 = 1100 W (1,1 kW).',
+        'Dados: resistor de R = 44 Ω ligado a uma tomada de V = 220 V.\nPasso 1 (Achar corrente): I = V / R = 220 / 44 = 5 A.\nPasso 2 (Achar potência): P = V · I = 220 · 5 = 1100 W (1,1 kW).\nResultado Final: circulam 5 A de corrente e consome-se 1100 W.',
+      everydayExample:
+        'Imagina água numa mangueira: a pressão da torneira é a tensão (V), apertar a ponta da mangueira com o dedo é a resistência (R) e o jato que consegue sair é a corrente (I).',
       quickQuestion:
         'Se mantiveres a tensão em 220 V e duplicares a resistência do circuito, a corrente elétrica aumenta ou cai para metade?',
     };
@@ -1011,27 +1123,38 @@ function getDomainExplanationPreset(kind: DocumentDiagramKind | null, ctxText: s
     return {
       title: 'Condensador (Capacitor) e Campo Elétrico',
       summary:
-        'Um condensador armazena energia elétrica sob a forma de campo elétrico entre duas placas condutoras separadas por um material isolante (dielétrico).',
+        'O condensador é um componente eletrónico que guarda energia elétrica rapidamente entre duas placas metálicas separadas por um material isolante, funcionando como uma mini-bateria rápida.',
       sections: [
         {
-          heading: 'Armazenamento de Carga',
-          body: 'Quando ligado a uma fonte DC, uma placa acumula carga +Q e a outra -Q até igualar a tensão da fonte.',
+          heading: '1. Como é Feito por Dentro',
+          body: 'Tem duas chapas condutoras paralelas face a face sem se tocarem, separadas por um material isolante chamado dielétrico (ar, papel, plástico ou cerâmica) que impede curto-circuito entre elas.',
+          practicalExample: 'Dentro de qualquer carregador ou placa de TV há pequenos cilindros pretos ou azuis que são condensadores.',
         },
         {
-          heading: 'Função em Circuitos',
-          body: 'Suaviza variações bruscas de tensão, filtra ruído em fontes eletrónicas e corrige o fator de potência em instalações AC.',
+          heading: '2. Como Carrega e Descarrega',
+          body: 'Ao ligar a uma pilha, uma placa fica cheia de carga positiva (+Q) e a outra de carga negativa (-Q), guardando energia num campo elétrico até atingir a tensão da pilha e libertando tudo num instante quando necessário.',
+          practicalExample: 'O flash forte da câmara fotográfica precisa de energia num milésimo de segundo que a pilha não dá sozinha — o condensador dispara tudo de uma vez.',
+        },
+        {
+          heading: '3. Onde Ajuda nos Circuitos',
+          body: 'Mantém a tensão estável quando há quedas momentâneas na energia, limpa ruídos elétricos em fontes de áudio e ajuda motores monofásicos de bombas de água e ventoinhas a arrancar.',
+          practicalExample: 'O cilindro branco ao lado do motor de uma bomba de água doméstica é o condensador de arranque.',
         },
       ],
       formula: 'Q = C \\cdot V \\qquad \\text{e} \\qquad E = \\frac{1}{2} C \\cdot V^2',
+      simplifiedFormula: 'C = \\frac{Q}{V}',
+      simplifiedFormulaNote: 'Fórmula padrão dos manuais',
       formulaLegend: [
-        'Q: carga elétrica armazenada nas armaduras (C)',
-        'C: capacitância do condensador (F - farad)',
-        'V: tensão elétrica entre as placas (V)',
-        'E: energia eletrostática armazenada (J)',
+        'Q = carga elétrica guardada nas placas, em Coulomb (C)',
+        'C = capacitância (capacidade de guardar carga), em Farad (F)',
+        'V = tensão elétrica entre as duas placas, em Volt (V)',
+        'E = energia elétrica armazenada no campo elétrico, em Joule (J)',
       ],
-      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleTitle: 'Exemplo Numérico Resolvido Passo a Passo',
       exampleBody:
-        'Dados: condensador C = 1000 μF (0,001 F) carregado a V = 12 V.\n1) Carga: Q = 0,001 · 12 = 0,012 C.\n2) Energia: E = 0,5 · 0,001 · 12² = 0,072 J.',
+        'Dados: condensador C = 1000 μF (0,001 F) carregado a V = 12 V.\nPasso 1 (Carga): Q = 0,001 · 12 = 0,012 C.\nPasso 2 (Energia): E = 0,5 · 0,001 · (12)² = 0,0005 · 144 = 0,072 J.\nResultado Final: armazena 0,012 C de carga e 0,072 J de energia.',
+      everydayExample:
+        'É como uma pequena caixa de água auxiliar no telhado: enche devagar quando a pressão da rede está boa e solta bastante água de repente quando precisas.',
       quickQuestion:
         'O condensador armazena energia em campo magnético ou em campo elétrico entre as suas placas?',
     };
@@ -1040,26 +1163,39 @@ function getDomainExplanationPreset(kind: DocumentDiagramKind | null, ctxText: s
     return {
       title: 'Transformador Elétrico',
       summary:
-        'O transformador altera níveis de tensão e corrente alternada entre dois enrolamentos isolados acoplados por um núcleo magnético comum.',
+        'O transformador aumenta ou reduz a tensão alternada da rede elétrica sem peças móveis, transferindo energia entre duas bobinas ligadas apenas por magnetismo.',
       sections: [
         {
-          heading: 'Enrolamento Primário e Secundário',
-          body: 'A corrente alternada no primário cria um fluxo magnético variável no núcleo que induz tensão proporcional ao número de espiras no secundário.',
+          heading: '1. Os Dois Enrolamentos e o Núcleo',
+          body: 'Possui duas bobinas separadas de cobre enroladas num mesmo bloco de ferro laminado (núcleo): a entrada chama-se enrolamento primário (N₁ voltas) e a saída chama-se secundário (N₂ voltas).',
+          practicalExample: 'Os caixotes cinzentos nos postes da rua são transformadores que descem a alta tensão da rede para 220 V nas casas.',
         },
         {
-          heading: 'Elevação ou Redução',
-          body: 'Se N₂ > N₁, a tensão sobe (elevador); se N₂ < N₁, a tensão baixa (abaixador), mantendo aproximadamente V₁·I₁ ≈ V₂·I₂.',
+          heading: '2. Transferência por Indução Magnética',
+          body: 'A corrente alternada (que sobe, desce e inverte o sentido 50 vezes por segundo) cria um campo magnético vibrante no ferro; essa vibração magnética gera automaticamente corrente na segunda bobina sem tocar nos fios.',
+          practicalExample: 'Porque depende de variação contínua do campo, um transformador não funciona ligado direto a uma pilha comum (corrente contínua).',
+        },
+        {
+          heading: '3. Transformador Elevador vs Abaixador',
+          body: 'A mudança da tensão segue exatamente a proporção de voltas de fio: se o secundário tiver mais espiras que o primário (N₂ > N₁), a tensão sobe; se tiver menos (N₂ < N₁), a tensão desce.',
+          practicalExample: 'Dentro de carregadores antigos e micro-ondas há transformadores abaixadores para 12 V ou elevadores para mais de 2000 V.',
         },
       ],
       formula: '\\frac{V_1}{V_2} = \\frac{N_1}{N_2} = \\frac{I_2}{I_1}',
+      simplifiedFormula: 'V_2 = V_1 \\cdot \\frac{N_2}{N_1}',
+      simplifiedFormulaNote: 'Fórmula padrão dos manuais (Transformador Ideal)',
       formulaLegend: [
-        'V₁, V₂: tensões eficazes no primário e secundário (V)',
-        'N₁, N₂: número de espiras no primário e secundário',
-        'I₁, I₂: correntes no primário e secundário (A)',
+        'V₁ = tensão alternada de entrada no primário, em Volt (V)',
+        'V₂ = tensão alternada de saída no secundário, em Volt (V)',
+        'N₁ = número de voltas (espiras) na bobina de entrada',
+        'N₂ = número de voltas (espiras) na bobina de saída',
+        'I₁ e I₂ = correntes elétricas no primário e no secundário, em Ampere (A)',
       ],
-      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleTitle: 'Exemplo Numérico Resolvido Passo a Passo',
       exampleBody:
-        'Dados: V₁ = 220 V, N₁ = 1000 espiras e N₂ = 100 espiras.\nCálculo: V₂ = V₁ · (N₂ / N₁) = 220 · (100 / 1000) = 22 V.\nResultado Final: transformador abaixador para 22 V.',
+        'Dados: tomada V₁ = 220 V, bobina primária N₁ = 1000 espiras e secundária N₂ = 100 espiras.\nPasso 1 (Razão de voltas): N₂ / N₁ = 100 / 1000 = 0,1.\nPasso 2 (Calcular saída V₂): V₂ = 220 · 0,1 = 22 V.\nResultado Final: reduz a tensão de 220 V para 22 V (10 vezes menor).',
+      everydayExample:
+        'Funciona como as mudanças de uma bicicleta: troca força por velocidade — um transformador troca tensão alta com pouca corrente por tensão baixa com mais corrente (ou vice-versa).',
       quickQuestion:
         'Um transformador convencional funciona com corrente contínua constante de uma pilha ou apenas com corrente alternada?',
     };
@@ -1068,31 +1204,266 @@ function getDomainExplanationPreset(kind: DocumentDiagramKind | null, ctxText: s
     return {
       title: 'Aterramento Elétrico de Proteção',
       summary:
-        'O aterramento liga as massas metálicas e o condutor PE (terra) a um elétrodo no solo para escoar correntes de fuga e proteger pessoas contra choques.',
+        'O aterramento cria um caminho seguro de fio verde-amarelo até uma barra enterrada no solo para desviar eletricidade perdida de carcaças metálicas, protegendo pessoas contra choques.',
       sections: [
         {
-          heading: 'Caminho de Menor Resistência',
-          body: 'Se um fio fase tocar na carcaça metálica de um equipamento, a corrente escoa para a terra evitando tensão perigosa na pessoa.',
+          heading: '1. O Problema da Fuga de Corrente',
+          body: 'Se um fio elétrico soltar ou perder isolamento dentro da máquina de lavar ou frigorífico e tocar na chapa metálica exterior, toda a carcaça fica energizada e pode dar um choque grave em quem tocar.',
+          practicalExample: 'Sentir um formigueiro ou choque leve ao tocar na torneira elétrica ou no computador de caixa metálica.',
         },
         {
-          heading: 'Parceria com o Diferencial',
-          body: 'O interruptor diferencial (DR 30 mA) deteta imediatamente a fuga para a terra e desliga o circuito em milissegundos.',
+          heading: '2. Como o Fio Terra Protege',
+          body: 'O fio de proteção (PE, verde e amarelo) liga a carcaça metálica direto a uma haste de cobre fincada na terra. Como o cobre conduz muito melhor que o corpo humano, a eletricidade perigosa corre logo para o solo.',
+          practicalExample: 'O terceiro pino central ou lateral das tomadas modernas liga diretamente à linha do terra do quadro elétrico.',
+        },
+        {
+          heading: '3. Parceria com o Disjuntor Diferencial (DR)',
+          body: 'O interruptor diferencial residual (DR, sensível a 30 mA) vigia se toda a corrente que entra pela fase volta pelo neutro; ao sentir fuga para o fio terra, desliga a energia da casa em menos de 0,03 segundos.',
+          practicalExample: 'Se cair água dentro de uma torradeira ligada ao terra, o diferencial dispara imediatamente evitando acidentes.',
         },
       ],
       formula: 'U_c = R_T \\cdot I_f \\le 50\\text{ V}',
+      simplifiedFormula: 'U_c = R_T \\cdot I_f',
+      simplifiedFormulaNote: 'Fórmula padrão dos manuais de Segurança Elétrica',
       formulaLegend: [
-        'U_c: tensão de contacto máxima admissível em local seco (V)',
-        'R_T: resistência da malha/haste de aterramento (Ω)',
-        'I_f: corrente de defeito ou disparo do diferencial (A)',
+        'U_c = tensão de contacto perigosa que pode aparecer na carcaça, em Volt (V)',
+        'R_T = resistência elétrica da haste de terra com o solo, em Ohm (Ω)',
+        'I_f = corrente de fuga ou corrente de disparo do diferencial, em Ampere (A)',
+        '50 V = limite máximo de tensão segura em locais secos',
       ],
-      exampleTitle: 'Exemplo Numérico Resolvido',
+      exampleTitle: 'Exemplo Numérico Resolvido Passo a Passo',
       exampleBody:
-        'Dados: haste de terra com R_T = 8 Ω e corrente de disparo diferencial I_f = 30 mA = 0,03 A.\nCálculo: U_c = 8 · 0,03 = 0,24 V.\nResultado Final: 0,24 V está muito abaixo do limite de segurança de 50 V.',
+        'Dados: haste de terra bem instalada com R_T = 8 Ω e diferencial de proteção I_f = 30 mA = 0,03 A.\nPasso 1: Multiplicar resistência de terra pela corrente -> U_c = 8 · 0,03 = 0,24 V.\nPasso 2: Comparar com o limite seguro (50 V) -> 0,24 V é mais de 200 vezes abaixo do perigo!',
+      everydayExample:
+        'É como o ralo de segurança na borda da pia: se a água transbordar do sítio normal, o ralo escoa tudo direto para o esgoto antes de molhar o chão da cozinha.',
       quickQuestion:
         'Qual é a cor normalizada do condutor de proteção elétrica (terra) numa instalação?',
     };
   }
+  if (kind === 'oersted') {
+    return {
+      title: 'Experiência de Oersted (Eletromagnetismo)',
+      summary:
+        'Em 1820, o físico Hans Christian Oersted descobriu que eletricidade a passar num fio cria automaticamente um campo magnético circular à sua volta, capaz de girar a agulha de uma bússola.',
+      sections: [
+        {
+          heading: '1. O que é e o que Oersted Descobriu',
+          body: 'Antes de 1820 pensava-se que eletricidade e magnetismo não tinham nada em comum. Oersted provou durante uma aula que qualquer corrente elétrica em movimento gera magnetismo à volta do fio, nascendo aí o eletromagnetismo.',
+          practicalExample: 'Um fio ligado a uma pilha comum atrai e desvia a agulha magnética de uma bússola sem nenhum íman perto.',
+        },
+        {
+          heading: '2. Como Funciona a Experiência Passo a Passo',
+          body: 'Estica-se um fio de cobre em linha reta por cima de uma bússola alinhada ao Norte, ligado a uma pilha e a um interruptor. Com interruptor aberto (I = 0 A), a agulha não mexe. Ao fechar o circuito (I > 0), nasce um campo magnético circular à volta do fio e a agulha roda 90° ficando atravessada ao fio.',
+          practicalExample: 'Se desligarmos o interruptor, a agulha volta logo ao Norte; se trocarmos os polos + e - da pilha, a agulha roda para o lado oposto.',
+        },
+        {
+          heading: '3. O que Isto Prova e Regra da Mão Direita',
+          body: 'Prova que cargas elétricas paradas não mexem na bússola, só cargas em movimento criam campo magnético. Pela Regra da Mão Direita, apontas o polegar direito no sentido da corrente (+ para -) e os outros dedos dobrados mostram o círculo do campo magnético.',
+          practicalExample: 'Quanto maior a corrente na pilha e mais perto estiver o fio da bússola, mais forte e rápido é o desvio da agulha.',
+        },
+        {
+          heading: '4. Onde Usamos Isto Hoje',
+          body: 'Esta única descoberta tornou possível transformar eletricidade em movimento mecânico em grande escala: é a base de eletroímanes industriais, campainhas, altifalantes, relés automáticos e de todos os motores elétricos.',
+          practicalExample: 'O motor da ventoinha, do liquidificador, do elevador e do carro elétrico gira porque correntes elétricas geram campos magnéticos controlados.',
+        },
+      ],
+      formula: 'B = \\frac{\\mu_0 \\cdot I}{2\\pi \\cdot r}',
+      simplifiedFormula: 'B \\approx \\frac{2 \\times 10^{-7} \\cdot I}{r}',
+      simplifiedFormulaNote: 'Fórmula padrão dos manuais (simplificada substituindo μ₀ / 2π)',
+      formulaLegend: [
+        'B = força do campo magnético criado ao redor do fio, medida em Tesla (T)',
+        'μ₀ = permeabilidade magnética do vácuo (constante fixa igual a 4π × 10⁻⁷ T·m/A)',
+        'I = intensidade da corrente elétrica que corre no fio, em Ampere (A)',
+        'π = constante matemática Pi (aproximadamente 3,1416)',
+        'r = distância perpendicular do fio até à bússola, em metro (m)',
+      ],
+      exampleTitle: 'Exemplo Numérico Resolvido Passo a Passo',
+      exampleBody:
+        'Dados: fio reto conduz corrente I = 5 A a uma distância r = 2 cm = 0,02 m acima de uma bússola.\nPasso 1 (Converter distância): 2 cm ÷ 100 = 0,02 m.\nPasso 2 (Usar a fórmula simplificada B ≈ 2×10⁻⁷ · I / r): B = (2×10⁻⁷ · 5) / 0,02 = 1×10⁻⁶ / 0,02.\nPasso 3 (Dividir): 1×10⁻⁶ ÷ 0,02 = 5×10⁻⁵ T = 50 μT.\nResultado Final: 50 microteslas — valor semelhante ao campo magnético natural da Terra, desviando fortemente a agulha.',
+      everydayExample:
+        'Quando colocas um cabo de áudio perto de uma coluna de som ou bússola e o ligas à energia, a corrente elétrica invisível dentro do cabo cria magnetismo em círculo à sua volta e interfere logo com os ímanes perto dele.',
+      quickQuestion:
+        'Se invertermos os polos da pilha na experiência de Oersted, a agulha da bússola desvia para o mesmo lado ou para o lado oposto?',
+    };
+  }
+  if (kind === 'faraday_induction') {
+    return {
+      title: 'Lei de Faraday e Indução Eletromagnética',
+      summary:
+        'A Lei de Faraday mostra o inverso de Oersted: movimentar um íman ou mudar o campo magnético perto de uma bobina gera eletricidade (tensão induzida) sem precisar de nenhuma pilha.',
+      sections: [
+        {
+          heading: '1. O que é Indução Eletromagnética',
+          body: 'É a produção de corrente elétrica apenas pelo movimento relativo entre um íman e um enrolamento de fio (bobina). O termo "induzida" significa eletricidade criada à distância pelo magnetismo variável sem contacto físico.',
+          practicalExample: 'Mexer rapidamente um íman dentro de um rolo de fio de cobre faz piscar um pequeno LED ligado às pontas.',
+        },
+        {
+          heading: '2. Íman Parado vs Íman em Movimento',
+          body: 'Se deixares o íman completamente imóvel dentro da bobina, o fluxo magnético não muda (ΔΦ = 0) e o medidor marca 0 volts. Só nasce eletricidade nos momentos em que o íman entra, sai ou gira depressa.',
+          practicalExample: 'A luz do dínamo da bicicleta só acende enquanto a roda está a rodar; quando a bicicleta para, a luz apaga.',
+        },
+        {
+          heading: '3. O Papel da Rapidez e das Espiras (Lenz)',
+          body: 'Quanto mais voltas de fio (N) tiver a bobina e mais rápido for o movimento do íman (menor Δt), maior é a tensão produzida. O sinal menos na fórmula (Lei de Lenz) indica que a corrente criada resiste ao movimento, cumprindo a conservação da energia.',
+          practicalExample: 'As centrais hidroelétricas (como Cahora Bassa) usam a força da água para rodar enormes ímanes dentro de bobinas gigantes e abastecer cidades inteiras.',
+        },
+      ],
+      formula: '\\varepsilon = -N \\frac{\\Delta \\Phi_B}{\\Delta t}',
+      simplifiedFormula: '|\\varepsilon| = N \\cdot \\frac{\\Delta \\Phi_B}{\\Delta t} \\qquad \\text{(valor positivo direto da tensão)}',
+      simplifiedFormulaNote: 'Fórmula padrão dos manuais (Lei de Faraday-Lenz)',
+      formulaLegend: [
+        'ε = força eletromotriz (tensão elétrica gerada nos terminais da bobina), em Volt (V)',
+        '- = sinal negativo da Lei de Lenz (indica oposição à mudança do fluxo magnético)',
+        'N = número de espiras (voltas de fio) da bobina',
+        'ΔΦ_B = variação do fluxo magnético através da bobina, em Weber (Wb)',
+        'Δt = tempo que demorou a mudança do campo magnético, em segundo (s)',
+      ],
+      exampleTitle: 'Exemplo Numérico Resolvido Passo a Passo',
+      exampleBody:
+        'Dados: bobina com N = 200 espiras sofre variação de fluxo ΔΦ_B = 0,015 Wb em Δt = 0,5 s.\nPasso 1 (Taxa de variação): ΔΦ_B / Δt = 0,015 / 0,5 = 0,03 Wb/s.\nPasso 2 (Multiplicar pelas voltas): |ε| = 200 · 0,03 = 6 V.\nResultado Final: gera-se uma tensão elétrica útil de 6 Volts sem bateria.',
+      everydayExample:
+        'Os carregadores sem fios, placas de indução e todas as barragens hidroelétricas produzem eletricidade aplicando exatamente este princípio de campo magnético em movimento.',
+      quickQuestion:
+        'Se deixares o íman completamente parado dentro da bobina, o galvanómetro continua a indicar corrente ou volta a zero?',
+    };
+  }
+  if (kind === 'photosynthesis') {
+    return {
+      title: 'Fotossíntese nas Plantas',
+      summary:
+        'A fotossíntese é o processo em que as plantas usam a luz do Sol para transformar água das raízes e dióxido de carbono do ar no seu próprio alimento (glicose) e libertar oxigénio.',
+      sections: [
+        {
+          heading: '1. O que Entra na Planta (Reagentes)',
+          body: 'As raízes sugam água (H₂O) do solo até às folhas; minúsculos poros chamados estomas respiram dióxido de carbono (CO₂) do ar; e a clorofila (o pigmento que dá a cor verde) captura energia da luz solar.',
+          practicalExample: 'Regar uma planta ao sol faz a água subir pelo caule até às folhas verdes onde começa a reação.',
+        },
+        {
+          heading: '2. Onde Acontece (Cloroplastos)',
+          body: 'Dentro das células das folhas existem pequenas "fábricas" verdes chamadas cloroplastos. É lá dentro que a energia luminosa quebra e reorganiza os átomos da água e do CO₂ em açúcar energético.',
+          practicalExample: 'Folhas que ficam no escuro total perdem o verde vivo e murcham por não conseguirem ativar os cloroplastos.',
+        },
+        {
+          heading: '3. O que Sai e Porque nos Mantém Vivos',
+          body: 'O resultado são dois produtos vitais: glicose (C₆H₁₂O₆, açúcar que alimenta frutos, raízes e crescimento da planta) e gás oxigénio (O₂), libertado para a atmosfera para animais e humanos respirarem.',
+          practicalExample: 'As florestas e algas marinhas renovam o oxigénio da Terra e reduzem o excesso de CO₂ do ar.',
+        },
+      ],
+      formula: '6\\,\\text{CO}_2 + 6\\,\\text{H}_2\\text{O} \\xrightarrow{\\text{Luz + Clorofila}} \\text{C}_6\\text{H}_{12}\\text{O}_6 + 6\\,\\text{O}_2',
+      simplifiedFormula: '\\text{CO}_2 + \\text{H}_2\\text{O} + \\text{Luz} \\longrightarrow \\text{Glicose} + \\text{O}_2',
+      simplifiedFormulaNote: 'Equação padrão dos manuais de Biologia',
+      formulaLegend: [
+        '6 CO₂ = seis moléculas de dióxido de carbono absorvido do ar pelos estomas',
+        '6 H₂O = seis moléculas de água puxadas pelas raízes do solo',
+        'Luz + Clorofila = fonte de energia solar captada pelo pigmento verde da folha',
+        'C₆H₁₂O₆ = molécula de glicose (açúcar nutritivo da planta)',
+        '6 O₂ = seis moléculas de gás oxigénio libertado para o ar',
+      ],
+      exampleTitle: 'Exemplo Numérico (Balanço Estequiométrico Real)',
+      exampleBody:
+        'Para produzir 1 mole de glicose (180 g de açúcar vegetal):\nPasso 1 (Entradas): a planta combina 6 moles de CO₂ (6 × 44 g = 264 g) com 6 moles de H₂O (6 × 18 g = 108 g), somando 372 g de reagentes.\nPasso 2 (Saídas): obtém exatamente 180 g de glicose + 6 moles de O₂ (6 × 32 g = 192 g libertados para o ar).\nVerificação: 180 g + 192 g = 372 g (conservação total de massa!).',
+      everydayExample:
+        'Uma mangueira ou milho ao sol funciona como uma cozinha solar natural: bebe água do chão, respira o ar usado por nós e fabrica açúcar doce nos frutos devolvendo ar puro.',
+      quickQuestion:
+        'Qual é o organelo celular rico em clorofila onde ocorre a fotossíntese dentro das células da folha?',
+    };
+  }
+  if (kind === 'water_cycle') {
+    return {
+      title: 'Ciclo Hidrológico (Ciclo da Água)',
+      summary:
+        'O ciclo da água é o movimento contínuo da água na Terra entre oceanos, nuvens, chuva e rios, movido pelo calor do Sol e pela força da gravidade.',
+      sections: [
+        {
+          heading: '1. Evaporação e Transpiração',
+          body: 'O calor do Sol aquece oceanos, lagos e rios transformando a água líquida em vapor invisível que sobe leve para o céu; plantas também libertam vapor pelas folhas (transpiração).',
+          practicalExample: 'Poças de água na estrada depois da chuva desaparecem rapidamente quando sai o sol forte.',
+        },
+        {
+          heading: '2. Condensação (Formação das Nuvens)',
+          body: 'Quando o vapor sobe muito alto na atmosfera, encontra ar frio, arrefece e volta a transformar-se em milhões de gotículas microscópicas líquidas ou cristais de gelo que juntos formam as nuvens.',
+          practicalExample: 'É igual ao vapor de água quente na cozinha que encosta na tampa fria da panela e vira gotinhas.',
+        },
+        {
+          heading: '3. Precipitação, Infiltração e Escoamento',
+          body: 'Quando as gotinhas da nuvem se juntam e ficam pesadas, a gravidade puxa-as como chuva (precipitação). Parte infiltra-se na terra alimentando lençóis subterrâneos/poços e o resto corre pelos rios de volta ao mar.',
+          practicalExample: 'A água que bebemos dos furos e dos rios vem diretamente desta reciclagem natural infinita.',
+        },
+      ],
+      formula: 'P = E + Q + \\Delta S',
+      simplifiedFormula: 'Q = P - E \\qquad \\text{(escoamento útil anual com solo estável, } \\Delta S = 0\\text{)}',
+      simplifiedFormulaNote: 'Equação padrão do Balanço Hídrico nos manuais',
+      formulaLegend: [
+        'P = precipitação (chuva total caída na região), em milímetros (mm)',
+        'E = evapotranspiração (água que volta a evaporar para o céu), em milímetros (mm)',
+        'Q = escoamento superficial e subterrâneo até aos rios e oceanos, em milímetros (mm)',
+        'ΔS = variação da água guardada nos solos e aquíferos, em milímetros (mm)',
+      ],
+      exampleTitle: 'Exemplo Numérico Resolvido Passo a Passo',
+      exampleBody:
+        'Dados: numa bacia hidrográfica chove P = 1200 mm num ano, evaporam E = 700 mm e a reserva do solo mantém-se estável (ΔS = 0 mm).\nPasso 1 (Aplicar P = E + Q + ΔS): 1200 = 700 + Q + 0.\nPasso 2 (Isolar Q): Q = 1200 - 700 = 500 mm/ano.\nResultado Final: 500 mm escoam todos os anos para abastecer rios e barragens.',
+      everydayExample:
+        'Funciona como uma panela fechada a ferver: a água de baixo evapora com o calor, condensa-se na tampa fria em cima e escorre em gotas de volta para o fundo sem acabar.',
+      quickQuestion:
+        'Que fonte de energia natural provoca a evaporação contínua da água dos oceanos para iniciar o ciclo?',
+    };
+  }
+  if (kind === 'joule_effect') {
+    return {
+      title: 'Efeito Joule (Dissipação Térmica)',
+      summary:
+        'O efeito Joule é o aquecimento de qualquer fio ou resistência quando passa corrente elétrica, causado pelo choque dos eletrões em movimento contra os átomos do material.',
+      sections: [
+        {
+          heading: '1. Porque o Fio Aquece',
+          body: 'Quando ligamos a corrente, milhões de eletrões tentam atravessar o metal e colidem continuamente com os átomos parados do fio. Cada choque agita os átomos e transforma energia elétrica em calor.',
+          practicalExample: 'Um fio de cobre muito fino aquece rápido se ligares nele um aparelho muito potente.',
+        },
+        {
+          heading: '2. O Peso do Quadrado da Corrente (I²)',
+          body: 'A fórmula mostra I elevado ao quadrado: isto significa que duplicar a corrente elétrica multiplica o calor gerado por 4 vezes (2² = 4), razão pela qual fios finos aquecem perigosamente em sobrecargas.',
+          practicalExample: 'Ligar ferro de engomar, aquecedor e chaleira na mesma ficha tripla fina pode derreter a tomada por efeito Joule.',
+        },
+        {
+          heading: '3. Onde Ajuda e Onde É Perda',
+          body: 'Em chuveiros, fornos, torradeiras e ferros de engomar, usamos fios especiais (níquel-cromo) para gerar calor de propósito. Já nos cabos da casa ou carregadores, esse calor é perda indesejada e exige cabos bem dimensionados.',
+          practicalExample: 'As espirais vermelhas brilhantes de uma torradeira aquecem o pão graças ao efeito Joule controlado.',
+        },
+      ],
+      formula: 'Q = R \\cdot I^2 \\cdot t \\qquad \\text{e} \\qquad P_J = R \\cdot I^2',
+      simplifiedFormula: 'P_J = R \\cdot I^2 \\qquad \\text{(potência de calor gerada a cada segundo)}',
+      simplifiedFormulaNote: 'Fórmula padrão dos manuais (Lei de Joule)',
+      formulaLegend: [
+        'Q = energia térmica total (calor) libertada pelo condutor, em Joule (J)',
+        'R = resistência elétrica do fio ou aparelho, em Ohm (Ω)',
+        'I = intensidade da corrente elétrica que atravessa, em Ampere (A)',
+        't = tempo que o aparelho fica ligado, em segundo (s)',
+        'P_J = potência térmica dissipada por segundo, em Watt (W)',
+      ],
+      exampleTitle: 'Exemplo Numérico Resolvido Passo a Passo',
+      exampleBody:
+        'Dados: resistência de aquecimento R = 20 Ω percorrida por corrente I = 5 A durante t = 60 s.\nPasso 1 (Elevar corrente ao quadrado): I² = 5² = 25 A².\nPasso 2 (Potência térmica P_J): P_J = 20 · 25 = 500 W (500 Joules por segundo).\nPasso 3 (Calor total em 60 s): Q = 500 · 60 = 30 000 J (30 kJ).',
+      everydayExample:
+        'Quando esfregas as duas mãos com força no frio, o atrito aquece a pele. No fio elétrico, os eletrões "esfregam-se" nos átomos do metal e aquecem a torradeira ou o ferro de passar roupa.',
+      quickQuestion:
+        'Se a corrente elétrica num cabo duplicar (2× I), o calor libertado por efeito Joule duplica ou aumenta 4 vezes?',
+    };
+  }
   return null;
+}
+
+function extractCleanVisualTopic(prompt: string, titleHint?: string): string {
+  const raw = sanitizeSvgNoSara(titleHint || prompt || '').trim();
+  const stripped = raw
+    .replace(/^(?:ol[aá][,\s]+|oi[,\s]+|por\s+favor[,\s]+)*/i, '')
+    .replace(/^(?:sara[,\s]+)+/i, '')
+    .replace(
+      /^(?:o\s+que\s+[eé]|explica(?:-me)?|como\s+funciona\w*|desenha(?:-me)?|mostra(?:-me)?|cria(?:-me)?|faz(?:-me)?|qual\s+[eé]\s+a\s+diferen[çc]a\s+entre|fala(?:-me)?\s+sobre)\s+/i,
+      ''
+    )
+    .replace(/[?!.]+$/g, '')
+    .trim();
+  return stripped || raw.slice(0, 80);
 }
 
 function enrichScientificExplanation(
@@ -1103,74 +1474,119 @@ function enrichScientificExplanation(
   const ctx = `${prompt} ${act.title || ''} ${act.summary || act.description || ''}`;
   const inferred = inferDetailedDiagramSubject(ctx, act.title);
   const preset = getDomainExplanationPreset(inferred, ctx);
+  const cleanTopic = extractCleanVisualTopic(prompt, act.title);
 
   const rawSvg = act.visualSvg || act.svgCode;
-  const finalVisualSvg =
+  const resolvedSvg =
     rawSvg && isSvgComplexEnough(rawSvg)
       ? rawSvg
       : resolveComplexSvgForDiagram(
           {
             kind: inferred,
-            title: act.title || preset?.title || prompt.slice(0, 64),
+            title: act.title || preset?.title || cleanTopic.slice(0, 64),
             caption: act.summary || act.description || preset?.summary,
             nodes: [],
           },
           ctx
         );
+  const needsResearch = !resolvedSvg && !act.visualImageDataUrl;
 
   const rawSections = Array.isArray(act.sections)
-    ? act.sections.filter((s) => s && (s.heading || s.body))
+    ? act.sections
+        .filter((s) => s && (s.heading || s.body))
+        .map((s) => ({
+          heading: sanitizeAssistantPlainText(String(s.heading || '')),
+          body: sanitizeAssistantPlainText(String(s.body || '')),
+          practicalExample: s.practicalExample
+            ? sanitizeAssistantPlainText(String(s.practicalExample))
+            : undefined,
+        }))
     : [];
-  let sections = rawSections.slice(0, 3);
-  if (sections.length === 0) {
-    sections = preset?.sections || [
+
+  let sections = rawSections.slice(0, 5);
+  if (sections.length === 0 && preset?.sections) {
+    sections = preset.sections;
+  } else if (sections.length < 3) {
+    if (preset?.sections) {
+      const existingLower = new Set(sections.map((s) => s.heading.toLowerCase()));
+      for (const ps of preset.sections) {
+        if (sections.length >= 4) break;
+        if (!existingLower.has(ps.heading.toLowerCase())) {
+          sections.push(ps);
+        }
+      }
+    }
+    const topicLabel = sanitizeAssistantPlainText(act.title || preset?.title || cleanTopic || 'este tema').slice(0, 60);
+    const topicFallbacks = [
       {
-        heading: 'Conceito Central',
+        heading: `1. O que é ${topicLabel}`,
         body:
-          sanitizeAssistantPlainText(act.description || replyFallback || '').slice(0, 220) ||
-          `Princípio fundamental de ${act.title || preset?.title || prompt.slice(0, 48)}.`,
+          sanitizeAssistantPlainText(act.description || replyFallback || '').slice(0, 260) ||
+          `Ideia central de ${topicLabel} explicada de forma direta, ligando a definição básica ao fenómeno real observado.`,
+        practicalExample: `Situação do dia a dia onde ${topicLabel.toLowerCase()} pode ser observado facilmente.`,
       },
       {
-        heading: 'Aplicação Prática',
-        body: 'Permite analisar o comportamento físico ou técnico do sistema e prever grandezas reais com segurança.',
+        heading: '2. Como Funciona Passo a Passo',
+        body: `Identifica os elementos físicos ou intervenientes principais de ${topicLabel}, o que inicia a ação e o efeito final produzido.`,
+        practicalExample: `Observa o estado inicial antes de começar e o resultado claro depois que o processo acontece.`,
+      },
+      {
+        heading: '3. Onde Se Aplica na Prática',
+        body: `Importância técnica e científica de ${topicLabel} em equipamentos reais, natureza ou rotinas modernas.`,
+        practicalExample: `Utilização prática em objetos comuns de casa, escola ou indústria.`,
       },
     ];
-  } else if (sections.length === 1 && preset?.sections?.[1]) {
-    sections = [sections[0], preset.sections[1]];
+    for (const fb of topicFallbacks) {
+      if (sections.length >= 3) break;
+      sections.push(fb);
+    }
   }
 
   const summary =
-    String(act.summary || act.simpleExplanation || act.description || '').trim() ||
+    sanitizeAssistantPlainText(String(act.summary || act.simpleExplanation || act.description || '')) ||
     preset?.summary ||
     sanitizeAssistantPlainText(replyFallback || '').split(/(?<=[.!?])\s+/).slice(0, 2).join(' ') ||
-    `Explicação visual estruturada sobre ${act.title || prompt.slice(0, 56)}.`;
+    `Explicação visual estruturada sobre ${act.title || cleanTopic.slice(0, 56)}.`;
 
   const formula = act.formula || act.formulas?.[0] || preset?.formula;
+  const simplifiedFormula = act.simplifiedFormula || (formula ? preset?.simplifiedFormula : undefined);
+  const simplifiedFormulaNote =
+    act.simplifiedFormulaNote ||
+    (formula || simplifiedFormula ? preset?.simplifiedFormulaNote || 'Fórmula padrão dos manuais' : undefined);
   const formulaLegend =
     act.formulaLegend && act.formulaLegend.length > 0
       ? act.formulaLegend
-      : formula
+      : formula || simplifiedFormula
       ? preset?.formulaLegend
       : undefined;
 
   const exampleTitle = act.exampleTitle || (preset?.exampleBody ? preset.exampleTitle : undefined);
-  const exampleBody = act.exampleBody || preset?.exampleBody;
+  const exampleBody = sanitizeAssistantPlainText(act.exampleBody || '') || preset?.exampleBody;
+  const everydayExample =
+    sanitizeAssistantPlainText(act.everydayExample || '') || preset?.everydayExample;
   const quickQuestion =
-    act.quickQuestion ||
+    sanitizeAssistantPlainText(act.quickQuestion || '') ||
     preset?.quickQuestion ||
-    `Podes dar um exemplo do dia a dia onde aplicas ${(act.title || preset?.title || 'este conceito').toLowerCase()}?`;
+    `Podes dar um exemplo do dia a dia onde observas ${(act.title || preset?.title || cleanTopic || 'este fenómeno').toLowerCase()}?`;
 
   return {
     ...act,
     type: 'show_explanation',
-    title: act.title || preset?.title || 'Explicação Visual',
+    title: sanitizeAssistantPlainText(act.title || preset?.title || cleanTopic || 'Explicação Visual'),
     summary,
-    visualSvg: finalVisualSvg,
+    visualSvg: resolvedSvg || undefined,
+    visualImageDataUrl: act.visualImageDataUrl,
+    needsResearch,
+    researchTopic: needsResearch ? cleanTopic : undefined,
+    researchSources: undefined,
     sections,
     formula,
+    simplifiedFormula,
+    simplifiedFormulaNote,
     formulaLegend,
     exampleTitle,
     exampleBody,
+    everydayExample,
     quickQuestion,
   };
 }
@@ -1183,11 +1599,12 @@ export function maybeExtractVisualActions(
   let list = [...actions];
   const engSubject = isEngineeringSvgSubject(prompt);
   const asksConceptualExplanation =
-    /\b(o\s+que\s+[eé]|explic\w*|como\s+funciona|diferen[çc]a\s+entre|compara\w*|eletrost[aá]tic\w*|eletrodin[aâ]mic\w*|coulomb|lei\s+de\s+ohm)\b/i.test(
+    /\b(o\s+que\s+[eé]|explic\w*|como\s+funciona\w*|diferen[çc]a\s+entre|compara\w*|experi[eê]ncia\s+de|efeito\s+de?|ciclo\s+d[aeo]|lei\s+de|teorema\s+de|fotoss[ií]ntese|oersted|faraday|eletrost[aá]tic\w*|eletrodin[aâ]mic\w*|coulomb|anatomia|qu[ií]mica|f[ií]sica|biologia|geografia|hist[oó]ria|sistema\s+\w+)\b/i.test(
       prompt
     );
+  const cleanTopic = extractCleanVisualTopic(prompt);
 
-  // 0) Valida e eleva qualquer show_svg / show_explanation com SVG pobre (<18 elementos ou sem <defs>)
+  // 0) Valida e eleva qualquer show_svg / show_explanation com SVG pobre ou genérico
   list = list.map((act) => {
     if (act.type === 'show_svg') {
       const ctx = `${prompt} ${act.title || ''}`;
@@ -1195,7 +1612,7 @@ export function maybeExtractVisualActions(
       const complexSvg = isSvgComplexEnough(act.svgCode)
         ? act.svgCode!
         : resolveComplexSvgForDiagram(
-            { kind: inferred, title: act.title || prompt.slice(0, 64), svgMarkup: act.svgCode, nodes: [] },
+            { kind: inferred, title: act.title || cleanTopic.slice(0, 64), svgMarkup: act.svgCode, nodes: [] },
             ctx
           );
       if (asksConceptualExplanation) {
@@ -1204,15 +1621,18 @@ export function maybeExtractVisualActions(
           {
             ...act,
             type: 'show_explanation',
-            visualSvg: complexSvg,
+            visualSvg: complexSvg || undefined,
           },
           reply
         );
       }
+      const needsResearch = !complexSvg;
       return {
         ...act,
-        title: act.title || 'Esquema Técnico Vetorial',
+        title: act.title || cleanTopic || 'Esquema Técnico Vetorial',
         svgCode: complexSvg,
+        needsResearch,
+        researchTopic: needsResearch ? extractCleanVisualTopic(prompt, act.title) : undefined,
       };
     }
 
@@ -1222,7 +1642,7 @@ export function maybeExtractVisualActions(
 
     if (act.type === 'show_3d' && engSubject && act.shape === 'cylinder') {
       const complexSvg = resolveComplexSvgForDiagram(
-        { kind: engSubject, title: act.title || prompt.slice(0, 64), nodes: [] },
+        { kind: engSubject, title: act.title || cleanTopic.slice(0, 64), nodes: [] },
         prompt
       );
       return enrichScientificExplanation(
@@ -1231,7 +1651,7 @@ export function maybeExtractVisualActions(
           type: 'show_explanation',
           title: act.title || 'Esquema Técnico em Corte Longitudinal',
           summary: act.simpleExplanation || act.description,
-          visualSvg: complexSvg,
+          visualSvg: complexSvg || undefined,
           formula: act.formulas?.[0],
           studyTip: act.studyTip,
         },
@@ -1268,9 +1688,9 @@ export function maybeExtractVisualActions(
     return list;
   }
 
-  // 3) Se houver <svg> no texto sem show_svg, extrai e garante complexidade mínima
+  // 3) Se houver <svg> no texto sem show_svg, extrai e garante complexidade mínima (zero template genérico)
   const hasSvgAction = list.some(
-    (a) => (a.type === 'show_svg' && a.svgCode) || (a.type === 'show_explanation' && a.visualSvg)
+    (a) => (a.type === 'show_svg' && Boolean(a.svgCode)) || (a.type === 'show_explanation' && Boolean(a.visualSvg))
   );
   if (!hasSvgAction) {
     const svgMatch = reply.match(/<svg\b[\s\S]*?<\/svg>/i);
@@ -1280,7 +1700,7 @@ export function maybeExtractVisualActions(
       const complexSvg = isSvgComplexEnough(svgMatch[0])
         ? svgMatch[0]
         : resolveComplexSvgForDiagram(
-            { kind: inferred, title: prompt.slice(0, 60), svgMarkup: svgMatch[0], nodes: [] },
+            { kind: inferred, title: cleanTopic.slice(0, 60), svgMarkup: svgMatch[0], nodes: [] },
             ctx
           );
       if (asksConceptualExplanation) {
@@ -1289,37 +1709,40 @@ export function maybeExtractVisualActions(
             prompt,
             {
               type: 'show_explanation',
-              title: prompt.slice(0, 64),
-              visualSvg: complexSvg,
+              title: cleanTopic.slice(0, 64),
+              visualSvg: complexSvg || undefined,
             },
             reply
           )
         );
       } else {
+        const needsResearch = !complexSvg;
         list.push({
           type: 'show_svg',
-          title: prompt.slice(0, 60) || 'Ilustração Vetorial',
+          title: cleanTopic.slice(0, 60) || 'Ilustração Vetorial',
           svgCode: complexSvg,
+          needsResearch,
+          researchTopic: needsResearch ? cleanTopic : undefined,
         });
       }
       return list;
     }
   }
 
-  // 4) Se pediu explicação/desenho de componente técnico/físico e ainda não há figura/explicação estruturada,
-  //    injeta show_explanation completa (5 partes) ou show_svg detalhada
+  // 4) Se pediu explicação/desenho de componente técnico/físico/científico e ainda não há figura real válida,
+  //    injeta show_explanation completa (5 partes) ou show_svg com pesquisa online automática se necessário
   const hasExplanationOrMath = list.some(
     (a) => a.type === 'show_explanation' || a.type === 'show_math' || a.type === 'show_3d'
   );
   const stillMissingVisual = !list.some(
     (a) =>
       (a.type === 'show_svg' && isSvgComplexEnough(a.svgCode)) ||
-      (a.type === 'show_explanation' && isSvgComplexEnough(a.visualSvg))
+      (a.type === 'show_explanation' && (isSvgComplexEnough(a.visualSvg) || a.needsResearch))
   );
-  if ((engSubject || asksConceptualExplanation) && !hasExplanationOrMath && stillMissingVisual) {
+  if ((engSubject || asksConceptualExplanation || (asksToDrawOrShow && !hasKnownBuiltInDiagram(prompt))) && !hasExplanationOrMath && stillMissingVisual) {
     const inferred = engSubject || inferDetailedDiagramSubject(prompt);
     const complexSvg = resolveComplexSvgForDiagram(
-      { kind: inferred, title: prompt.slice(0, 64), nodes: [] },
+      { kind: inferred, title: cleanTopic.slice(0, 64), nodes: [] },
       prompt
     );
     if (asksConceptualExplanation) {
@@ -1328,18 +1751,21 @@ export function maybeExtractVisualActions(
           prompt,
           {
             type: 'show_explanation',
-            title: prompt.slice(0, 64),
-            visualSvg: complexSvg,
+            title: cleanTopic.slice(0, 64),
+            visualSvg: complexSvg || undefined,
           },
           reply
         )
       );
     } else if (asksToDrawOrShow) {
+      const needsResearch = !complexSvg;
       list.push({
         type: 'show_svg',
-        title: prompt.slice(0, 64) || 'Esquema Técnico Detalhado',
+        title: cleanTopic.slice(0, 64) || 'Esquema Técnico Detalhado',
         description: reply ? reply.slice(0, 240) : undefined,
         svgCode: complexSvg,
+        needsResearch,
+        researchTopic: needsResearch ? cleanTopic : undefined,
       });
     }
   }

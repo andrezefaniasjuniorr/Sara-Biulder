@@ -20,11 +20,13 @@ import {
   isRetryableModelError,
   prepareJarvisContextNode,
   runBuilderGenerate,
+  runDiagramResearchNode,
   runFinalTestAudit,
   runJarvisAssistant,
   runMissionPlan,
   runSaraConversation,
   searchYouTubeTrackNode,
+  shouldEnableGoogleSearchForPrompt,
   streamSaraConversation,
   withTimeout,
 } from './api/_saraCore.js';
@@ -282,6 +284,7 @@ async function startServer() {
       let streamed = false;
       let lastError: any = null;
 
+      const useGoogleSearch = shouldEnableGoogleSearchForPrompt(req.body?.prompt);
       const chain = preparedBody?.documentAttachment ? MODEL_PRIORITY_CHAIN : FAST_VOICE_MODEL_CHAIN;
       for (const model of chain) {
         const streamStart = Date.now();
@@ -293,6 +296,7 @@ async function startServer() {
               contents,
               config: {
                 systemInstruction: getSaraJarvisStreamPrompt(req.body?.userIdentity) || SARA_JARVIS_STREAM_PROTOCOL,
+                ...(useGoogleSearch ? { tools: [{ googleSearch: {} }] } : {}),
                 ...(model.startsWith('gemini-4')
                   ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
                   : model.startsWith('gemini-3.1')
@@ -395,6 +399,21 @@ async function startServer() {
   app.post('/api/sara', handleSaraChat);
   app.post('/api/jarvis', handleJarvisRequest);
   app.post('/api/jarvis-stream', handleJarvisStream);
+
+  app.post('/api/diagram-research', async (req, res) => {
+    try {
+      const headerKey = req.headers['x-gemini-api-key'];
+      const customKey = typeof headerKey === 'string' ? headerKey : undefined;
+      const ai = getGeminiClient(customKey);
+      const result = await runDiagramResearchNode(ai, req.body);
+      return res.json(result);
+    } catch (err: any) {
+      console.error('Erro /api/diagram-research:', err);
+      return res.status(err?.status === 503 ? 503 : 500).json({
+        error: formatFriendlyAiError(err, Boolean(req.body?.userIdentity?.isOwner)),
+      });
+    }
+  });
 
   // Endpoints de Mapa Aberto Gratuito do Núcleo SARA (foco Moçambique, zero chaves, zero verificação)
   app.post('/api/maps/reverse-geocode', async (req, res) => {

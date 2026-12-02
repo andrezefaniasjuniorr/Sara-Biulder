@@ -214,12 +214,14 @@ import {
   inferDetailedDiagramSubject,
   isSvgComplexEnough,
   resolveComplexSvgForDiagram,
+  svgMarkupToPngDataUrlAsync,
 } from '../../services/technicalSvgEngine';
 import { GeneratedDocumentCard } from '../GeneratedDocumentCard';
 import { parseDocumentRequest } from '../../utils/documentIntent';
 import { planAdaptiveDocument } from '../../services/documentPlannerService';
 import { generateDocumentBinaryArtifact } from '../../services/documentExporter';
 import { saveGeneratedDocumentToStorage } from '../../services/documentStorageService';
+import { researchRealDiagramOnline } from '../../services/diagramResearchService';
 
 interface JarvisWorkspaceProps {
   session: SaraSession;
@@ -400,6 +402,7 @@ function extractChatVisualFigure(
   promptHint: string
 ): {
   svgMarkup: string;
+  imageDataUrl?: string;
   title: string;
   subtitle?: string;
   description?: string;
@@ -415,38 +418,46 @@ function extractChatVisualFigure(
           : resolveComplexSvgForDiagram(
               {
                 kind: inferDetailedDiagramSubject(ctxText),
-                title: act.title || 'Esquema Técnico SARA',
+                title: act.title || 'Esquema Técnico',
                 caption: act.notes || act.description,
                 nodes: [],
               },
               ctxText
             );
-      return {
-        svgMarkup: finalSvg,
-        title: act.title || 'Figura Técnica SARA',
-        subtitle: act.notes,
-        description: act.description,
-      };
+      if (finalSvg || act.visualImageDataUrl) {
+        return {
+          svgMarkup: finalSvg || '',
+          imageDataUrl: act.visualImageDataUrl,
+          title: act.title || 'Figura Técnica',
+          subtitle: act.notes,
+          description: act.description,
+        };
+      }
     }
-    if (act.type === 'show_explanation' && act.visualSvg) {
+    if (act.type === 'show_explanation' && (act.visualSvg || act.visualImageDataUrl)) {
       const ctxText = `${promptHint} ${act.title || ''} ${act.summary || act.description || ''}`;
-      const finalExpSvg = isSvgComplexEnough(act.visualSvg)
-        ? act.visualSvg
-        : resolveComplexSvgForDiagram(
-            {
-              kind: inferDetailedDiagramSubject(ctxText),
-              title: act.title || 'Explicação Visual',
-              caption: act.summary || act.description,
-              nodes: [],
-            },
-            ctxText
-          );
-      return {
-        svgMarkup: finalExpSvg,
-        title: act.title || 'Explicação Visual',
-        subtitle: act.summary || act.description,
-        description: act.summary || act.description,
-      };
+      const finalExpSvg = act.visualSvg
+        ? isSvgComplexEnough(act.visualSvg)
+          ? act.visualSvg
+          : resolveComplexSvgForDiagram(
+              {
+                kind: inferDetailedDiagramSubject(ctxText),
+                title: act.title || 'Explicação Visual',
+                caption: act.summary || act.description,
+                nodes: [],
+              },
+              ctxText
+            )
+        : '';
+      if (finalExpSvg || act.visualImageDataUrl) {
+        return {
+          svgMarkup: finalExpSvg || '',
+          imageDataUrl: act.visualImageDataUrl,
+          title: act.title || 'Explicação Visual',
+          subtitle: act.summary || act.description,
+          description: act.summary || act.description,
+        };
+      }
     }
     if (act.type === 'show_math' && act.svgCode) {
       const ctxText = `${promptHint} ${act.title || ''} ${act.problem || ''}`;
@@ -461,12 +472,14 @@ function extractChatVisualFigure(
             },
             ctxText
           );
-      return {
-        svgMarkup: finalMathSvg,
-        title: act.title || 'Diagrama de Apoio',
-        subtitle: act.problem,
-        description: act.notes || act.finalAnswer,
-      };
+      if (finalMathSvg) {
+        return {
+          svgMarkup: finalMathSvg,
+          title: act.title || 'Diagrama de Apoio',
+          subtitle: act.problem,
+          description: act.notes || act.finalAnswer,
+        };
+      }
     }
   }
   return null;
@@ -477,11 +490,11 @@ function extractRichExplanationPreview(actions: JarvisActionPayload[] | undefine
   const exp = actions.find((a) => a.type === 'show_explanation');
   if (!exp) return null;
   const columns = Array.isArray(exp.sections)
-    ? exp.sections.filter((s) => s && (s.heading || s.body)).slice(0, 3)
+    ? exp.sections.filter((s) => s && (s.heading || s.body)).slice(0, 5)
     : [];
   const solvedExample = exp.exampleBody
     ? {
-        title: exp.exampleTitle || 'Exemplo Numérico Resolvido',
+        title: exp.exampleTitle || 'Exemplo Numérico Resolvido Passo a Passo',
         body: exp.exampleBody,
       }
     : undefined;
@@ -489,11 +502,14 @@ function extractRichExplanationPreview(actions: JarvisActionPayload[] | undefine
     summary: exp.summary || exp.description || undefined,
     columns: columns.length > 0 ? columns : undefined,
     formula: exp.formula || undefined,
+    simplifiedFormula: exp.simplifiedFormula || undefined,
+    simplifiedFormulaNote: exp.simplifiedFormulaNote || undefined,
     formulaLegend:
       Array.isArray(exp.formulaLegend) && exp.formulaLegend.length > 0
         ? exp.formulaLegend
         : undefined,
     solvedExample,
+    everydayExample: exp.everydayExample || undefined,
     quickQuestion: exp.quickQuestion || undefined,
   };
 }
@@ -3055,11 +3071,16 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               subtitle: act.subtitle,
               summary: act.summary || act.description || '',
               visualSvg: act.visualSvg,
+              visualImageDataUrl: act.visualImageDataUrl,
+              needsResearch: act.needsResearch,
               formula: act.formula,
+              simplifiedFormula: act.simplifiedFormula,
+              simplifiedFormulaNote: act.simplifiedFormulaNote,
               formulaLegend: Array.isArray(act.formulaLegend) ? act.formulaLegend : undefined,
               sections: Array.isArray(act.sections) ? act.sections : [],
               exampleTitle: act.exampleTitle,
               exampleBody: act.exampleBody,
+              everydayExample: act.everydayExample,
               studyTip: act.studyTip,
               quickQuestion: act.quickQuestion,
             });
@@ -3846,16 +3867,25 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         },
       ];
 
+      const saraEntryId = `sara_j_${Date.now()}`;
+      const pendingResearchAction = !extractedFigure
+        ? res.actions?.find(
+            (a) => a.needsResearch && (a.type === 'show_explanation' || a.type === 'show_svg')
+          )
+        : undefined;
+
       setConversation((prev) => [
         ...prev,
         {
-          id: `sara_j_${Date.now()}`,
+          id: saraEntryId,
           sender: 'sara',
           text: chatEntryText,
           timestamp: saraTime,
+          isResearchingFigure: Boolean(pendingResearchAction),
           ...(extractedFigure
             ? {
-                figureSvg: extractedFigure.svgMarkup,
+                figureSvg: extractedFigure.svgMarkup || undefined,
+                figureImageDataUrl: extractedFigure.imageDataUrl,
                 figureTitle: extractedFigure.title,
                 figureSubtitle: extractedFigure.subtitle,
                 figureDescription: extractedFigure.description || cleanFinalReply,
@@ -3866,8 +3896,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                 previewSummary: richPreview.summary,
                 previewColumns: richPreview.columns,
                 previewFormula: richPreview.formula,
+                previewSimplifiedFormula: richPreview.simplifiedFormula,
+                previewSimplifiedFormulaNote: richPreview.simplifiedFormulaNote,
                 previewFormulaLegend: richPreview.formulaLegend,
                 previewSolvedExample: richPreview.solvedExample,
+                previewEverydayExample: richPreview.everydayExample,
                 previewQuickQuestion: richPreview.quickQuestion,
               }
             : {}),
@@ -3881,6 +3914,104 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         speechSession?.abort();
       }
       await applyJarvisActions(res.actions, docToSend);
+
+      if (pendingResearchAction) {
+        void (async () => {
+          const researched = await researchRealDiagramOnline({
+            topic: pendingResearchAction.researchTopic || pendingResearchAction.title || userLabel,
+            prompt: userLabel,
+            userIdentity,
+          });
+          setConversation((prev) =>
+            prev.map((item) =>
+              item.id !== saraEntryId
+                ? item
+                : {
+                    ...item,
+                    isResearchingFigure: false,
+                    ...(researched?.svgCode || researched?.imageDataUrl
+                      ? {
+                          figureSvg: researched?.svgCode || item.figureSvg,
+                          figureImageDataUrl: researched?.imageDataUrl || item.figureImageDataUrl,
+                          figureTitle: researched?.title || item.figureTitle || pendingResearchAction.title,
+                          figureSubtitle: researched?.summary || item.figureSubtitle,
+                          figureDescription: researched?.summary || item.figureDescription || item.text,
+                        }
+                      : {}),
+                    ...(researched?.summary && !item.previewSummary
+                      ? { previewSummary: researched.summary }
+                      : {}),
+                    ...(researched?.sections && researched.sections.length >= 3
+                      ? { previewColumns: researched.sections }
+                      : researched?.sections?.length && (!item.previewColumns || item.previewColumns.length < 3)
+                      ? { previewColumns: researched.sections }
+                      : {}),
+                    ...(researched?.formula ? { previewFormula: researched.formula } : {}),
+                    ...(researched?.simplifiedFormula
+                      ? { previewSimplifiedFormula: researched.simplifiedFormula }
+                      : {}),
+                    ...(researched?.simplifiedFormulaNote
+                      ? { previewSimplifiedFormulaNote: researched.simplifiedFormulaNote }
+                      : {}),
+                    ...(researched?.formulaLegend?.length
+                      ? { previewFormulaLegend: researched.formulaLegend }
+                      : {}),
+                    ...(researched?.exampleBody
+                      ? {
+                          previewSolvedExample: {
+                            title: researched.exampleTitle || 'Exemplo Numérico Resolvido Passo a Passo',
+                            body: researched.exampleBody,
+                          },
+                        }
+                      : {}),
+                    ...(researched?.everydayExample
+                      ? { previewEverydayExample: researched.everydayExample }
+                      : {}),
+                    ...(researched?.quickQuestion
+                      ? { previewQuickQuestion: researched.quickQuestion }
+                      : {}),
+                  }
+            )
+          );
+          setStageContent((prev) => {
+            if (!prev) return prev;
+            if (prev.kind === 'explanation' && prev.needsResearch) {
+              return {
+                ...prev,
+                needsResearch: false,
+                title: researched?.title || prev.title,
+                summary: researched?.summary || prev.summary,
+                visualSvg: researched?.svgCode || prev.visualSvg,
+                visualImageDataUrl: researched?.imageDataUrl || prev.visualImageDataUrl,
+                sections:
+                  researched?.sections && researched.sections.length >= 3
+                    ? researched.sections
+                    : prev.sections,
+                formula: researched?.formula || prev.formula,
+                simplifiedFormula: researched?.simplifiedFormula || prev.simplifiedFormula,
+                simplifiedFormulaNote:
+                  researched?.simplifiedFormulaNote || prev.simplifiedFormulaNote,
+                formulaLegend: researched?.formulaLegend?.length
+                  ? researched.formulaLegend
+                  : prev.formulaLegend,
+                exampleTitle: researched?.exampleTitle || prev.exampleTitle,
+                exampleBody: researched?.exampleBody || prev.exampleBody,
+                everydayExample: researched?.everydayExample || prev.everydayExample,
+                quickQuestion: researched?.quickQuestion || prev.quickQuestion,
+              };
+            }
+            if (prev.kind === 'svg' && prev.needsResearch) {
+              return {
+                ...prev,
+                needsResearch: false,
+                svgCode: researched?.svgCode || prev.svgCode,
+                visualImageDataUrl: researched?.imageDataUrl || prev.visualImageDataUrl,
+              };
+            }
+            return prev;
+          });
+        })();
+      }
 
       if (!startedLongReading) {
         const fallbackText =
@@ -6585,7 +6716,15 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                           ? sanitizeAssistantPlainText(entry.previewSummary || entry.text)
                           : entry.text}
                       </div>
-                      {entry.sender === 'sara' && entry.figureSvg && (
+                      {entry.sender === 'sara' && entry.isResearchingFigure && !entry.figureSvg && !entry.figureImageDataUrl && (
+                        <div className="mt-2.5 p-3 rounded-xl bg-[#071429] border border-cyan-400/40 flex items-center gap-2.5 text-[11px] text-cyan-200">
+                          <Sparkles className="w-4 h-4 text-cyan-300 animate-spin shrink-0" />
+                          <span>
+                            A preparar a figura ilustrativa deste tema...
+                          </span>
+                        </div>
+                      )}
+                      {entry.sender === 'sara' && (entry.figureSvg || entry.figureImageDataUrl) && (
                         <div className="mt-2.5 rounded-xl bg-[#040914] border border-cyan-400/40 overflow-hidden shadow-[0_0_20px_rgba(0,229,255,0.12)]">
                           {entry.figureTitle && (
                             <div className="px-2.5 py-1.5 bg-[#071226] border-b border-cyan-500/25 flex items-center justify-between gap-2">
@@ -6604,20 +6743,49 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                                 id: entry.id,
                                 title: entry.figureTitle || 'Figura Técnica',
                                 subtitle: entry.figureSubtitle,
-                                svgMarkup: entry.figureSvg!,
+                                svgMarkup: entry.figureSvg,
+                                imageDataUrl: entry.figureImageDataUrl,
                                 description: entry.figureDescription || entry.text,
                               })
                             }
                             className="w-full aspect-[16/9] min-h-[175px] p-2 bg-[#FFFFFF] flex items-center justify-center cursor-pointer hover:brightness-[0.98] transition"
                             title="Clica na figura para ampliar em tela cheia"
                           >
-                            <div
-                              className="w-full h-full flex items-center justify-center"
-                              dangerouslySetInnerHTML={{
-                                __html: normalizeChatInlineSvg(entry.figureSvg),
-                              }}
-                            />
+                            {entry.figureSvg ? (
+                              <div
+                                className="w-full h-full flex items-center justify-center"
+                                dangerouslySetInnerHTML={{
+                                  __html: normalizeChatInlineSvg(entry.figureSvg),
+                                }}
+                              />
+                            ) : (
+                              <img
+                                src={entry.figureImageDataUrl}
+                                alt={entry.figureTitle || 'Figura do tema'}
+                                className="max-w-full max-h-full object-contain"
+                              />
+                            )}
                           </button>
+                          <div className="px-2.5 py-1.5 bg-[#071124] border-t border-cyan-500/20 flex items-center justify-end">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                let pngUrl: string | null = null;
+                                if (entry.figureSvg) {
+                                  pngUrl = await svgMarkupToPngDataUrlAsync(entry.figureSvg, 1440, 810);
+                                } else if (entry.figureImageDataUrl) {
+                                  pngUrl = entry.figureImageDataUrl;
+                                }
+                                if (pngUrl) {
+                                  downloadImageDataUrl(pngUrl, entry.figureTitle || 'figura-estudo');
+                                  onNotify('Imagem descarregada.');
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-cyan-500/15 border border-cyan-400/45 text-[11px] font-bold text-cyan-100 hover:bg-cyan-500/25 transition flex items-center gap-1 cursor-pointer"
+                            >
+                              <span>⬇️ Baixar imagem</span>
+                            </button>
+                          </div>
                         </div>
                       )}
                       {entry.sender === 'sara' &&
@@ -6631,35 +6799,73 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                             {entry.previewColumns.map((col, cIdx) => (
                               <div
                                 key={cIdx}
-                                className="p-2.5 rounded-xl bg-[#08152C] border border-cyan-500/25 space-y-1"
+                                className="p-2.5 rounded-xl bg-[#08152C] border border-cyan-500/25 flex flex-col justify-between gap-1.5"
                               >
-                                <div className="text-[11px] font-bold text-cyan-300">
-                                  {col.heading}
+                                <div className="space-y-1">
+                                  <div className="text-[11px] font-bold text-cyan-300">
+                                    {col.heading}
+                                  </div>
+                                  <div className="text-[11px] text-slate-200 leading-relaxed">
+                                    {sanitizeAssistantPlainText(col.body)}
+                                  </div>
                                 </div>
-                                <div className="text-[11px] text-slate-200 leading-relaxed">
-                                  {sanitizeAssistantPlainText(col.body)}
-                                </div>
+                                {col.practicalExample && (
+                                  <div className="pt-1 border-t border-cyan-500/20 text-[10px] text-emerald-200/95 leading-relaxed">
+                                    <span className="font-bold text-emerald-300">Exemplo prático: </span>
+                                    {sanitizeAssistantPlainText(col.practicalExample)}
+                                  </div>
+                                )}
                               </div>
                             ))}
                           </div>
                         )}
                       {entry.sender === 'sara' &&
-                        (entry.previewFormula || entry.previewSolvedExample) && (
+                        (entry.previewFormula ||
+                          entry.previewSimplifiedFormula ||
+                          entry.previewSolvedExample ||
+                          entry.previewEverydayExample) && (
                           <div className="mt-2.5 space-y-2">
-                            {entry.previewFormula && (
+                            {(entry.previewFormula || entry.previewSimplifiedFormula) && (
                               <div className="p-2.5 rounded-xl bg-[#071124] border border-cyan-400/35 space-y-1.5">
-                                <div className="text-[10px] font-mono uppercase tracking-wider text-cyan-300 font-bold">
-                                  Fórmula
+                                <div className="flex flex-wrap items-center justify-between gap-1">
+                                  <span className="text-[10px] font-mono uppercase tracking-wider text-cyan-300 font-bold">
+                                    Fórmulas e Legenda
+                                  </span>
+                                  {entry.previewSimplifiedFormulaNote && (
+                                    <span className="text-[10px] text-cyan-200/80">
+                                      {entry.previewSimplifiedFormulaNote}
+                                    </span>
+                                  )}
                                 </div>
-                                <div
-                                  className="overflow-x-auto text-cyan-100 py-0.5 [&_.katex-display]:my-0.5"
-                                  dangerouslySetInnerHTML={{
-                                    __html: renderMathLatexToHtml(entry.previewFormula, true),
-                                  }}
-                                />
+                                {entry.previewFormula && (
+                                  <div className="space-y-0.5">
+                                    <div className="text-[9px] font-mono uppercase text-cyan-300">
+                                      Fórmula Completa
+                                    </div>
+                                    <div
+                                      className="overflow-x-auto text-cyan-100 py-0.5 [&_.katex-display]:my-0.5"
+                                      dangerouslySetInnerHTML={{
+                                        __html: renderMathLatexToHtml(entry.previewFormula, true),
+                                      }}
+                                    />
+                                  </div>
+                                )}
+                                {entry.previewSimplifiedFormula && (
+                                  <div className="space-y-0.5 pt-1 border-t border-cyan-500/20">
+                                    <div className="text-[9px] font-mono uppercase text-emerald-300">
+                                      Fórmula Simplificada
+                                    </div>
+                                    <div
+                                      className="overflow-x-auto text-emerald-100 py-0.5 [&_.katex-display]:my-0.5"
+                                      dangerouslySetInnerHTML={{
+                                        __html: renderMathLatexToHtml(entry.previewSimplifiedFormula, true),
+                                      }}
+                                    />
+                                  </div>
+                                )}
                                 {entry.previewFormulaLegend &&
                                   entry.previewFormulaLegend.length > 0 && (
-                                    <ul className="space-y-0.5 text-[11px] text-slate-300 pt-0.5">
+                                    <ul className="space-y-0.5 text-[11px] text-slate-300 pt-1 border-t border-cyan-500/20">
                                       {entry.previewFormulaLegend.map((leg, lIdx) => (
                                         <li key={lIdx} className="flex items-start gap-1">
                                           <span className="text-cyan-400 font-bold">•</span>
@@ -6677,6 +6883,16 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                                 </div>
                                 <div className="text-[11px] text-emerald-100 whitespace-pre-wrap leading-relaxed">
                                   {entry.previewSolvedExample.body}
+                                </div>
+                              </div>
+                            )}
+                            {entry.previewEverydayExample && (
+                              <div className="p-2.5 rounded-xl bg-[#07182B] border border-sky-400/35 space-y-1">
+                                <div className="text-[10px] font-mono uppercase tracking-wider text-sky-300 font-bold">
+                                  Exemplo Simplificado do Dia a Dia
+                                </div>
+                                <div className="text-[11px] text-sky-100 leading-relaxed">
+                                  {entry.previewEverydayExample}
                                 </div>
                               </div>
                             )}

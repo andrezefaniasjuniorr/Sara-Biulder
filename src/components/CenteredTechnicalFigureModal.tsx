@@ -6,7 +6,8 @@ export interface CenteredTechnicalFigureData {
   id?: string;
   title: string;
   subtitle?: string;
-  svgMarkup: string;
+  svgMarkup?: string;
+  imageDataUrl?: string;
   description?: string;
   legend?: string[];
 }
@@ -49,7 +50,7 @@ export const CenteredTechnicalFigureModal: React.FC<CenteredTechnicalFigureModal
 
   useEffect(() => {
     setZoom(1);
-  }, [figure?.id, figure?.title, figure?.svgMarkup]);
+  }, [figure?.id, figure?.title, figure?.svgMarkup, figure?.imageDataUrl]);
 
   useEffect(() => {
     if (!figure) return;
@@ -70,20 +71,21 @@ export const CenteredTechnicalFigureModal: React.FC<CenteredTechnicalFigureModal
   }, [figure, onClose]);
 
   const normalizedSvg = useMemo(
-    () => (figure ? normalizeResponsiveSvgForModal(figure.svgMarkup) : ''),
+    () => (figure?.svgMarkup ? normalizeResponsiveSvgForModal(figure.svgMarkup) : ''),
     [figure]
   );
 
-  if (!figure || !normalizedSvg) return null;
+  if (!figure || (!normalizedSvg && !figure.imageDataUrl)) return null;
 
   const zoomPct = Math.round(zoom * 100);
 
   const handleDownloadSvg = () => {
+    if (!figure.svgMarkup) return;
     const blob = new Blob([figure.svgMarkup], { type: 'image/svg+xml;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${(figure.title || 'figura-tecnica-sara')
+    a.download = `${(figure.title || 'figura-tecnica')
       .toLowerCase()
       .replace(/[^a-z0-9]+/gi, '-')
       .replace(/^-|-$/g, '')}.svg`;
@@ -97,21 +99,26 @@ export const CenteredTechnicalFigureModal: React.FC<CenteredTechnicalFigureModal
   const handleExportPng = async () => {
     setIsExportingPng(true);
     try {
-      const pngUrl = await svgMarkupToPngDataUrlAsync(figure.svgMarkup, 1600, 905);
+      let pngUrl: string | null = null;
+      if (figure.svgMarkup) {
+        pngUrl = await svgMarkupToPngDataUrlAsync(figure.svgMarkup, 1600, 905);
+      } else if (figure.imageDataUrl) {
+        pngUrl = figure.imageDataUrl;
+      }
       if (!pngUrl) {
         onNotify?.('Não foi possível converter para PNG.');
         return;
       }
       const a = document.createElement('a');
       a.href = pngUrl;
-      a.download = `${(figure.title || 'figura-tecnica-sara')
+      a.download = `${(figure.title || 'figura-tecnica')
         .toLowerCase()
         .replace(/[^a-z0-9]+/gi, '-')
         .replace(/^-|-$/g, '')}.png`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      onNotify?.('Figura PNG exportada em alta definição.');
+      onNotify?.('Imagem descarregada em alta definição.');
     } finally {
       setIsExportingPng(false);
     }
@@ -174,14 +181,16 @@ export const CenteredTechnicalFigureModal: React.FC<CenteredTechnicalFigureModal
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={handleDownloadSvg}
-              className="min-h-[40px] px-3.5 rounded-xl bg-[#0A162C] border border-cyan-500/40 text-xs sm:text-sm font-semibold text-cyan-100 hover:bg-cyan-500/20 transition flex items-center gap-1.5 cursor-pointer"
-            >
-              <Download className="w-4 h-4" />
-              <span>SVG</span>
-            </button>
+            {figure.svgMarkup && (
+              <button
+                type="button"
+                onClick={handleDownloadSvg}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#0A162C] border border-cyan-500/40 text-xs sm:text-sm font-semibold text-cyan-100 hover:bg-cyan-500/20 transition flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>SVG</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -190,7 +199,7 @@ export const CenteredTechnicalFigureModal: React.FC<CenteredTechnicalFigureModal
               className="min-h-[40px] px-3.5 rounded-xl bg-[#0A162C] border border-cyan-500/40 text-xs sm:text-sm font-semibold text-cyan-100 hover:bg-cyan-500/20 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <Camera className="w-4 h-4" />
-              <span>{isExportingPng ? 'A exportar...' : 'PNG'}</span>
+              <span>{isExportingPng ? 'A exportar...' : 'Baixar imagem'}</span>
             </button>
 
             <button
@@ -211,20 +220,33 @@ export const CenteredTechnicalFigureModal: React.FC<CenteredTechnicalFigureModal
             zoom > 1 ? 'overflow-auto' : 'overflow-hidden'
           }`}
         >
-          <div
-            className="w-full h-full flex items-center justify-center transition-transform duration-200 origin-center"
-            style={
-              zoom === 1
-                ? { width: '100%', height: '100%' }
-                : {
-                    width: `${zoomPct}%`,
-                    height: `${zoomPct}%`,
-                    minWidth: `${zoomPct}%`,
-                    minHeight: `${zoomPct}%`,
-                  }
-            }
-            dangerouslySetInnerHTML={{ __html: normalizedSvg }}
-          />
+          {normalizedSvg ? (
+            <div
+              className="w-full h-full flex items-center justify-center transition-transform duration-200 origin-center"
+              style={
+                zoom === 1
+                  ? { width: '100%', height: '100%' }
+                  : {
+                      width: `${zoomPct}%`,
+                      height: `${zoomPct}%`,
+                      minWidth: `${zoomPct}%`,
+                      minHeight: `${zoomPct}%`,
+                    }
+              }
+              dangerouslySetInnerHTML={{ __html: normalizedSvg }}
+            />
+          ) : (
+            <div
+              className="w-full h-full flex items-center justify-center transition-transform duration-200 origin-center"
+              style={{ transform: `scale(${zoom})` }}
+            >
+              <img
+                src={figure.imageDataUrl}
+                alt={figure.title}
+                className="max-w-full max-h-full object-contain rounded-lg bg-white p-2"
+              />
+            </div>
+          )}
         </div>
 
         {/* Legenda grande e legível em baixo */}

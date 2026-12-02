@@ -19,11 +19,13 @@ import type { ParsedDocumentRequest } from '../utils/documentIntent';
 import type { ExtractedSiteContext } from '../utils/siteContentExtractor';
 import { getSavedGeminiKey } from './saraAiService';
 import {
+  hasKnownBuiltInDiagram,
   inferDetailedDiagramSubject,
   isSvgComplexEnough,
   resolveComplexSvgForDiagram,
   sanitizeSvgNoSara,
 } from './technicalSvgEngine';
+import { researchRealDiagramOnline } from './diagramResearchService';
 
 export function sanitizeNoSaraText(raw: string | undefined | null): string {
   const s = String(raw || '');
@@ -327,6 +329,11 @@ function createDomainDiagramBlock(
     electrostatics: 'Eletrostática — Bastão Eletrizado, Polarização e Lei de Coulomb',
     electrodynamics: 'Eletrodinâmica — Circuito Fechado e Fluxo Ordenado de Eletrões',
     electrostatics_vs_electrodynamics: 'Eletrostática vs Eletrodinâmica — Repouso vs Movimento de Cargas',
+    oersted: 'Experiência de Oersted — Fio Condutor e Desvio da Bússola',
+    faraday_induction: 'Lei de Faraday — Íman, Bobina e Galvanómetro em Indução',
+    photosynthesis: 'Fotossíntese — Sol, Cloroplasto, CO₂, H₂O, Glicose e O₂',
+    water_cycle: 'Ciclo da Água — Evaporação, Condensação, Chuva e Infiltração',
+    joule_effect: 'Efeito Joule — Aquecimento por Corrente e Resistência (Q = R·I²·t)',
     coil: 'Bobina Eletromagnética com Núcleo Laminado e Espiras de Cobre',
     magnet: 'Íman Permanente e Distribuição das Linhas de Campo Magnético',
     pneumatic_cylinder: 'Cilindro Pneumático de Simples Ação com Válvula Direcional 3/2 Vias',
@@ -341,9 +348,9 @@ function createDomainDiagramBlock(
     relay_contactor: 'Contator Eletromagnético — Bobina A1/A2 e Polos L1–T3',
     pump_valve: 'Bomba Centrífuga, Manómetro e Válvula de Retenção',
     solar_battery: 'Sistema Fotovoltaico com MPPT, Banco de Baterias e Inversor',
-    architecture: `Arquitetura Técnica — ${cleanTopic.slice(0, 32)}`,
-    cycle: `Dinâmica Cíclica — ${cleanTopic.slice(0, 32)}`,
-    flowchart: `Esquema Técnico — ${cleanTopic.slice(0, 32)}`,
+    architecture: `Arquitetura Técnica — ${cleanTopic}`,
+    cycle: `Dinâmica Cíclica — ${cleanTopic}`,
+    flowchart: `Esquema Técnico — ${cleanTopic}`,
   };
   const nodesByKind: Record<DocumentDiagramKind, Array<{ badge: string; title: string; detail: string }>> = {
     electrostatics: [
@@ -363,6 +370,32 @@ function createDomainDiagramBlock(
       { badge: 'IND', title: 'Campo Estático', detail: 'Atração de papel polarizado e Lei de Coulomb' },
       { badge: 'DIN', title: 'Cargas em Movimento', detail: 'Eletrodinâmica: deriva contínua de eletrões livres' },
       { badge: 'CIR', title: 'Circuito Fechado', detail: 'Fonte, condutor e carga sob Lei de Ohm (U = R·I)' },
+    ],
+    oersted: [
+      { badge: 'U', title: 'Pilha e Interruptor', detail: 'Alimenta o fio retilíneo com corrente contínua I' },
+      { badge: 'FIO', title: 'Condutor Retilíneo', detail: 'Gera linhas circulares de campo B à sua volta' },
+      { badge: 'I=0', title: 'Bússola Alinhada (Antes)', detail: 'Sem corrente, a agulha aponta para o Norte magnético' },
+      { badge: 'I>0', title: 'Agulha Desviada (Depois)', detail: 'Com corrente, a agulha orienta-se perpendicular ao fio' },
+    ],
+    faraday_induction: [
+      { badge: 'N/S', title: 'Íman Permanente Móvel', detail: 'Varia o fluxo magnético ao entrar ou sair da bobina' },
+      { badge: 'N', title: 'Bobina de Espiras', detail: 'Induz força eletromotriz proporcional a N·ΔΦ/Δt' },
+      { badge: 'G', title: 'Galvanómetro Zero-Centro', detail: 'Regista corrente + ou − só enquanto houver movimento' },
+    ],
+    photosynthesis: [
+      { badge: 'SOL', title: 'Energia Luminosa', detail: 'Captada pela clorofila nos cloroplastos da folha' },
+      { badge: 'CO2', title: 'CO₂ e Água (H₂O)', detail: 'Entram pelos estomas foliares e raízes da planta' },
+      { badge: 'O2', title: 'Glicose e Oxigénio', detail: 'Sintetiza C₆H₁₂O₆ e liberta O₂ para a atmosfera' },
+    ],
+    water_cycle: [
+      { badge: 'EVA', title: 'Evaporação Marinha', detail: 'Calor solar transforma água dos oceanos em vapor' },
+      { badge: 'CND', title: 'Condensação em Nuvens', detail: 'Vapor arrefece em altitude formando gotículas' },
+      { badge: 'CHU', title: 'Precipitação e Escoamento', detail: 'Chuva recarrega rios, solo e aquíferos subterrâneos' },
+    ],
+    joule_effect: [
+      { badge: 'I', title: 'Corrente no Condutor', detail: 'Eletrões colidem com átomos da rede cristalina' },
+      { badge: 'R', title: 'Resistência Térmica', detail: 'Converte energia elétrica em calor (Q = R·I²·t)' },
+      { badge: '°C', title: 'Elevação de Temperatura', detail: 'Aquece o elemento e o meio envolvente' },
     ],
     coil: [
       { badge: '01', title: 'Núcleo Laminado', detail: 'Chapas de aço-silício para reduzir correntes parasitas' },
@@ -447,24 +480,9 @@ function createDomainDiagramBlock(
       { badge: 'BAT', title: 'Banco de Baterias 48V', detail: 'Armazenamento LiFePO4 para autonomia' },
       { badge: 'INV', title: 'Inversor DC/AC 230V', detail: 'Saída sinusoidal pura para cargas finais' },
     ],
-    architecture: [
-      { badge: '01', title: 'Origem da Grandeza', detail: `Fonte principal associada a ${cleanTopic.slice(0, 18)}` },
-      { badge: '02', title: 'Meio de Interação', detail: 'Campo, condutor ou mecanismo ativo' },
-      { badge: '03', title: 'Regulação e Controlo', detail: 'Limitação de segurança e medição' },
-      { badge: '04', title: 'Aplicação Final', detail: 'Conversão útil e comportamento observado' },
-    ],
-    cycle: [
-      { badge: 'F1', title: 'Estado Inicial', detail: `Condição de partida em ${cleanTopic.slice(0, 18)}` },
-      { badge: 'F2', title: 'Transição Ativa', detail: 'Troca de energia ou deslocamento de cargas' },
-      { badge: 'F3', title: 'Estabilização', detail: 'Equilíbrio ou regime permanente' },
-      { badge: 'F4', title: 'Verificação', detail: 'Medição e retorno controlado ao ciclo' },
-    ],
-    flowchart: [
-      { badge: '01', title: 'Condição Inicial', detail: `Parâmetros base de ${cleanTopic.slice(0, 18)}` },
-      { badge: '02', title: 'Mecanismo Físico', detail: 'Interação dominante entre elementos' },
-      { badge: '03', title: 'Proteção & Limites', detail: 'Critérios seguros de funcionamento' },
-      { badge: '04', title: 'Resultado Mensurável', detail: 'Saída observada na prática' },
-    ],
+    architecture: [],
+    cycle: [],
+    flowchart: [],
   };
 
   const spec = {
@@ -1755,11 +1773,101 @@ export async function planAdaptiveDocument(params: {
       createdAt: new Date().toISOString(),
     };
 
-    const audited = auditAndRepairBlueprint(blueprint, request);
+    let audited = auditAndRepairBlueprint(blueprint, request);
+    audited = await hydrateBlueprintDiagramsOnline(audited, request.topic);
     return { blueprint: audited, usedAi: true };
   } catch {
-    const fallback = buildAdaptiveFallbackBlueprint({ request, siteContext, userName });
+    const fallback = await hydrateBlueprintDiagramsOnline(
+      buildAdaptiveFallbackBlueprint({ request, siteContext, userName }),
+      request.topic
+    );
     recordSignature(fallback.structureSignature);
     return { blueprint: fallback, usedAi: false };
   }
+}
+
+async function hydrateBlueprintDiagramsOnline(
+  blueprint: AdaptiveDocumentBlueprint,
+  topicPrompt: string
+): Promise<AdaptiveDocumentBlueprint> {
+  const missingContexts = new Map<string, string>();
+
+  for (const blk of blueprint.blocks || []) {
+    if (blk.type === 'diagram' && blk.diagram && !isSvgComplexEnough(blk.diagram.svgMarkup)) {
+      const ctx = `${blueprint.title} ${blk.title || blk.diagram.title || ''}`.trim();
+      if (!hasKnownBuiltInDiagram(ctx, blk.diagram.title, blk.diagram.kind)) {
+        const key = (blk.diagram.title || blk.title || blueprint.title).trim();
+        if (!missingContexts.has(key)) missingContexts.set(key, ctx);
+      }
+    }
+  }
+  for (const sl of blueprint.slides || []) {
+    if (sl.diagram && !isSvgComplexEnough(sl.diagram.svgMarkup)) {
+      const ctx = `${blueprint.title} ${sl.title || sl.diagram.title || ''}`.trim();
+      if (!hasKnownBuiltInDiagram(ctx, sl.diagram.title, sl.diagram.kind)) {
+        const key = (sl.diagram.title || sl.title || blueprint.title).trim();
+        if (!missingContexts.has(key)) missingContexts.set(key, ctx);
+      }
+    }
+  }
+
+  if (missingContexts.size === 0) {
+    return blueprint;
+  }
+
+  const entries = Array.from(missingContexts.entries()).slice(0, 2);
+  const researchedMap = new Map<string, string>();
+  await Promise.all(
+    entries.map(async ([topicKey, ctx]) => {
+      const res = await Promise.race([
+        researchRealDiagramOnline({ topic: topicKey, prompt: `${topicPrompt} — ${ctx}` }),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 16000)),
+      ]);
+      if (res?.svgCode && isSvgComplexEnough(res.svgCode)) {
+        researchedMap.set(topicKey, res.svgCode);
+      }
+    })
+  );
+
+  if (researchedMap.size === 0) {
+    return blueprint;
+  }
+
+  const nextBlocks = (blueprint.blocks || []).map((blk) => {
+    if (blk.type === 'diagram' && blk.diagram && !isSvgComplexEnough(blk.diagram.svgMarkup)) {
+      const key = (blk.diagram.title || blk.title || blueprint.title).trim();
+      const foundSvg =
+        researchedMap.get(key) ||
+        resolveComplexSvgForDiagram(blk.diagram, `${blueprint.title} ${blk.title || ''}`, blueprint.palette);
+      if (foundSvg) {
+        return {
+          ...blk,
+          diagram: { ...blk.diagram, svgMarkup: foundSvg },
+        };
+      }
+    }
+    return blk;
+  });
+
+  const nextSlides = (blueprint.slides || []).map((sl) => {
+    if (sl.diagram && !isSvgComplexEnough(sl.diagram.svgMarkup)) {
+      const key = (sl.diagram.title || sl.title || blueprint.title).trim();
+      const foundSvg =
+        researchedMap.get(key) ||
+        resolveComplexSvgForDiagram(sl.diagram, `${blueprint.title} ${sl.title || ''}`, blueprint.palette);
+      if (foundSvg) {
+        return {
+          ...sl,
+          diagram: { ...sl.diagram, svgMarkup: foundSvg },
+        };
+      }
+    }
+    return sl;
+  });
+
+  return {
+    ...blueprint,
+    blocks: nextBlocks,
+    slides: nextSlides,
+  };
 }

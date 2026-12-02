@@ -92,6 +92,7 @@ export interface JarvisMathStep {
 export interface JarvisExplanationSection {
   heading: string;
   body: string;
+  practicalExample?: string;
 }
 
 export type Jarvis3DShape =
@@ -135,12 +136,15 @@ export type JarvisStageContent =
       title: string;
       subtitle?: string;
       svgCode: string;
+      visualImageDataUrl?: string;
       description?: string;
       simpleExplanation?: string;
       studyTip?: string;
       formulas?: string[];
       steps?: JarvisMathStep[];
       finalAnswer?: string;
+      needsResearch?: boolean;
+      researchSources?: Array<{ title: string; uri: string }>;
     }
   | {
       id: string;
@@ -163,13 +167,19 @@ export type JarvisStageContent =
       summary: string;
       simpleExplanation?: string;
       visualSvg?: string;
+      visualImageDataUrl?: string;
       formula?: string;
+      simplifiedFormula?: string;
+      simplifiedFormulaNote?: string;
       formulaLegend?: string[];
       sections: JarvisExplanationSection[];
       exampleTitle?: string;
       exampleBody?: string;
+      everydayExample?: string;
       studyTip?: string;
       quickQuestion?: string;
+      needsResearch?: boolean;
+      researchSources?: Array<{ title: string; uri: string }>;
     }
   | {
       id: string;
@@ -304,14 +314,20 @@ export interface JarvisConversationEntry {
   awaitingImageStyle?: boolean;
   isGeneratingImage?: boolean;
   figureSvg?: string;
+  figureImageDataUrl?: string;
   figureTitle?: string;
   figureSubtitle?: string;
   figureDescription?: string;
+  isResearchingFigure?: boolean;
+  researchSources?: Array<{ title: string; uri: string }>;
   previewSummary?: string;
   previewColumns?: JarvisExplanationSection[];
   previewFormula?: string;
+  previewSimplifiedFormula?: string;
+  previewSimplifiedFormulaNote?: string;
   previewFormulaLegend?: string[];
   previewSolvedExample?: { title: string; body: string };
+  previewEverydayExample?: string;
   previewQuickQuestion?: string;
   generatedDocument?: AdaptiveDocumentBlueprint;
 }
@@ -410,11 +426,17 @@ export interface JarvisActionPayload {
   moduleTab?: JarvisModuleTab;
   svgCode?: string;
   visualSvg?: string;
+  visualImageDataUrl?: string;
+  needsResearch?: boolean;
+  researchTopic?: string;
+  researchSources?: Array<{ title: string; uri: string }>;
   description?: string;
   problem?: string;
   simpleExplanation?: string;
   studyTip?: string;
   formula?: string;
+  simplifiedFormula?: string;
+  simplifiedFormulaNote?: string;
   formulaLegend?: string[];
   formulas?: string[];
   steps?: JarvisMathStep[];
@@ -422,6 +444,7 @@ export interface JarvisActionPayload {
   sections?: JarvisExplanationSection[];
   exampleTitle?: string;
   exampleBody?: string;
+  everydayExample?: string;
   quickQuestion?: string;
   chartType?: 'bar' | 'line' | 'doughnut' | 'radar';
   labels?: string[];

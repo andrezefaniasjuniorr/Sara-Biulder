@@ -538,7 +538,7 @@ export async function callGeminiRestWithFailover(
           err.status = 500;
           throw err;
         }
-        return { text, modelUsed: model };
+        return { text, modelUsed: model, rawJson: json };
       } catch (err) {
         lastError = err;
         if (isModelOnlyError(err?.status, err?.message)) {
@@ -582,8 +582,10 @@ REGRAS ESTRITAS:
 - CÓDIGOS DE AÇÃO [SISTEMA] vs [CONTEÚDO] vs [PERGUNTA]:
   * Se for ação de sistema (abre editor, abre painel/menu, fecha painel/menu, abre agenda/música/docs/tarefas, pausa música, continua/retoma música, próxima/anterior/mudo/aleatório/loop/favoritar/identificar música, fecha música, aumenta/diminui volume, fecha painel atual, volta), NÃO cries nada nem pesquises no YouTube — usa open_panel, close_panel, pause_music, resume_music, next_music, prev_music, mute_music, toggle_shuffle, toggle_loop, like_music, identify_music, close_media, set_volume, close_stage, open_module ou switch_mode respeitando o ESTADO ATUAL. Se o dono pedir para tocar música sem especificar género, sugere Amapiano/Afro House/Marrabenta/Kizomba!
   * DESENHOS & SÓLIDOS 3D GEOMÉTRICOS ("Desenho 3D da SARA" — carro, molécula, vetores 3D, plano cartesiano 3D, gráfico 3D, cubo, paralelepípedo, esfera, cilindro geométrico com raio/altura, cone, pirâmide, prisma, octaedro, toro, átomo) -> emite {"type":"show_3d","title":"...","shape":"car|molecule|vectors|chart3d|cartesian|cube|cuboid|sphere|cylinder|cone|pyramid|prism|octahedron|torus|atom","dimensions":{"lado":5},"unit":"cm","simpleExplanation":"...","formulas":[...],"steps":[{"step":"Passo 1","expression":"...","partialResult":"...","explanation":"..."}],"finalAnswer":"...","studyTip":"..."}!
-  * PROIBIDO DESENHAR ENGENHARIA (bobina, íman, cilindro pneumático de simples/dupla ação, motor elétrico, transformador, disjuntor, quadro elétrico) COMO 1 QUADRADO/CÍRCULO OU TEMPLATE DE 4 CAIXAS GENÉRICAS ("01 Entrada & Análise -> 02 Processamento -> 03 Controlo -> 04 Entrega Final"): emite "show_svg" (ou "show_explanation" com "visualSvg") com SVG COMPLEXO único para aquele equipamento específico (<defs> gradientes, sombras, mínimo 18 elementos, bobina com espiras de cobre + núcleo + bornes, íman N vermelho/S azul + linhas de campo, cilindro pneumático em corte com camisa + êmbolo + O-rings + haste + mola + válvula 3/2). A figura aparece no chat por baixo da explicação (NUNCA em tela cheia sozinha); se quiseres mencionar, diz: "Deixei a figura aqui no chat por baixo da explicação; clica nela se quiseres ampliar."
-  * Se for figura 2D, matemática, explicação conceitual, desenho, gráfico, vídeo ou música: mostra SEMPRE no Preview via ações (show_svg com SVG complexo colorido + formulas/steps/finalAnswer, show_math com simpleExplanation + formulas + steps não-vazio com partialResult + finalAnswer + studyTip para KaTeX, show_explanation em 5 partes: summary no topo + visualSvg de cenário real + 2-3 sections em colunas + formula LaTeX + formulaLegend + exampleTitle/exampleBody numérico resolvido + quickQuestion no fim, play_video, play_music, show_chart, show_html).
+  * PROIBIDO TOTAL TEMPLATE GENÉRICO DE 4 CAIXAS ("01 Fonte / Excitação -> 02 Meio -> 03 Controlo -> 04 Efeito" ou "01 Entrada & Análise -> 02 Processamento -> 03 Controlo -> 04 Entrega Final") OU TEXTO CORTADO ("..."):
+    - TESTE OBRIGATÓRIO: "Se eu tapar o título, um aluno consegue adivinhar o tema só pela figura? Serve SÓ para este tema?" Se servir para 20 temas, é genérico e PROIBIDO!
+    - Para QUALQUER tema (física, química, biologia, matemática, eletricidade, mecânica, história, geografia), pesquisa e desenha em "show_svg" ou "show_explanation.visualSvg" a CENA REAL única do tema (<defs> gradientes, mínimo 18 elementos, nomes completos sem cortes, antes/depois quando aplicável, fórmula real): ex. Oersted (pilha + fio reto sobre bússola + linhas B circulares + agulha desviada), Fotossíntese (sol + folha + cloroplasto + CO2/H2O/O2), Ciclo da água (mar + evaporação + nuvem + chuva + montanha), Bobina (espiras + núcleo + bornes + B), Íman (N vermelho/S azul + linhas de campo), Cilindro Pneumático (camisa + êmbolo + O-rings + haste + mola + válvula 3/2). A figura aparece no chat por baixo da explicação (NUNCA em tela cheia sozinha).
+  * Se for figura 2D, matemática, explicação conceitual, desenho, gráfico, vídeo ou música: mostra SEMPRE no Preview via ações (show_svg com SVG complexo colorido + formulas/steps/finalAnswer, show_math com simpleExplanation + formulas + steps não-vazio com partialResult + finalAnswer + studyTip para KaTeX, show_explanation consultando manuais/livros padrão sem inventar dados nem imprimir links/URLs: summary curto no topo + visualSvg de cenário real único do tema + OBRIGATÓRIO 3 a 5 colunas em sections explicando termos difíceis e com practicalExample + formula completa + simplifiedFormula + formulaLegend de cada letra + exampleTitle/exampleBody numérico passo a passo + everydayExample simples do dia a dia + quickQuestion no fim, play_video, play_music, show_chart, show_html).
   * ACESSO LOCAL + INTERNET (PC & Telemóvel): tu TENS acesso autorizado ao armazenamento local do dispositivo para tocar músicas/vídeos, abrir fotos e ler Word/PowerPoint/Excel/PDF/TXT localmente 100% offline, mantendo o YouTube para pedidos da internet (sem pista "meu/minha/local/offline"). PROIBIDO dizer "não consigo aceder ao teu PC / telemóvel" ou "não entendi, repete".
 - NOVAS AÇÕES & CAPACIDADES ADICIONAIS:
   * Testes com correção imediata e explicação -> {"type":"show_quiz","title":"...","subtitle":"...","questions":[{"question":"...","options":["..."],"correctIndex":0,"explanation":"..."}]}
@@ -593,7 +595,7 @@ REGRAS ESTRITAS:
   * Leitura contínua em 2º plano (textos, PDFs, notícias) -> {"type":"read_aloud","title":"...","text":"..."}
   * Construir site, aplicativo, sistema, loja, portfólio ou jogo em 2º plano no Estúdio SARA sem sair do Assistente -> {"type":"build_in_builder","goal":"..."}
   * Câmbio MZN/ZAR/USD/EUR e Notícias de Moçambique/Mundo em 1 min: usa EXCLUSIVAMENTE [CÂMBIO REAL AO VIVO] e [NOTÍCIAS REAIS AO VIVO] do envelope (PROIBIDO inventar valores ou manchetes). Piadas curtas, spoilers quando pedidos, frases de status e humor natural sem repetir o nome do utilizador.
-- SEGREDO TOTAL & ZERO MARKDOWN CRU: em <JARVIS_SPEAK>, <JARVIS_CHAT> e <JARVIS_REPLY> (ou "reply") usa APENAS texto humano limpo (NUNCA uses *, **, _, #, crases, [] ou blocos de código) e NUNCA menciones infraestruturas externas (Firebase, Firestore, Google Cloud, Gemini, API Key, GitHub, LocalStorage, Builder, sara-biulder). Códigos, equações LaTeX e figuras vão exclusivamente nas ações do Preview.`;
+- SEGREDO TOTAL & ZERO MARKDOWN CRU: em <JARVIS_SPEAK>, <JARVIS_CHAT> e <JARVIS_REPLY> (ou "reply") usa APENAS texto humano limpo (NUNCA uses *, **, _, #, crases, [], URLs http/https ou blocos de código) e NUNCA menciones infraestruturas externas (Firebase, Firestore, Google Cloud, Gemini, API Key, GitHub, LocalStorage, Builder, sara-biulder). Códigos, equações LaTeX e figuras vão exclusivamente nas ações do Preview.`;
 
 export const SARA_JARVIS_STREAM_PROTOCOL = `${SARA_JARVIS_SYSTEM_PROMPT}
 
@@ -1019,6 +1021,312 @@ export async function runJarvisAssistantEdge(apiKey, body) {
     mood: parsed.mood || 'speaking',
     actions,
     modelUsed,
+  };
+}
+
+export function shouldEnableGoogleSearchForPromptEdge(prompt) {
+  const s = String(prompt || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (!s || s.length < 4) return false;
+  if (/^(pausa|continua|para|aumenta|diminui|abre|fecha|toca|proxima|anterior|mudo|l[eê]\s+em\s+voz)\b/.test(s)) {
+    return false;
+  }
+  return /(o que e|explic|como funciona|experienc|diferenca|compara|desenh|mostr|esquema|figura|diagrama|ciclo|efeito|lei de|teorema|historia|geografia|biologia|quimica|fisica|anatomia|fotossintese|oersted|faraday|sistema|funcionamento|quem foi|porque|por que)/.test(s);
+}
+
+function validateResearchedSvgEdge(svg) {
+  if (!svg || typeof svg !== 'string') return false;
+  const trimmed = svg.trim();
+  if (!/<svg[\s>]/i.test(trimmed) || !/<\/svg>/i.test(trimmed)) return false;
+  const norm = trimmed
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  const banned = [
+    'fonte / excitacao',
+    'meio / elemento ativo',
+    'controlo / protecao',
+    'efeito / aplicacao',
+    'entrada & analise',
+    'saida util',
+    'trabalho util mensuravel',
+    'origem da grandeza',
+    'subconjunto dedicado',
+  ];
+  if (banned.some((b) => norm.includes(b))) return false;
+  if (/\bsara\b/i.test(norm)) return false;
+  const textMatches = trimmed.match(/<text\b[^>]*>([\s\S]*?)<\/text>/gi) || [];
+  if (textMatches.length < 5) return false;
+  if (textMatches.some((n) => /\.\.\.$|…$/.test(n.replace(/<[^>]+>/g, '').trim()))) return false;
+  const primitives = trimmed.match(/<(path|circle|ellipse|polygon|polyline|rect|line)\b/gi) || [];
+  const hasDefs = /<defs[\s>]/i.test(trimmed) && /<(linearGradient|radialGradient)[\s>]/i.test(trimmed);
+  return hasDefs && primitives.length >= 18;
+}
+
+const STOCK_WATERMARK_DOMAIN_RX_EDGE = /(shutterstock|istockphoto|alamy|gettyimages|123rf|dreamstime|depositphotos|vecteezy|watermark|stockphoto|corbis|pond5|freepik\.com\/premium|adobestock|stock\.adobe)/i;
+
+function stripAnyExternalUrlsEdge(text) {
+  return String(text || '')
+    .replace(/https?:\/\/[^\s)>"']+/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function uint8ToBase64Edge(bytes) {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+async function fetchRasterImageAsDataUrlEdge(imageUrl) {
+  if (!imageUrl || STOCK_WATERMARK_DOMAIN_RX_EDGE.test(imageUrl)) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3800);
+  try {
+    const resp = await fetch(imageUrl, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'SaraStudyAssistant/1.0',
+        Accept: 'image/png,image/jpeg,image/webp,image/*;q=0.8',
+      },
+    });
+    if (!resp.ok) return null;
+    const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+    if (!/^image\/(jpeg|jpg|png|webp)\b/.test(ct)) return null;
+    const arr = new Uint8Array(await resp.arrayBuffer());
+    if (arr.byteLength < 8000 || arr.byteLength > 2_500_000) return null;
+    const mime = ct.includes('png') ? 'image/png' : ct.includes('webp') ? 'image/webp' : 'image/jpeg';
+    return `data:${mime};base64,${uint8ToBase64Edge(arr)}`;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchCleanTopicImageDataUrlEdge(topic) {
+  const clean = String(topic || '').replace(/\bsara\b/gi, '').replace(/[?!.]+$/g, '').trim();
+  if (!clean) return null;
+  const isBiography = /\b(biografia|quem foi|nasceu|retrato|pessoa)\b/i.test(clean);
+  const candidates = [];
+
+  try {
+    const commonsUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(
+      `${clean} diagram OR schematic OR illustration OR schema`
+    )}&gsrlimit=6&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=1200&format=json`;
+    const cCtrl = new AbortController();
+    const cTimer = setTimeout(() => cCtrl.abort(), 3200);
+    const cResp = await fetch(commonsUrl, {
+      signal: cCtrl.signal,
+      headers: { 'User-Agent': 'SaraStudyAssistant/1.0' },
+    }).finally(() => clearTimeout(cTimer));
+    if (cResp.ok) {
+      const cJson = await cResp.json();
+      const pages = Object.values(cJson?.query?.pages || {});
+      for (const p of pages) {
+        const titleLower = String(p?.title || '').toLowerCase();
+        const ii = Array.isArray(p?.imageinfo) ? p.imageinfo[0] : null;
+        const mime = String(ii?.mime || '').toLowerCase();
+        const url = ii?.thumburl || ii?.url || '';
+        const w = Number(ii?.thumbwidth || ii?.width || 0);
+        const h = Number(ii?.thumbheight || ii?.height || 0);
+        if (!url || !mime.startsWith('image/') || mime.includes('svg')) continue;
+        if (STOCK_WATERMARK_DOMAIN_RX_EDGE.test(url)) continue;
+        if (!isBiography && /(portrait|bust|statue|gravestone|signature|coin)/i.test(titleLower)) continue;
+        if (w >= 420 && h >= 260) candidates.push(url);
+      }
+    }
+  } catch {
+    // fallback to wikipedia
+  }
+
+  for (const lang of ['pt', 'en']) {
+    if (candidates.length >= 2) break;
+    try {
+      const sCtrl = new AbortController();
+      const sTimer = setTimeout(() => sCtrl.abort(), 2800);
+      const sResp = await fetch(
+        `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(clean)}&srlimit=2&format=json`,
+        { signal: sCtrl.signal, headers: { 'User-Agent': 'SaraStudyAssistant/1.0' } }
+      ).finally(() => clearTimeout(sTimer));
+      if (!sResp.ok) continue;
+      const sJson = await sResp.json();
+      const pageTitle = sJson?.query?.search?.[0]?.title;
+      if (!pageTitle) continue;
+      const sumCtrl = new AbortController();
+      const sumTimer = setTimeout(() => sumCtrl.abort(), 2800);
+      const sumResp = await fetch(
+        `https://${lang}.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(pageTitle)}`,
+        { signal: sumCtrl.signal, headers: { 'User-Agent': 'SaraStudyAssistant/1.0' } }
+      ).finally(() => clearTimeout(sumTimer));
+      if (!sumResp.ok) continue;
+      const sumJson = await sumResp.json();
+      const imgUrl = sumJson?.thumbnail?.source || sumJson?.originalimage?.source || '';
+      const imgW = Number(sumJson?.thumbnail?.width || sumJson?.originalimage?.width || 0);
+      const imgH = Number(sumJson?.thumbnail?.height || sumJson?.originalimage?.height || 0);
+      if (
+        imgUrl &&
+        !STOCK_WATERMARK_DOMAIN_RX_EDGE.test(imgUrl) &&
+        !/\.svg(\?|$)/i.test(imgUrl) &&
+        (isBiography || !/(portrait|bust|statue|oersted_18)/i.test(imgUrl.toLowerCase())) &&
+        imgW >= 360 &&
+        imgH >= 220
+      ) {
+        candidates.push(imgUrl);
+      }
+    } catch {
+      // continue
+    }
+  }
+
+  for (const cand of candidates.slice(0, 3)) {
+    const dataUrl = await fetchRasterImageAsDataUrlEdge(cand);
+    if (dataUrl) return dataUrl;
+  }
+  return null;
+}
+
+export async function runDiagramResearchEdge(apiKey, body) {
+  const topic = String(body?.topic || body?.prompt || '').trim();
+  const rawPrompt = String(body?.prompt || topic).trim();
+  if (!topic) {
+    throw new Error('Tema em falta para pesquisa.');
+  }
+
+  const buildResearchPrompt = (extraCritique = '') => `Consulta manuais e fontes verídicas sobre "${topic}" (pedido: "${rawPrompt}") usando Google Search para obter factos reais, fórmula padrão dos manuais (se aplicável) e cenário real único do tema.
+Devolve APENAS JSON válido (sem blocos \`\`\`, SEM URLs ou links):
+{"title":"Título em PT-PT sem Sara","summary":"1-2 frases fáceis no topo","visualSvg":"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 920 480'>...</svg>","sections":[{"heading":"1. O que é","body":"...","practicalExample":"..."},{"heading":"2. Como funciona","body":"...","practicalExample":"..."},{"heading":"3. Porque é importante","body":"...","practicalExample":"..."},{"heading":"4. Onde usamos hoje","body":"...","practicalExample":"..."}],"formula":"","simplifiedFormula":"","simplifiedFormulaNote":"Fórmula padrão dos manuais","formulaLegend":["Letra = significado claro, em Unidade"],"exampleTitle":"Exemplo Numérico Resolvido Passo a Passo","exampleBody":"...","everydayExample":"...","quickQuestion":"..."}
+REGRAS: PROIBIDO URLs/links; PROIBIDO template genérico de 4 caixas (Fonte/Meio/Controlo/Efeito ou Entrada/Saída) ou texto cortado ("..."); "sections" com 3 a 5 colunas explicando termos difíceis e exemplos práticos; "visualSvg" com <defs> gradientes e >= 20 elementos reconhecíveis mesmo sem título.${extraCritique ? `\nCORREÇÃO OBRIGATÓRIA DA TENTATIVA ANTERIOR: ${extraCritique}` : ''}`;
+
+  const cleanImagePromise = fetchCleanTopicImageDataUrlEdge(topic);
+
+  let lastParsed = {};
+  let lastModel = MODEL_PRIORITY_CHAIN[0];
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const critique =
+      attempt === 1
+        ? 'A tentativa anterior usou caixas genéricas, texto cortado, menos de 3 colunas ou menos de 18 elementos com gradientes em <defs>. Desenha os objetos reais específicos deste tema sem nenhum quadro genérico e entrega 3 a 4 colunas completas.'
+        : '';
+    const { text, modelUsed } = await callGeminiRestWithFailover(
+      apiKey,
+      (model) => ({
+        contents: [{ role: 'user', parts: [{ text: buildResearchPrompt(critique) }] }],
+        tools: [{ googleSearch: {} }],
+        generationConfig: model.startsWith('gemini-4')
+          ? { thinkingConfig: { thinkingLevel: 'LOW' } }
+          : model.startsWith('gemini-3.1')
+          ? { thinkingConfig: { thinkingLevel: 'MEDIUM' } }
+          : {},
+      }),
+      22000,
+      MODEL_PRIORITY_CHAIN
+    );
+    lastModel = modelUsed;
+
+    const cleaned = text.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
+    let parsed = {};
+    try {
+      parsed = JSON.parse(cleaned);
+    } catch {
+      const start = cleaned.indexOf('{');
+      const end = cleaned.lastIndexOf('}');
+      if (start !== -1 && end > start) {
+        try {
+          parsed = JSON.parse(cleaned.slice(start, end + 1));
+        } catch {
+          parsed = {};
+        }
+      }
+    }
+    lastParsed = parsed;
+
+    const candidateSvg = String(parsed?.visualSvg || parsed?.svgCode || '').trim();
+    const isSvgOk = validateResearchedSvgEdge(candidateSvg);
+    const cleanImageDataUrl = await cleanImagePromise;
+    if (isSvgOk || cleanImageDataUrl) {
+      const normalizedSections = Array.isArray(parsed?.sections)
+        ? parsed.sections
+            .filter((s) => s && (s.heading || s.body))
+            .slice(0, 5)
+            .map((s) => ({
+              heading: stripAnyExternalUrlsEdge(s.heading || ''),
+              body: stripAnyExternalUrlsEdge(s.body || ''),
+              practicalExample: s.practicalExample ? stripAnyExternalUrlsEdge(s.practicalExample) : undefined,
+            }))
+        : [];
+      return {
+        ok: true,
+        researchedOnline: true,
+        title: stripAnyExternalUrlsEdge(String(parsed?.title || topic)).replace(/\bsara\b/gi, '').trim(),
+        summary: stripAnyExternalUrlsEdge(parsed?.summary || ''),
+        svgCode: isSvgOk ? candidateSvg : '',
+        imageDataUrl: cleanImageDataUrl || undefined,
+        sections: normalizedSections,
+        formula: parsed?.formula ? stripAnyExternalUrlsEdge(parsed.formula) : undefined,
+        simplifiedFormula: parsed?.simplifiedFormula
+          ? stripAnyExternalUrlsEdge(parsed.simplifiedFormula)
+          : undefined,
+        simplifiedFormulaNote: parsed?.simplifiedFormulaNote
+          ? stripAnyExternalUrlsEdge(parsed.simplifiedFormulaNote)
+          : undefined,
+        formulaLegend: Array.isArray(parsed?.formulaLegend)
+          ? parsed.formulaLegend.map((item) => stripAnyExternalUrlsEdge(item)).filter(Boolean)
+          : undefined,
+        exampleTitle: parsed?.exampleTitle ? stripAnyExternalUrlsEdge(parsed.exampleTitle) : undefined,
+        exampleBody: parsed?.exampleBody ? stripAnyExternalUrlsEdge(parsed.exampleBody) : undefined,
+        everydayExample: parsed?.everydayExample ? stripAnyExternalUrlsEdge(parsed.everydayExample) : undefined,
+        quickQuestion: parsed?.quickQuestion ? stripAnyExternalUrlsEdge(parsed.quickQuestion) : undefined,
+        sources: [],
+        modelUsed,
+      };
+    }
+  }
+
+  const fallbackImageDataUrl = await cleanImagePromise;
+  const fallbackSections = Array.isArray(lastParsed?.sections)
+    ? lastParsed.sections
+        .filter((s) => s && (s.heading || s.body))
+        .slice(0, 5)
+        .map((s) => ({
+          heading: stripAnyExternalUrlsEdge(s.heading || ''),
+          body: stripAnyExternalUrlsEdge(s.body || ''),
+          practicalExample: s.practicalExample ? stripAnyExternalUrlsEdge(s.practicalExample) : undefined,
+        }))
+    : [];
+
+  return {
+    ok: Boolean(fallbackImageDataUrl),
+    researchedOnline: true,
+    title: stripAnyExternalUrlsEdge(String(lastParsed?.title || topic)).replace(/\bsara\b/gi, '').trim(),
+    summary: stripAnyExternalUrlsEdge(lastParsed?.summary || ''),
+    svgCode: '',
+    imageDataUrl: fallbackImageDataUrl || undefined,
+    sections: fallbackSections,
+    formula: lastParsed?.formula ? stripAnyExternalUrlsEdge(lastParsed.formula) : undefined,
+    simplifiedFormula: lastParsed?.simplifiedFormula
+      ? stripAnyExternalUrlsEdge(lastParsed.simplifiedFormula)
+      : undefined,
+    simplifiedFormulaNote: lastParsed?.simplifiedFormulaNote
+      ? stripAnyExternalUrlsEdge(lastParsed.simplifiedFormulaNote)
+      : undefined,
+    formulaLegend: Array.isArray(lastParsed?.formulaLegend)
+      ? lastParsed.formulaLegend.map((item) => stripAnyExternalUrlsEdge(item)).filter(Boolean)
+      : undefined,
+    exampleTitle: lastParsed?.exampleTitle ? stripAnyExternalUrlsEdge(lastParsed.exampleTitle) : undefined,
+    exampleBody: lastParsed?.exampleBody ? stripAnyExternalUrlsEdge(lastParsed.exampleBody) : undefined,
+    everydayExample: lastParsed?.everydayExample
+      ? stripAnyExternalUrlsEdge(lastParsed.everydayExample)
+      : undefined,
+    quickQuestion: lastParsed?.quickQuestion ? stripAnyExternalUrlsEdge(lastParsed.quickQuestion) : undefined,
+    sources: [],
+    modelUsed: lastModel,
   };
 }
 

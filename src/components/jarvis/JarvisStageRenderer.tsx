@@ -66,6 +66,7 @@ import {
   inferDetailedDiagramSubject,
   isSvgComplexEnough,
   resolveComplexSvgForDiagram,
+  svgMarkupToPngDataUrlAsync,
 } from '../../services/technicalSvgEngine';
 
 function sanitizeAndFixSvgMarkup(raw: string): { html: string; isRenderable: boolean } {
@@ -984,6 +985,67 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
     return '';
   };
 
+  const [isDownloadingFigure, setIsDownloadingFigure] = useState(false);
+
+  const handleDownloadFigureImage = async (
+    svgMarkup?: string,
+    imageDataUrl?: string,
+    titleHint?: string
+  ) => {
+    if (isDownloadingFigure) return;
+    setIsDownloadingFigure(true);
+    try {
+      let downloadUrl: string | null = null;
+      if (svgMarkup) {
+        downloadUrl = await svgMarkupToPngDataUrlAsync(svgMarkup, 1440, 810);
+      }
+      if (!downloadUrl && imageDataUrl) {
+        downloadUrl = await new Promise<string | null>((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            try {
+              const canvas = document.createElement('canvas');
+              canvas.width = img.naturalWidth || 1280;
+              canvas.height = img.naturalHeight || 720;
+              const ctx = canvas.getContext('2d');
+              if (!ctx) {
+                resolve(imageDataUrl);
+                return;
+              }
+              ctx.fillStyle = '#FFFFFF';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+              resolve(canvas.toDataURL('image/png'));
+            } catch {
+              resolve(imageDataUrl);
+            }
+          };
+          img.onerror = () => resolve(imageDataUrl);
+          img.src = imageDataUrl;
+        });
+      }
+      if (!downloadUrl) {
+        onNotify?.('Não foi possível preparar a imagem.');
+        return;
+      }
+      const slug = (titleHint || 'figura-estudo')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || 'figura-estudo';
+      const a = document.createElement('a');
+      a.href = downloadUrl;
+      a.download = `${slug}.png`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      onNotify?.('Imagem descarregada.');
+    } finally {
+      setIsDownloadingFigure(false);
+    }
+  };
+
   const downloadTextFile = (filename: string, text: string, mime: string) => {
     const blob = new Blob([text], { type: mime });
     const url = URL.createObjectURL(blob);
@@ -1058,10 +1120,10 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
   }, [content]);
 
   const explanationSvgValidation = useMemo(() => {
-    if (content.kind !== 'explanation' || !content.visualSvg) return null;
-    const raw = String(content.visualSvg);
+    if (content.kind !== 'explanation') return null;
+    const raw = String(content.visualSvg || '');
     const contextText = `${content.title || ''} ${content.summary || ''}`;
-    if (isSvgComplexEnough(raw)) {
+    if (raw && isSvgComplexEnough(raw)) {
       return sanitizeAndFixSvgMarkup(raw);
     }
     const kind = inferDetailedDiagramSubject(contextText);
@@ -1069,7 +1131,7 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
       { kind, title: content.title, caption: content.summary, nodes: [] },
       contextText
     );
-    return sanitizeAndFixSvgMarkup(complexSvg);
+    return complexSvg ? sanitizeAndFixSvgMarkup(complexSvg) : { html: '', isRenderable: false };
   }, [content]);
 
   const activeSvgForModal =
@@ -1265,29 +1327,90 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
             {content.subtitle && <p className="text-xs text-cyan-200/80">{content.subtitle}</p>}
 
             {svgValidation?.isRenderable ? (
-              <div
-                onClick={() =>
-                  onExpandCenteredFigure?.({
-                    id: content.id,
-                    title: content.title,
-                    subtitle: content.subtitle,
-                    svgMarkup: svgValidation.html,
-                    description: content.description,
-                  })
-                }
-                className={`w-full aspect-[16/9] min-h-[260px] rounded-xl bg-[#040914] border border-cyan-500/30 flex items-center justify-center p-4 transition-transform duration-200 cursor-pointer ${
-                  svgZoom ? 'scale-[1.04]' : ''
-                }`}
-                title="Clica para ampliar no centro do ecrã"
-                dangerouslySetInnerHTML={{ __html: svgValidation.html }}
-              />
-            ) : (
+              <div className="space-y-2">
+                <div
+                  onClick={() =>
+                    onExpandCenteredFigure?.({
+                      id: content.id,
+                      title: content.title,
+                      subtitle: content.subtitle,
+                      svgMarkup: svgValidation.html,
+                      description: content.description,
+                    })
+                  }
+                  className={`w-full aspect-[16/9] min-h-[260px] rounded-xl bg-white border border-cyan-500/30 flex items-center justify-center p-4 transition-transform duration-200 cursor-pointer ${
+                    svgZoom ? 'scale-[1.04]' : ''
+                  }`}
+                  title="Clica para ampliar no centro do ecrã"
+                  dangerouslySetInnerHTML={{ __html: svgValidation.html }}
+                />
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={isDownloadingFigure}
+                    onClick={() =>
+                      void handleDownloadFigureImage(svgValidation.html, undefined, content.title)
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-cyan-500/15 border border-cyan-400/50 text-xs font-bold text-cyan-100 hover:bg-cyan-500/25 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{isDownloadingFigure ? 'A preparar...' : 'Baixar imagem'}</span>
+                  </button>
+                </div>
+              </div>
+            ) : content.visualImageDataUrl ? (
+              <div className="space-y-2">
+                <div
+                  onClick={() =>
+                    onExpandCenteredFigure?.({
+                      id: content.id,
+                      title: content.title,
+                      subtitle: content.subtitle,
+                      imageDataUrl: content.visualImageDataUrl,
+                      description: content.description,
+                    })
+                  }
+                  className="w-full aspect-[16/9] min-h-[260px] rounded-xl bg-white border border-cyan-500/30 flex items-center justify-center p-3 overflow-hidden cursor-pointer"
+                  title="Clica para ampliar no centro do ecrã"
+                >
+                  <img
+                    src={content.visualImageDataUrl}
+                    alt={content.title}
+                    className="max-w-full max-h-full object-contain rounded-lg"
+                  />
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={isDownloadingFigure}
+                    onClick={() =>
+                      void handleDownloadFigureImage(
+                        undefined,
+                        content.visualImageDataUrl,
+                        content.title
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-cyan-500/15 border border-cyan-400/50 text-xs font-bold text-cyan-100 hover:bg-cyan-500/25 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{isDownloadingFigure ? 'A preparar...' : 'Baixar imagem'}</span>
+                  </button>
+                </div>
+              </div>
+            ) : content.needsResearch ? (
+              <div className="w-full min-h-[180px] rounded-xl bg-[#071429] border border-cyan-400/40 flex flex-col items-center justify-center gap-2 p-6 text-center">
+                <Sparkles className="w-6 h-6 text-cyan-300 animate-spin" />
+                <p className="text-xs sm:text-sm font-semibold text-cyan-100">
+                  A preparar a figura técnica do tema...
+                </p>
+              </div>
+            ) : svgFallback3DShape ? (
               <Sara3DDrawingStudio
-                shape={svgFallback3DShape || 'cube'}
+                shape={svgFallback3DShape}
                 title={content.title}
                 {...extractDimensionsFromText(`${content.title} ${content.description || ''}`)}
               />
-            )}
+            ) : null}
 
             {content.description && <RichMarkdownBlock text={content.description} />}
 
@@ -1434,11 +1557,11 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
 
         {content.kind === 'explanation' && (
           <div className="space-y-3.5 not-italic">
-            {/* 1. Resumo Direto no Topo */}
-            {(content.summary || (content.sections.length === 0 && !explanationSvgValidation?.isRenderable)) && (
+            {/* 1. Explicação Curta em Cima */}
+            {(content.summary || (content.sections.length === 0 && !explanationSvgValidation?.isRenderable && !content.visualImageDataUrl)) && (
               <div className="p-3.5 rounded-xl bg-[#08152C] border border-cyan-400/35">
                 <div className="text-[11px] font-mono font-bold uppercase tracking-widest text-cyan-300 mb-1.5">
-                  Resumo Direto
+                  Explicação Direta
                 </div>
                 <RichMarkdownBlock
                   text={
@@ -1449,63 +1572,169 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
               </div>
             )}
 
-            {/* 2. Figura de Cenário Real no Meio (clicável para tela cheia) */}
-            {explanationSvgValidation?.isRenderable && (
-              <div
-                onClick={() =>
-                  onExpandCenteredFigure?.({
-                    id: content.id,
-                    title: content.title,
-                    subtitle: content.summary,
-                    svgMarkup: explanationSvgValidation.html,
-                    description: content.summary,
-                  })
-                }
-                className="w-full aspect-[16/9] min-h-[240px] rounded-xl bg-white border border-cyan-500/35 flex items-center justify-center p-3 cursor-pointer"
-                title="Clica para ampliar no centro do ecrã"
-                dangerouslySetInnerHTML={{ __html: explanationSvgValidation.html }}
-              />
-            )}
+            {/* 2. Figura / Cenário Real no Meio (Zero URLs/Links Visíveis) + Botão Baixar Imagem */}
+            {explanationSvgValidation?.isRenderable ? (
+              <div className="space-y-2">
+                <div
+                  onClick={() =>
+                    onExpandCenteredFigure?.({
+                      id: content.id,
+                      title: content.title,
+                      subtitle: content.summary,
+                      svgMarkup: explanationSvgValidation.html,
+                      description: content.summary,
+                    })
+                  }
+                  className="w-full aspect-[16/9] min-h-[240px] rounded-xl bg-white border border-cyan-500/35 flex items-center justify-center p-3 cursor-pointer"
+                  title="Clica para ampliar no centro do ecrã"
+                  dangerouslySetInnerHTML={{ __html: explanationSvgValidation.html }}
+                />
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={isDownloadingFigure}
+                    onClick={() =>
+                      void handleDownloadFigureImage(
+                        explanationSvgValidation.html,
+                        undefined,
+                        content.title
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-cyan-500/15 border border-cyan-400/50 text-xs font-bold text-cyan-100 hover:bg-cyan-500/25 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{isDownloadingFigure ? 'A preparar...' : 'Baixar imagem'}</span>
+                  </button>
+                </div>
+              </div>
+            ) : content.visualImageDataUrl ? (
+              <div className="space-y-2">
+                <div
+                  onClick={() =>
+                    onExpandCenteredFigure?.({
+                      id: content.id,
+                      title: content.title,
+                      subtitle: content.summary,
+                      imageDataUrl: content.visualImageDataUrl,
+                      description: content.summary,
+                    })
+                  }
+                  className="w-full aspect-[16/9] min-h-[240px] rounded-xl bg-white border border-cyan-500/35 flex items-center justify-center p-3 overflow-hidden cursor-pointer"
+                  title="Clica para ampliar no centro do ecrã"
+                >
+                  <img
+                    src={content.visualImageDataUrl}
+                    alt={content.title}
+                    className="max-w-full max-h-full object-contain rounded-lg"
+                  />
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={isDownloadingFigure}
+                    onClick={() =>
+                      void handleDownloadFigureImage(
+                        undefined,
+                        content.visualImageDataUrl,
+                        content.title
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-cyan-500/15 border border-cyan-400/50 text-xs font-bold text-cyan-100 hover:bg-cyan-500/25 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{isDownloadingFigure ? 'A preparar...' : 'Baixar imagem'}</span>
+                  </button>
+                </div>
+              </div>
+            ) : content.needsResearch ? (
+              <div className="w-full min-h-[160px] rounded-xl bg-[#071429] border border-cyan-400/40 flex flex-col items-center justify-center gap-2 p-5 text-center">
+                <Sparkles className="w-6 h-6 text-cyan-300 animate-spin" />
+                <p className="text-xs sm:text-sm font-semibold text-cyan-100">
+                  A preparar a figura ilustrativa deste tema...
+                </p>
+              </div>
+            ) : null}
 
-            {/* 3. Cartões em 2 a 3 Colunas */}
+            {/* 3. Colunas com Passagens Resumidas Explicando Muito Bem (3 a 5 Colunas) */}
             {content.sections.length > 0 && (
               <div
                 className={`grid grid-cols-1 gap-2.5 ${
-                  content.sections.length >= 3 ? 'sm:grid-cols-3' : 'sm:grid-cols-2'
+                  content.sections.length === 4
+                    ? 'sm:grid-cols-2 lg:grid-cols-4'
+                    : content.sections.length >= 3
+                    ? 'sm:grid-cols-3'
+                    : 'sm:grid-cols-2'
                 }`}
               >
                 {content.sections.map((sec, idx) => (
                   <div
                     key={idx}
-                    className="p-3.5 rounded-xl bg-[#071124] border border-cyan-500/25 space-y-1.5"
+                    className="p-3.5 rounded-xl bg-[#071124] border border-cyan-500/25 flex flex-col justify-between gap-2"
                   >
-                    <div className="text-xs font-bold text-cyan-300">{sec.heading}</div>
-                    <RichMarkdownBlock text={sec.body} className="text-[13px] text-slate-200" />
+                    <div className="space-y-1.5">
+                      <div className="text-xs font-bold text-cyan-300">{sec.heading}</div>
+                      <RichMarkdownBlock text={sec.body} className="text-[13px] text-slate-200 leading-relaxed" />
+                    </div>
+                    {sec.practicalExample && (
+                      <div className="pt-2 border-t border-cyan-500/20 text-[12px] text-emerald-200/95 leading-relaxed">
+                        <span className="font-bold text-emerald-300">Exemplo prático: </span>
+                        {sec.practicalExample}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
             )}
 
-            {/* 4. Fórmula em LaTeX + Legenda de Variáveis + 1 Exemplo Numérico Resolvido */}
-            {(content.formula || content.exampleBody) && (
+            {/* 4. Fórmulas (Completa até à Simplificada) + Legenda de Cada Letra + Exemplo Numérico + Exemplo Dia a Dia */}
+            {(content.formula || content.simplifiedFormula || content.exampleBody || content.everydayExample) && (
               <div className="space-y-2.5">
-                {content.formula && (
-                  <div className="p-3.5 rounded-xl bg-[#061124] border border-cyan-400/35 space-y-2">
-                    <div className="text-[11px] font-mono font-bold uppercase tracking-widest text-cyan-300">
-                      Fórmula Principal
+                {(content.formula || content.simplifiedFormula) && (
+                  <div className="p-3.5 rounded-xl bg-[#061124] border border-cyan-400/35 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-[11px] font-mono font-bold uppercase tracking-widest text-cyan-300">
+                        Fórmulas e Significado das Letras
+                      </div>
+                      {content.simplifiedFormulaNote && (
+                        <span className="text-[11px] font-medium text-cyan-200/80">
+                          {content.simplifiedFormulaNote}
+                        </span>
+                      )}
                     </div>
-                    <div className="px-3 py-2 rounded-lg bg-[#030815] border border-cyan-500/25">
-                      <KatexBlock math={content.formula} displayMode />
+
+                    <div className={`grid grid-cols-1 gap-2.5 ${content.formula && content.simplifiedFormula ? 'sm:grid-cols-2' : ''}`}>
+                      {content.formula && (
+                        <div className="p-2.5 rounded-lg bg-[#030815] border border-cyan-500/25 space-y-1">
+                          <div className="text-[10px] font-mono font-bold uppercase tracking-wider text-cyan-300">
+                            Fórmula Completa
+                          </div>
+                          <KatexBlock math={content.formula} displayMode />
+                        </div>
+                      )}
+                      {content.simplifiedFormula && (
+                        <div className="p-2.5 rounded-lg bg-[#041222] border border-emerald-400/35 space-y-1">
+                          <div className="text-[10px] font-mono font-bold uppercase tracking-wider text-emerald-300">
+                            Fórmula Simplificada
+                          </div>
+                          <KatexBlock math={content.simplifiedFormula} displayMode />
+                        </div>
+                      )}
                     </div>
+
                     {content.formulaLegend && content.formulaLegend.length > 0 && (
-                      <ul className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 pt-1 text-xs text-slate-300">
-                        {content.formulaLegend.map((item, lIdx) => (
-                          <li key={lIdx} className="flex items-start gap-1.5">
-                            <span className="text-cyan-400 font-bold">•</span>
-                            <span>{item}</span>
-                          </li>
-                        ))}
-                      </ul>
+                      <div className="pt-1 space-y-1">
+                        <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 font-bold">
+                          O que significa cada letra:
+                        </div>
+                        <ul className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 text-xs text-slate-200">
+                          {content.formulaLegend.map((item, lIdx) => (
+                            <li key={lIdx} className="flex items-start gap-1.5">
+                              <span className="text-cyan-400 font-bold">•</span>
+                              <span>{item}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
                     )}
                   </div>
                 )}
@@ -1513,11 +1742,23 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
                 {content.exampleBody && (
                   <div className="p-3.5 rounded-xl bg-emerald-950/50 border border-emerald-400/60 space-y-1.5">
                     <div className="text-[11px] font-mono font-bold uppercase tracking-widest text-emerald-300">
-                      {content.exampleTitle || 'Exemplo Numérico Resolvido'}
+                      {content.exampleTitle || 'Exemplo Numérico Resolvido Passo a Passo'}
                     </div>
                     <RichMarkdownBlock
                       text={content.exampleBody}
                       className="text-sm text-emerald-100 leading-[1.6] whitespace-normal break-words not-italic"
+                    />
+                  </div>
+                )}
+
+                {content.everydayExample && (
+                  <div className="p-3.5 rounded-xl bg-[#07182B] border border-sky-400/40 space-y-1">
+                    <div className="text-[11px] font-mono font-bold uppercase tracking-widest text-sky-300">
+                      Exemplo Simplificado do Dia a Dia
+                    </div>
+                    <RichMarkdownBlock
+                      text={content.everydayExample}
+                      className="text-xs sm:text-[13px] text-sky-100 leading-relaxed"
                     />
                   </div>
                 )}

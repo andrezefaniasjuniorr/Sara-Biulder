@@ -31,6 +31,7 @@ import type {
   DocumentThemeCategory,
 } from '../types/builder';
 import {
+  containsBannedFourBoxTemplate,
   resolveComplexSvgForDiagram,
   svgMarkupToPngDataUrlAsync,
 } from './technicalSvgEngine';
@@ -55,6 +56,7 @@ async function preRasterizeBlueprintDiagrams(
   await Promise.all(
     specs.map(async ({ spec, ctx }) => {
       const svg = resolveComplexSvgForDiagram(spec, ctx, blueprint.palette);
+      if (!svg) return;
       const png = await svgMarkupToPngDataUrlAsync(svg, 1280, 724);
       if (png) {
         map.set(spec, png);
@@ -385,6 +387,17 @@ export function renderDiagramToPngDataUrl(
   palette: DocumentPalette
 ): string | null {
   if (typeof document === 'undefined' || !diagram) return null;
+  const rawNodes = (diagram.nodes || []).slice(0, 5);
+  const combinedNodesText = rawNodes.map((n) => `${n.badge} ${n.title} ${n.detail || ''}`).join(' ');
+  if (
+    diagram.kind !== 'overload_curve' &&
+    (rawNodes.length < 3 ||
+      containsBannedFourBoxTemplate(combinedNodesText) ||
+      (/\bentrada\b/i.test(combinedNodesText) && /\bresultado\b/i.test(combinedNodesText)))
+  ) {
+    return null;
+  }
+
   const width = 960;
   const height = 430;
   const canvas = document.createElement('canvas');
@@ -411,7 +424,7 @@ export function renderDiagramToPngDataUrl(
   ctx.font = 'bold 21px sans-serif';
   ctx.fillText(String(diagram.title || 'Diagrama Técnico').slice(0, 62), 28, 35);
 
-  const nodes = (diagram.nodes || []).slice(0, 5);
+  const nodes = rawNodes;
   const count = Math.max(1, nodes.length);
 
   if (diagram.kind === 'overload_curve') {
@@ -1903,11 +1916,7 @@ function renderSinglePptxSlide(
     const diagSpec = s.diagram || {
       kind: 'flowchart' as const,
       title: s.title,
-      nodes: [
-        { badge: '01', title: 'Entrada', detail: 'Contexto inicial' },
-        { badge: '02', title: 'Execução', detail: 'Aplicação estruturada' },
-        { badge: '03', title: 'Resultado', detail: 'Valor entregue' },
-      ],
+      nodes: [],
     };
     const diagPng = diagramPngMap?.get(diagSpec) || renderDiagramToPngDataUrl(diagSpec, p);
     if (diagPng) {

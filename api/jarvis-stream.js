@@ -13,6 +13,7 @@ import {
   prepareJarvisContextNode,
   readJsonBody,
   setCorsHeaders,
+  shouldEnableGoogleSearchForPrompt,
   withTimeout,
 } from './_saraCore.js';
 
@@ -65,12 +66,14 @@ export default async function handler(req, res) {
         let chunkWatchdog;
         try {
           sendEvent({ type: 'status', model });
+          const useGoogleSearch = shouldEnableGoogleSearchForPrompt(body?.prompt);
           const streamResp = await withTimeout(
             client.models.generateContentStream({
               model,
               contents,
               config: {
                 systemInstruction: getSaraJarvisStreamPrompt(body?.userIdentity, body) || SARA_JARVIS_STREAM_PROTOCOL,
+                ...(useGoogleSearch ? { tools: [{ googleSearch: {} }] } : {}),
                 ...(model.startsWith('gemini-4')
                   ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
                   : model.startsWith('gemini-3.1')

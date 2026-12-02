@@ -12,6 +12,7 @@ import {
   isRetryableHttpStatus,
   prepareJarvisContextEdge,
   resolveEdgeApiKeys,
+  shouldEnableGoogleSearchForPromptEdge,
 } from './_saraEdge.js';
 
 export async function onRequestOptions() {
@@ -80,6 +81,7 @@ export async function onRequestPost(context) {
               ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } }
               : { temperature: 0.9 };
 
+            const useGoogleSearch = shouldEnableGoogleSearchForPromptEdge(body?.prompt);
             const resp = await fetch(url, {
               method: 'POST',
               signal: abortCtrl.signal,
@@ -91,6 +93,7 @@ export async function onRequestPost(context) {
               body: JSON.stringify({
                 system_instruction: { parts: [{ text: getSaraJarvisStreamPrompt(body?.userIdentity, body) || SARA_JARVIS_STREAM_PROTOCOL }] },
                 contents,
+                ...(useGoogleSearch ? { tools: [{ googleSearch: {} }] } : {}),
                 generationConfig,
               }),
             });
