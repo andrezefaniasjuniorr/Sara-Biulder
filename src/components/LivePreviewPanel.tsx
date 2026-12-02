@@ -30,6 +30,7 @@ import { buildExternalStudioExportPrompt } from '../utils/builderScaffolder';
 import { GeneratedChatImageCard } from './GeneratedChatImageCard';
 import { DocumentPreviewViewer } from './DocumentPreviewViewer';
 import { downloadImageDataUrl, type SaraImageStyle } from '../services/imageGenService';
+import { useSmartPerfProfile } from '../utils/devicePerf';
 
 export interface GeneratedPreviewImageState {
   messageId: string;
@@ -122,6 +123,7 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
   documentVersions,
   onSelectDocumentVersion,
 }) => {
+  const smartPerf = useSmartPerfProfile();
   const [internalFullscreen, setInternalFullscreen] = useState(false);
   const [showExternalStudioModal, setShowExternalStudioModal] = useState(false);
   const [copiedExternalPrompt, setCopiedExternalPrompt] = useState(false);
@@ -139,14 +141,14 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
     const justFinishedBuild = prevIsBuildingRef.current && !isBuilding;
     prevIsBuildingRef.current = isBuilding;
 
-    if (justFinishedBuild) {
+    if (justFinishedBuild || !isBuilding) {
       setDebouncedFiles(files);
       return;
     }
 
     const timer = setTimeout(() => {
       setDebouncedFiles(files);
-    }, isBuilding ? 220 : 80);
+    }, 180);
     return () => clearTimeout(timer);
   }, [files, isBuilding, refreshSeed]);
 
@@ -178,7 +180,9 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
         <button
           type="button"
           onClick={onTogglePresentation}
-          className="fixed top-3 right-3 z-50 px-3 py-1.5 rounded-lg bg-[#0A0A0F]/85 hover:bg-[#12121A] border border-[#1F1F2E] text-xs font-semibold text-white flex items-center gap-1.5 backdrop-blur-md shadow-xl cursor-pointer"
+          className={`fixed top-3 right-3 z-50 px-3 py-1.5 rounded-lg bg-[#0A0A0F]/85 hover:bg-[#12121A] border border-[#1F1F2E] text-xs font-semibold text-white flex items-center gap-1.5 ${
+            smartPerf.allowBlur ? 'backdrop-blur-md' : ''
+          } shadow-xl cursor-pointer`}
           title="Sair do Modo Apresentação (Esc)"
         >
           <X className="w-3.5 h-3.5 text-rose-400" />
@@ -318,7 +322,11 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
 
       {/* Modal Abrir no Estúdio Externo */}
       {showExternalStudioModal && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+        <div
+          className={`fixed inset-0 z-50 bg-black/80 ${
+            smartPerf.allowBlur ? 'backdrop-blur-sm' : ''
+          } flex items-center justify-center p-4`}
+        >
           <div className="w-full max-w-2xl rounded-2xl bg-[#0D1117] border border-cyan-500/40 shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
             <div className="px-4 py-3 border-b border-[#1E2433] flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-sm font-bold text-white">
@@ -478,7 +486,11 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
 
         {/* Overlay ao vivo durante construção */}
         {isBuilding && !generatedDocument?.isLiveDraft && (
-          <div className="absolute inset-0 bg-[#07070B]/80 backdrop-blur-sm flex items-center justify-center p-4 z-20">
+          <div
+            className={`absolute inset-0 bg-[#07070B]/85 ${
+              smartPerf.allowBlur ? 'backdrop-blur-sm' : ''
+            } flex items-center justify-center p-4 z-20`}
+          >
             <div className="max-w-sm w-full rounded-2xl bg-[#090D16] border border-cyan-500/40 p-5 shadow-[0_0_30px_rgba(6,182,212,0.18)] space-y-3 text-center">
               <div className="w-11 h-11 mx-auto rounded-xl bg-cyan-500/15 border border-cyan-400/40 flex items-center justify-center">
                 <Loader2 className="w-5 h-5 text-cyan-400 animate-spin" />

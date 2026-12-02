@@ -284,6 +284,71 @@ export function parseImageVoiceCommand(rawText: string): ImageVoiceAction | null
   return null;
 }
 
+/**
+ * Gera a fala imediata de professora para tocar EM PARALELO enquanto a imagem está a ser criada,
+ * mantendo a voz natural, a boca sincronizada e zero espera silenciosa.
+ */
+export function buildParallelImageExplanationSpeech(
+  subjectPrompt: string,
+  style: SaraImageStyle = 'realistic'
+): string {
+  const cleanSubject = String(subjectPrompt || 'este tema')
+    .replace(/\s+/g, ' ')
+    .replace(/[.!?]+$/g, '')
+    .trim();
+  const norm = cleanSubject
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  const styleNote =
+    style === 'pixar3d'
+      ? 'Estou a montar tudo com iluminação suave em três dimensões para dar volume real.'
+      : style === 'drawing'
+      ? 'Estou a traçar as linhas e os detalhes principais num desenho bem claro para facilitar a visualização.'
+      : 'Estou a compor a cena com luz natural e foco nítido nos detalhes principais.';
+
+  let domainDetail =
+    `Olha, imagina todos os elementos de ${cleanSubject} organizados no ponto central para se perceber logo como funciona. ` +
+    'Repara nisto: num bom esquema visual, a forma principal destaca-se primeiro e as ligações em volta mostram o efeito na prática.';
+
+  if (/\b(aterramento|terra|choque|disjuntor|quadro|tomada)\b/i.test(norm)) {
+    domainDetail =
+      'Olha, imagina que a corrente elétrica que escapa da carcaça precisa de um caminho muito fácil até ao solo. ' +
+      'Repara nisto: a haste fincada na terra recebe essa energia por um fio verde e amarelo para proteger quem toca no aparelho.';
+  } else if (/\b(bobina|indutor|solenoide|espiras|eletroiman|oersted|faraday)\b/i.test(norm)) {
+    domainDetail =
+      'Olha, imagina um fio de cobre enrolado várias vezes em volta de um núcleo central. ' +
+      'Repara nisto: quando a corrente passa pelas espiras, cada volta soma força e cria um campo magnético concentrado no meio.';
+  } else if (/\b(iman|magnet|polo norte|polo sul|campo magnetico)\b/i.test(norm)) {
+    domainDetail =
+      'Olha, imagina forças invisíveis a sair do polo Norte e a entrar no polo Sul em arcos contínuos. ' +
+      'Repara nisto: é exatamente ao longo dessas linhas curvas que os metais ferromagnéticos são puxados.';
+  } else if (/\b(fotossintese|planta|folha|cloroplasto)\b/i.test(norm)) {
+    domainDetail =
+      'Olha, imagina a folha como uma pequena cozinha movida a luz solar. ' +
+      'Repara nisto: ela junta água das raízes com gás carbónico do ar para produzir alimento e libertar oxigénio.';
+  } else if (/\b(cilindro|pneumatico|pistao|embolo|hidraulic)\b/i.test(norm)) {
+    domainDetail =
+      'Olha, imagina uma seringa bem resistente onde o ar comprimido empurra a peça interna para a frente. ' +
+      'Repara nisto: o êmbolo desliza com vedantes para não perder pressão e uma mola ajuda no retorno.';
+  } else if (/\b(motor|gerador|turbina|carro|veiculo)\b/i.test(norm)) {
+    domainDetail =
+      'Olha, imagina a energia a entrar numa ponta e a transformar-se em movimento contínuo na outra. ' +
+      'Repara nisto: as peças encaixam por ordem para aproveitar cada força sem desperdiçar esforço.';
+  } else if (/\b(coracao|pulmao|celula|atomo|molecula|agua|dna)\b/i.test(norm)) {
+    domainDetail =
+      'Olha, imagina ampliar esta estrutura milhões de vezes para ver cada parte no seu lugar certo. ' +
+      'Repara nisto: cada secção tem uma função específica e todas trabalham em conjunto ao mesmo tempo.';
+  }
+
+  return (
+    `Boa, já estou a preparar essa imagem de ${cleanSubject} para ti, enquanto isso deixa-me explicar. ` +
+    `${domainDetail} ` +
+    `${styleNote}`
+  );
+}
+
 export type GenerateSaraImageResult =
   | { ok: true; dataUrl: string; seed: number; style: SaraImageStyle; isTopQuality: boolean }
   | { ok: false; error: string };

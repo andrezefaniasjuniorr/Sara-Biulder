@@ -140,6 +140,7 @@ import {
   verifySessionAccountPassword,
 } from './services/authService';
 import {
+  buildParallelImageExplanationSpeech,
   downloadImageDataUrl,
   extractImageGenRequest,
   generateNewImageSeed,
@@ -221,6 +222,7 @@ import {
   getVariedStopAckSpeech,
   getVoiceReadingStatus,
   getWorkspaceSwitchSpeech,
+  hasPausedSaraSpeech,
   inferDomainFromText,
   interruptSaraAndListen,
   isAssistantExplanationIntent,
@@ -231,9 +233,11 @@ import {
   isWithinStopCooldown,
   parseBuilderCommandGate,
   parseVoiceCommand,
+  pauseSaraSpeech,
   pauseVoiceReading,
   playCompletionChime,
   reconstructDistortedVoiceInput,
+  resumePausedSaraSpeech,
   resumeVoiceReading,
   setSaraCallMode,
   setSaraSilenced,
@@ -965,6 +969,8 @@ export default function App() {
   const [isJarvisPanelOpen, setIsJarvisPanelOpen] = useState(false);
   const jarvisRepeatRef = useRef<(() => void) | null>(null);
   const jarvisContinueRef = useRef<(() => Promise<void>) | null>(null);
+  const jarvisPauseAbortRef = useRef<(() => void) | null>(null);
+  const jarvisResumeGenRef = useRef<(() => Promise<void>) | null>(null);
   const jarvisMediaControlRef = useRef<{
     pause: () => void;
     resume: () => void;
@@ -4298,6 +4304,7 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         }
         activeBuildAbortRef.current = null;
       }
+      jarvisPauseAbortRef.current?.();
       setIsThinking(false);
       setLiveBuild({
         isBuilding: false,
@@ -4307,16 +4314,14 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
         createdFiles: [],
       });
       updateCurrentProjectStatus('Pausado');
-      stopSaraSpeech();
-      if (getVoiceReadingStatus().active && !getVoiceReadingStatus().paused) {
-        pauseVoiceReading();
-      }
+      pauseSaraSpeech();
       jarvisMediaControlRef.current?.pause();
       showToast('⏸️ PAUSADO - à espera');
       if (spokenFeedback) {
         speakAsSara('Pausado. Fico à espera do teu comando para continuar.', voiceEnabledRef.current, {
           level: 'short',
           forceSpeak: true,
+          preservePausedSpeech: true,
         });
       }
     },
@@ -4327,6 +4332,17 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
     isStudioPausedRef.current = false;
     setIsStudioPaused(false);
     missionPausedRef.current = false;
+
+    if (workspaceModeRef.current === 'jarvis' && jarvisResumeGenRef.current) {
+      showToast('▶️ A continuar...');
+      await jarvisResumeGenRef.current();
+      return;
+    }
+
+    if (resumePausedSaraSpeech()) {
+      showToast('▶️ A continuar explicação...');
+      return;
+    }
 
     const resumePayload = pausedResumePayloadRef.current;
     if (mission.active && mission.paused) {
@@ -4788,52 +4804,23 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
       }
 
       if (cmd.type === 'stop_all_and_pause') {
-        if (
-          workspaceModeRef.current === 'builder' &&
-          (isThinking || liveBuild.isBuilding || mission.active || Boolean(activeBuildAbortRef.current))
-        ) {
-          pauseStudioActivity(true);
-        } else {
-          stopSaraSpeech();
-          if (workspaceModeRef.current === 'builder') {
-            missionAbortRef.current = true;
-            setIsThinking(false);
-            setLiveBuild({
-              isBuilding: false,
-              phase: 'idle',
-              elapsedSeconds: 0,
-              steps: [],
-              createdFiles: [],
-            });
-            showToast('Construção parada');
-          }
-          if (getVoiceReadingStatus().active && !getVoiceReadingStatus().paused) {
-            pauseVoiceReading();
-          }
-          jarvisMediaControlRef.current?.pause();
+        pauseStudioActivity(true);
+        if (workspaceModeRef.current === 'builder') {
+          missionAbortRef.current = true;
         }
         return true;
       }
 
       if (cmd.type === 'pause_current_activity') {
-        if (
-          workspaceModeRef.current === 'builder' &&
-          (isThinking || liveBuild.isBuilding || mission.active || Boolean(activeBuildAbortRef.current))
-        ) {
-          pauseStudioActivity(true);
-        } else {
-          stopSaraSpeech();
-          if (getVoiceReadingStatus().active && !getVoiceReadingStatus().paused) {
-            pauseVoiceReading();
-          }
-          jarvisMediaControlRef.current?.pause();
-        }
+        pauseStudioActivity(true);
         return true;
       }
 
       if (cmd.type === 'resume_project_build') {
         if (
           isStudioPausedRef.current ||
+          hasPausedSaraSpeech() ||
+          getVoiceReadingStatus().paused ||
           (mission.active && mission.paused) ||
           Boolean(pausedResumePayloadRef.current) ||
           (workspaceModeRef.current === 'builder' && activeContractRef.current?.phase === 'building_parts')
@@ -6715,12 +6702,12 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
         setMessages((prev) => [...prev, ...nextMsgs]);
       }
 
-      if (isTop) {
-        speakAsSara(IMAGE_CREATING_TOP_MESSAGE, voiceEnabledRef.current, {
-          level: 'short',
-          forceSpeak: true,
-        });
-      }
+      const parallelSpeech = buildParallelImageExplanationSpeech(imgPrompt, chosenStyle);
+      speakAsSara(parallelSpeech, voiceEnabledRef.current, {
+        level: 'full',
+        forceSpeak: true,
+        isQuestionReply: true,
+      });
 
       const res = await generateSaraImage(imgPrompt, {
         style: chosenStyle,
@@ -6758,9 +6745,10 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
               : m
           )
         );
-        speakAsSara(options?.spokenConfirmText || 'Aqui está a tua imagem.', voiceEnabledRef.current, {
+        speakAsSara(options?.spokenConfirmText || 'Já está aqui, olha.', voiceEnabledRef.current, {
           level: 'short',
           forceSpeak: true,
+          queueIfSpeaking: true,
         });
       } else {
         setPreviewGeneratedImage({
@@ -7589,15 +7577,11 @@ Mantém 100% do código, botões, páginas e cores atuais intactos.`,
           ? extractImageGenRequest(trimmed)
           : null;
       if (imgReq) {
-        if (imgReq.qualityTop || imgReq.style) {
-          await runBuilderImageGeneration(imgReq.prompt, {
-            userDisplayText: isVoice ? undefined : trimmed,
-            style: imgReq.style || 'realistic',
-            qualityTop: imgReq.qualityTop,
-          });
-        } else {
-          askBuilderImageStyle(imgReq.prompt, isVoice ? undefined : trimmed);
-        }
+        await runBuilderImageGeneration(imgReq.prompt, {
+          userDisplayText: isVoice ? undefined : trimmed,
+          style: imgReq.style || 'realistic',
+          qualityTop: imgReq.qualityTop,
+        });
         return;
       }
 
@@ -10398,6 +10382,11 @@ Pedido do utilizador: ${activePrompt}`
           onDeleteReminder={handleDeleteReminder}
           onScheduleBackgroundReminder={handleScheduleBackgroundReminder}
           radarControlRef={radarControlRef}
+          isStudioPaused={isStudioPaused}
+          onPauseStudio={pauseStudioActivity}
+          onResumeStudio={resumeStudioActivity}
+          externalPauseAbortRef={jarvisPauseAbortRef}
+          externalResumeGenRef={jarvisResumeGenRef}
         />
       ) : (
         <>

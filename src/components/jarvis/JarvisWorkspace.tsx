@@ -106,6 +106,7 @@ import {
 import { evaluateNonOwnerGuard } from '../../services/authService';
 import { GeneratedChatImageCard } from '../GeneratedChatImageCard';
 import {
+  buildParallelImageExplanationSpeech,
   downloadImageDataUrl,
   extractImageGenRequest,
   generateNewImageSeed,
@@ -129,19 +130,23 @@ import {
   createStreamingSpeechSession,
   getBackgroundBuildAckSpeech,
   getVoiceReadingStatus,
+  hasPausedSaraSpeech,
   inferDomainFromText,
-  isSaraCallMode,
   parseVoiceCommand,
+  pauseSaraSpeech,
   pauseVoiceReading,
   reconstructDistortedVoiceInput,
+  resumePausedSaraSpeech,
   resumeVoiceReading,
   speakAsSara,
   startVoiceReading,
   stopVoiceReading,
   subscribeVoiceReadingStatus,
+  isSaraCallMode,
   type VoiceCommandAction,
   type VoiceReadingStatus,
 } from '../../utils/voiceService';
+import { useSmartPerfProfile } from '../../utils/devicePerf';
 import {
   buildLocalTrackFromFile,
   createLocalBlobUrl,
@@ -350,6 +355,11 @@ interface JarvisWorkspaceProps {
   onDeleteReminder?: (id: string) => void;
   onScheduleBackgroundReminder?: (text: string) => { handled: boolean; reply?: string };
   radarControlRef?: React.RefObject<RadarExternalControlHandle | null>;
+  isStudioPaused?: boolean;
+  onPauseStudio?: (spokenFeedback?: boolean) => void;
+  onResumeStudio?: () => Promise<void> | void;
+  externalPauseAbortRef?: React.MutableRefObject<(() => void) | null>;
+  externalResumeGenRef?: React.MutableRefObject<(() => Promise<void>) | null>;
 }
 
 const IRON_MAN_PROCESS_LINES = [
@@ -374,6 +384,169 @@ function formatUptimeHMS(totalSeconds: number): string {
   const secs = String(s % 60).padStart(2, '0');
   return `${hrs}:${mins}:${secs}`;
 }
+
+const RingGaugeItem = React.memo(function RingGaugeItem({
+  valueText,
+  pct,
+  label,
+  colorHex,
+}: {
+  valueText: string;
+  pct: number;
+  label: string;
+  colorHex: string;
+}) {
+  const r = 21;
+  const circ = 2 * Math.PI * r;
+  const clamped = Math.max(4, Math.min(100, pct));
+  const offset = circ - (clamped / 100) * circ;
+  return (
+    <div className="flex flex-col items-center">
+      <div className="relative w-14 h-14 flex items-center justify-center">
+        <svg className="w-14 h-14 -rotate-90" viewBox="0 0 54 54">
+          <circle
+            cx="27"
+            cy="27"
+            r={r}
+            fill="none"
+            stroke="rgba(0, 229, 255, 0.14)"
+            strokeWidth="4"
+          />
+          <circle
+            cx="27"
+            cy="27"
+            r={r}
+            fill="none"
+            stroke={colorHex}
+            strokeWidth="4"
+            strokeLinecap="round"
+            strokeDasharray={circ}
+            strokeDashoffset={offset}
+            className="transition-all duration-700"
+          />
+        </svg>
+        <span className="absolute text-[10px] font-mono font-bold text-white tabular-nums">
+          {valueText}
+        </span>
+      </div>
+      <span className="text-[9px] font-mono tracking-widest text-slate-400 mt-0.5 uppercase">
+        {label}
+      </span>
+    </div>
+  );
+});
+
+const SystemCoreGaugesCard = React.memo(function SystemCoreGaugesCard({
+  isThinking,
+  isSaraSpeaking,
+  isListening,
+  jsHeapPct,
+  isPaused,
+}: {
+  isThinking: boolean;
+  isSaraSpeaking: boolean;
+  isListening: boolean;
+  jsHeapPct: number | null;
+  isPaused: boolean;
+}) {
+  const [pulseTick, setPulseTick] = useState(0);
+  useEffect(() => {
+    if (isPaused) return;
+    const t = setInterval(() => {
+      setPulseTick((v) => (v + 1) % 3600);
+    }, 1500);
+    return () => clearInterval(t);
+  }, [isPaused]);
+
+  const cpuBase = isThinking ? 76 : isSaraSpeaking ? 52 : isListening ? 38 : 26;
+  const cpuWave = Math.round(Math.sin(pulseTick * 0.85) * 6 + Math.cos(pulseTick * 0.4) * 3);
+  const cpuPct = Math.max(12, Math.min(98, cpuBase + cpuWave));
+  const memPct =
+    jsHeapPct !== null
+      ? Math.max(18, Math.min(95, jsHeapPct))
+      : 48 + Math.round(Math.sin(pulseTick * 0.35) * 3);
+  const coreTempBase = isThinking ? 58 : isSaraSpeaking ? 51 : 44;
+  const coreTempC = coreTempBase + (pulseTick % 3);
+
+  return (
+    <div className="p-2.5 rounded-2xl bg-[#071125]/90 border border-cyan-500/25 space-y-2">
+      <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-widest">
+        <span className="text-cyan-300 font-bold flex items-center gap-1.5">
+          <Cpu className="w-3.5 h-3.5 text-[#00E5FF]" />
+          NÚCLEO SISTEMA
+        </span>
+        <span className={isPaused ? 'text-amber-300 font-bold' : 'text-emerald-300 font-bold'}>
+          {isPaused ? 'PAUSADO' : 'ATIVO'}
+        </span>
+      </div>
+      <div className="grid grid-cols-3 gap-1 pt-0.5">
+        <RingGaugeItem valueText={`${cpuPct}%`} pct={cpuPct} label="CPU" colorHex="#00E5FF" />
+        <RingGaugeItem valueText={`${memPct}%`} pct={memPct} label="MEM" colorHex="#38BDF8" />
+        <RingGaugeItem
+          valueText={`${coreTempC}°C`}
+          pct={coreTempC + 10}
+          label="NÚCLEO"
+          colorHex="#FF2A4B"
+        />
+      </div>
+    </div>
+  );
+});
+
+const LiveHudClock = React.memo(function LiveHudClock({ isPaused }: { isPaused: boolean }) {
+  const [clockNow, setClockNow] = useState<Date>(() => new Date());
+  useEffect(() => {
+    if (isPaused) return;
+    const t = setInterval(() => setClockNow(new Date()), 1000);
+    return () => clearInterval(t);
+  }, [isPaused]);
+  return (
+    <span className="tabular-nums">
+      {clockNow.toLocaleTimeString('pt-PT', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      })}
+    </span>
+  );
+});
+
+const LiveSessionUptime = React.memo(function LiveSessionUptime({ isPaused }: { isPaused: boolean }) {
+  const [uptimeSeconds, setUptimeSeconds] = useState(0);
+  useEffect(() => {
+    if (isPaused) return;
+    const t = setInterval(() => setUptimeSeconds((s) => s + 1), 1000);
+    return () => clearInterval(t);
+  }, [isPaused]);
+  return <>{formatUptimeHMS(uptimeSeconds)}</>;
+});
+
+const NeuralProcPercent = React.memo(function NeuralProcPercent({
+  isThinking,
+  thinkingPercent,
+  isSaraSpeaking,
+  isPaused,
+}: {
+  isThinking: boolean;
+  thinkingPercent: number;
+  isSaraSpeaking: boolean;
+  isPaused: boolean;
+}) {
+  const [pulseTick, setPulseTick] = useState(0);
+  useEffect(() => {
+    if (isPaused) return;
+    const t = setInterval(() => setPulseTick((v) => (v + 1) % 3600), 1600);
+    return () => clearInterval(t);
+  }, [isPaused]);
+  const pct = isPaused
+    ? 0
+    : isThinking
+    ? thinkingPercent || 78
+    : isSaraSpeaking
+    ? 94
+    : 64 + (pulseTick % 7);
+  return <div className="text-cyan-200 font-bold tabular-nums">{pct}%</div>;
+});
 
 function normalizeChatInlineSvg(rawSvg: string): string {
   const cleaned = String(rawSvg || '')
@@ -671,7 +844,14 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   onDeleteReminder,
   onScheduleBackgroundReminder,
   radarControlRef,
+  isStudioPaused = false,
+  onPauseStudio,
+  onResumeStudio,
+  externalPauseAbortRef,
+  externalResumeGenRef,
 }) => {
+  const smartPerf = useSmartPerfProfile();
+  const effectivePaused = Boolean(isStudioPaused);
   const initialBundle = useMemo(
     () =>
       loadJarvisLocalBundle(
@@ -758,9 +938,9 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   const [pendingDoc, setPendingDoc] = useState<JarvisDocumentItem | null>(null);
   const [activeDoc, setActiveDoc] = useState<JarvisDocumentItem | null>(null);
 
-  const [now, setNow] = useState<Date>(() => new Date());
-  const [uptimeSeconds, setUptimeSeconds] = useState(0);
-  const [hudPulseTick, setHudPulseTick] = useState(0);
+  const [minuteNow, setMinuteNow] = useState<Date>(() => new Date());
+  const activeJarvisAbortRef = useRef<AbortController | null>(null);
+  const pausedJarvisPromptRef = useRef<{ prompt: string; source: 'voice' | 'text' } | null>(null);
 
   const [weather, setWeather] = useState<JarvisWeatherInfo>({
     tempC: null,
@@ -985,12 +1165,12 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         setConversation((prev) => [...prev.slice(-26), ...entriesToAppend]);
       }
 
-      if (isTop) {
-        speakAsSara(IMAGE_CREATING_TOP_MESSAGE, voiceEnabled, {
-          level: 'short',
-          forceSpeak: true,
-        });
-      }
+      const parallelSpeech = buildParallelImageExplanationSpeech(imgPrompt, chosenStyle);
+      speakAsSara(parallelSpeech, voiceEnabled, {
+        level: 'full',
+        forceSpeak: true,
+        isQuestionReply: true,
+      });
 
       setMood('thinking');
       const res = await generateSaraImage(imgPrompt, {
@@ -1039,9 +1219,10 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               : entry
           )
         );
-        speakAsSara(options?.spokenConfirmText || 'Aqui está a tua imagem.', voiceEnabled, {
+        speakAsSara(options?.spokenConfirmText || 'Já está aqui, olha.', voiceEnabled, {
           level: 'short',
           forceSpeak: true,
+          queueIfSpeaking: true,
         });
       } else {
         setMood('idle');
@@ -2414,16 +2595,18 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
     };
   }, [voiceEnabled, isSaraSilenced, isCallMode, onNotify]);
 
-  // Relógio ao vivo (1s) + Uptime (alarmes globais correm no App.tsx para funcionar em todos os modos e Vigia)
+  // Atualização económica de minuto & telemetria a cada 15s (evita re-renderizar a árvore toda 1x/segundo)
   useEffect(() => {
-    const interval = setInterval(() => {
-      const current = new Date();
-      setNow(current);
-      setUptimeSeconds((s) => s + 1);
-      setHudPulseTick((t) => (t + 1) % 3600);
+    const minuteTimer = setInterval(() => {
+      setMinuteNow(new Date());
+    }, 60000);
+    const telemetryTimer = setInterval(() => {
       setTelemetry(readSyncSystemTelemetry(batteryInfoRef.current));
-    }, 1000);
-    return () => clearInterval(interval);
+    }, 15000);
+    return () => {
+      clearInterval(minuteTimer);
+      clearInterval(telemetryTimer);
+    };
   }, []);
 
   // Verificador automático em 2.º plano da Agenda (a cada 30s + imediato ao atualizar agenda)
@@ -2498,6 +2681,17 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
     }, 12000);
     return () => clearInterval(t);
   }, []);
+
+  const isThinkingRef = useRef(isThinking);
+  isThinkingRef.current = isThinking;
+  const isSaraSpeakingRef = useRef(isSaraSpeaking);
+  isSaraSpeakingRef.current = isSaraSpeaking;
+  const isListeningRef = useRef(isListening);
+  isListeningRef.current = isListening;
+  const telemetryLiveRef = useRef(telemetry);
+  telemetryLiveRef.current = telemetry;
+  const effectivePausedRef = useRef(effectivePaused);
+  effectivePausedRef.current = effectivePaused;
 
   // Gráficos Chart.js ao vivo (Sparkline Diagnóstico à esquerda + Tráfego de Rede à direita)
   useEffect(() => {
@@ -2593,8 +2787,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       }
     }
 
+    const chartTickMs = smartPerf.isWatch ? 2400 : 1200;
     const liveInterval = setInterval(() => {
-      const activeBoost = isThinking ? 16 : isSaraSpeaking ? 11 : 0;
+      if (effectivePausedRef.current) return;
+      const activeBoost = isThinkingRef.current ? 16 : isSaraSpeakingRef.current ? 11 : 0;
+      const curTelemetry = telemetryLiveRef.current;
       if (diagChartRef.current) {
         const arr = diagChartRef.current.data.datasets[0].data as number[];
         const nextVal = Math.max(
@@ -2611,11 +2808,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       if (netChartRef.current) {
         const rx = netChartRef.current.data.datasets[0].data as number[];
         const tx = netChartRef.current.data.datasets[1].data as number[];
-        const baseDown = telemetry.online ? telemetry.downlinkMbps || 14 : 0;
-        const nextRx = telemetry.online
+        const baseDown = curTelemetry.online ? curTelemetry.downlinkMbps || 14 : 0;
+        const nextRx = curTelemetry.online
           ? Math.min(52, Math.max(6, baseDown + activeBoost * 0.8 + (Math.random() - 0.3) * 10))
           : 0;
-        const nextTx = telemetry.online
+        const nextTx = curTelemetry.online
           ? Math.min(44, Math.max(3, baseDown * 0.48 + activeBoost * 0.6 + (Math.random() - 0.4) * 7))
           : 0;
         rx.shift();
@@ -2624,7 +2821,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         tx.push(Number(nextTx.toFixed(1)));
         netChartRef.current.update('none');
       }
-    }, 1100);
+    }, chartTickMs);
 
     return () => {
       clearInterval(liveInterval);
@@ -2633,7 +2830,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       netChartRef.current?.destroy();
       netChartRef.current = null;
     };
-  }, [focusMode, isThinking, isSaraSpeaking, telemetry.online, telemetry.downlinkMbps]);
+  }, [focusMode, smartPerf.isWatch]);
 
   // Animação estilo Homem de Ferro ao pensar
   useEffect(() => {
@@ -2655,36 +2852,53 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
     return () => clearInterval(t);
   }, [isThinking]);
 
-  // Espectro de frequência HUD no centro
+  // Espectro de frequência HUD no centro (suave e constante, sem reconstruir no pico de voz)
   useEffect(() => {
     const c = spectrumCanvasRef.current;
     if (!c) return;
     const ctx = c.getContext('2d');
     if (!ctx) return;
     let raf = 0;
+    let lastDrawMs = 0;
+    const minFrameMs = smartPerf.targetFps < 55 ? Math.round(1000 / smartPerf.targetFps) : 0;
+
     const draw = (t: number) => {
+      raf = requestAnimationFrame(draw);
+      if (minFrameMs > 0 && t - lastDrawMs < minFrameMs) return;
+      lastDrawMs = t;
+
       const w = c.width;
       const h = c.height;
       ctx.clearRect(0, 0, w, h);
-      const bars = 40;
+      const bars = smartPerf.isWatch ? 28 : 40;
       const step = w / bars;
+      const pausedNow = effectivePausedRef.current;
+      const speakingNow = isSaraSpeakingRef.current;
+      const listeningNow = isListeningRef.current;
+      const thinkingNow = isThinkingRef.current;
+
       for (let i = 0; i < bars; i++) {
-        const energy = isSaraSpeaking
+        const energy = pausedNow
+          ? 0.08
+          : speakingNow
           ? 0.35 + 0.65 * Math.abs(Math.sin(t * 0.009 + i * 0.45))
-          : isListening
+          : listeningNow
           ? 0.25 + 0.48 * Math.abs(Math.sin(t * 0.006 + i * 0.3))
-          : isThinking
+          : thinkingNow
           ? 0.3 + 0.55 * Math.abs(Math.cos(t * 0.011 + i * 0.6))
           : 0.1 + 0.16 * Math.abs(Math.sin(t * 0.002 + i * 0.25));
         const bh = Math.max(2, energy * (h - 4));
-        ctx.fillStyle = i % 6 === 0 ? 'rgba(255, 42, 75, 0.85)' : 'rgba(0, 229, 255, 0.8)';
+        ctx.fillStyle = pausedNow
+          ? 'rgba(245, 158, 11, 0.72)'
+          : i % 6 === 0
+          ? 'rgba(255, 42, 75, 0.85)'
+          : 'rgba(0, 229, 255, 0.8)';
         ctx.fillRect(i * step + 1, (h - bh) / 2, Math.max(2, step - 3), bh);
       }
-      raf = requestAnimationFrame(draw);
     };
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-  }, [isSaraSpeaking, isListening, isThinking]);
+  }, [smartPerf.targetFps, smartPerf.isWatch]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -3402,15 +3616,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         const imgReq = extractImageGenRequest(clean);
         if (imgReq) {
           if (source === 'text') setInputText('');
-          if (imgReq.qualityTop || imgReq.style) {
-            await runJarvisImageGeneration(imgReq.prompt, {
-              userDisplayText: source === 'text' ? clean : undefined,
-              style: imgReq.style || 'realistic',
-              qualityTop: imgReq.qualityTop,
-            });
-          } else {
-            askJarvisImageStyle(imgReq.prompt, source === 'text' ? clean : undefined);
-          }
+          await runJarvisImageGeneration(imgReq.prompt, {
+            userDisplayText: source === 'text' ? clean : undefined,
+            style: imgReq.style || 'realistic',
+            qualityTop: imgReq.qualityTop,
+          });
           return;
         }
       }
@@ -3759,6 +3969,17 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         }
       }
 
+      if (activeJarvisAbortRef.current) {
+        try {
+          activeJarvisAbortRef.current.abort();
+        } catch {
+          // ignore
+        }
+      }
+      const jarvisAbortController = new AbortController();
+      activeJarvisAbortRef.current = jarvisAbortController;
+      pausedJarvisPromptRef.current = { prompt: userLabel, source };
+
       const res = await askJarvisAssistantStream(
         {
           prompt: userLabel,
@@ -3785,16 +4006,19 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           },
           documentAttachment: docToSend,
           activeDocument: docToSend || activeDoc,
+          signal: jarvisAbortController.signal,
         },
         {
           onSpeakSentence: (sentence) => {
-            if (!sentence || isSaraCallMode()) return;
+            if (!sentence || isSaraCallMode() || jarvisAbortController.signal.aborted) return;
             streamedSentences += 1;
             spokenDuringStream = true;
             speechSession?.pushSentence(sentence);
           },
           onSpeakReady: (speakText) => {
-            if (!speakText || spokenDuringStream || isSaraCallMode()) return;
+            if (!speakText || spokenDuringStream || isSaraCallMode() || jarvisAbortController.signal.aborted) {
+              return;
+            }
             spokenDuringStream = true;
             if (speechSession) {
               speechSession.finish(speakText);
@@ -3807,7 +4031,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             }
           },
           onReplyPartial: (partialReply) => {
-            if (wantsFullTextInChat && !isSaraCallMode()) {
+            if (wantsFullTextInChat && !isSaraCallMode() && !jarvisAbortController.signal.aborted) {
               setStreamingReply(sanitizeAssistantPlainText(partialReply));
             }
           },
@@ -3817,6 +4041,18 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           },
         }
       );
+
+      if (activeJarvisAbortRef.current === jarvisAbortController) {
+        activeJarvisAbortRef.current = null;
+      }
+
+      if (res.aborted || jarvisAbortController.signal.aborted) {
+        setIsThinking(false);
+        setStreamingReply(null);
+        setMood('idle');
+        return;
+      }
+      pausedJarvisPromptRef.current = null;
 
       setIsThinking(false);
       setStreamingReply(null);
@@ -4109,6 +4345,9 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
 
   useEffect(() => {
     externalContinueRef.current = async () => {
+      if (resumePausedSaraSpeech()) {
+        return;
+      }
       await sendJarvisPrompt(
         'Continua e aprofunda o ponto anterior de forma clara e natural.',
         'voice'
@@ -4118,6 +4357,42 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       externalContinueRef.current = null;
     };
   }, [sendJarvisPrompt, externalContinueRef]);
+
+  useEffect(() => {
+    if (!externalPauseAbortRef) return;
+    externalPauseAbortRef.current = () => {
+      if (activeJarvisAbortRef.current) {
+        try {
+          activeJarvisAbortRef.current.abort();
+        } catch {
+          // ignore
+        }
+        activeJarvisAbortRef.current = null;
+      }
+      pauseSaraSpeech();
+      setIsThinking(false);
+      setStreamingReply(null);
+      setMood('idle');
+    };
+    return () => {
+      externalPauseAbortRef.current = null;
+    };
+  }, [externalPauseAbortRef]);
+
+  useEffect(() => {
+    if (!externalResumeGenRef) return;
+    externalResumeGenRef.current = async () => {
+      const resumedSpeech = resumePausedSaraSpeech();
+      const savedPrompt = pausedJarvisPromptRef.current;
+      if (savedPrompt && !resumedSpeech) {
+        pausedJarvisPromptRef.current = null;
+        await sendJarvisPrompt(savedPrompt.prompt, savedPrompt.source);
+      }
+    };
+    return () => {
+      externalResumeGenRef.current = null;
+    };
+  }, [externalResumeGenRef, sendJarvisPrompt]);
 
   const handleUploadDocument = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -4269,15 +4544,10 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
     { id: 'tarefas', label: 'Tarefas', icon: <CheckSquare className="w-3.5 h-3.5" /> },
   ];
 
-  const todayFormatted = now.toLocaleDateString('pt-PT', {
+  const todayFormatted = minuteNow.toLocaleDateString('pt-PT', {
     weekday: 'short',
     day: '2-digit',
     month: 'short',
-  });
-  const timeFormatted = now.toLocaleTimeString('pt-PT', {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
   });
 
   const shortCityName = weather.loadedFromApi
@@ -4288,26 +4558,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       ? Math.min(100, Math.round((telemetry.jsHeapUsedMb / telemetry.jsHeapLimitMb) * 100))
       : null;
 
-  // Métricas visuais animadas dos anéis de NÚCLEO SISTEMA baseadas em estado real
-  const cpuPct = useMemo(() => {
-    const base = isThinking ? 76 : isSaraSpeaking ? 52 : isListening ? 38 : 26;
-    const wave = Math.round(Math.sin(hudPulseTick * 0.85) * 6 + Math.cos(hudPulseTick * 0.4) * 3);
-    return Math.max(12, Math.min(98, base + wave));
-  }, [hudPulseTick, isThinking, isSaraSpeaking, isListening]);
-
-  const memPct = useMemo(() => {
-    if (jsHeapPct !== null) return Math.max(18, Math.min(95, jsHeapPct));
-    return 48 + Math.round(Math.sin(hudPulseTick * 0.35) * 3);
-  }, [jsHeapPct, hudPulseTick]);
-
-  const coreTempC = useMemo(() => {
-    const base = isThinking ? 58 : isSaraSpeaking ? 51 : 44;
-    return base + (hudPulseTick % 3);
-  }, [hudPulseTick, isThinking, isSaraSpeaking]);
-
-  const neuralPct = isThinking ? thinkingPercent || 78 : isSaraSpeaking ? 94 : 64 + (hudPulseTick % 7);
-
-  const nowMaputo = useMemo(() => getMaputoNowParts(now), [now]);
+  const nowMaputo = useMemo(() => getMaputoNowParts(minuteNow), [minuteNow]);
 
   // Calendário mensal real (Maputo)
   const calendarCells = useMemo(() => {
@@ -4323,8 +4574,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
 
   const todayIso = nowMaputo.isoDate;
   const upcomingAgenda = useMemo(
-    () => getUpcomingAgendaCountdown(agenda, now),
-    [agenda, now]
+    () => getUpcomingAgendaCountdown(agenda, minuteNow),
+    [agenda, minuteNow]
   );
   const todayAgendaItems = useMemo(
     () => sortAgendaItems(agenda.filter((a) => !a.completed && a.date >= todayIso)).slice(0, 3),
@@ -4335,52 +4586,6 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
     hudFeed.news.length > 0
       ? hudFeed.news[newsIndex % hudFeed.news.length]
       : null;
-
-  const renderRingGauge = (
-    valueText: string,
-    pct: number,
-    label: string,
-    colorHex: string
-  ) => {
-    const r = 21;
-    const circ = 2 * Math.PI * r;
-    const clamped = Math.max(4, Math.min(100, pct));
-    const offset = circ - (clamped / 100) * circ;
-    return (
-      <div className="flex flex-col items-center">
-        <div className="relative w-14 h-14 flex items-center justify-center">
-          <svg className="w-14 h-14 -rotate-90" viewBox="0 0 54 54">
-            <circle
-              cx="27"
-              cy="27"
-              r={r}
-              fill="none"
-              stroke="rgba(0, 229, 255, 0.14)"
-              strokeWidth="4"
-            />
-            <circle
-              cx="27"
-              cy="27"
-              r={r}
-              fill="none"
-              stroke={colorHex}
-              strokeWidth="4"
-              strokeLinecap="round"
-              strokeDasharray={circ}
-              strokeDashoffset={offset}
-              className="transition-all duration-700"
-            />
-          </svg>
-          <span className="absolute text-[10px] font-mono font-bold text-white tabular-nums">
-            {valueText}
-          </span>
-        </div>
-        <span className="text-[9px] font-mono tracking-widest text-slate-400 mt-0.5 uppercase">
-          {label}
-        </span>
-      </div>
-    );
-  };
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-[#020612] text-white overflow-hidden relative">
@@ -4918,7 +5123,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                                   {ag.title}
                                 </div>
                                 <div className="text-[10px] font-mono text-cyan-300">
-                                  {formatIsoDateToPtHuman(ag.date, now)} • {ag.time}
+                                  {formatIsoDateToPtHuman(ag.date, minuteNow)} • {ag.time}
                                 </div>
                                 {ag.notes && (
                                   <div className="text-[10px] text-slate-400 truncate mt-0.5">
@@ -5490,21 +5695,14 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               mobileSection === 'hud' ? 'flex flex-1' : 'hidden lg:flex'
             }`}
           >
-            {/* 1. NÚCLEO SISTEMA (3 anéis circulares SVG) */}
-            <div className="p-2.5 rounded-2xl bg-[#071125]/90 border border-cyan-500/25 space-y-2">
-              <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-widest">
-                <span className="text-cyan-300 font-bold flex items-center gap-1.5">
-                  <Cpu className="w-3.5 h-3.5 text-[#00E5FF]" />
-                  NÚCLEO SISTEMA
-                </span>
-                <span className="text-emerald-300 font-bold">ATIVO</span>
-              </div>
-              <div className="grid grid-cols-3 gap-1 pt-0.5">
-                {renderRingGauge(`${cpuPct}%`, cpuPct, 'CPU', '#00E5FF')}
-                {renderRingGauge(`${memPct}%`, memPct, 'MEM', '#38BDF8')}
-                {renderRingGauge(`${coreTempC}°C`, coreTempC + 10, 'NÚCLEO', '#FF2A4B')}
-              </div>
-            </div>
+            {/* 1. NÚCLEO SISTEMA (3 anéis circulares SVG memoizados para evitar re-render da página toda) */}
+            <SystemCoreGaugesCard
+              isThinking={isThinking}
+              isSaraSpeaking={isSaraSpeaking}
+              isListening={isListening}
+              jsHeapPct={jsHeapPct}
+              isPaused={effectivePaused}
+            />
 
             {/* 2. DIAGNÓSTICO + GRÁFICO SPARKLINE CHART.JS AO VIVO */}
             <div className="p-2.5 rounded-2xl bg-[#071125]/90 border border-cyan-500/25 space-y-1.5">
@@ -5644,7 +5842,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               </div>
               <div className="flex items-center gap-1.5 text-slate-300">
                 <Clock className="w-3.5 h-3.5 text-cyan-400" />
-                <span className="tabular-nums">{timeFormatted}</span>
+                <LiveHudClock isPaused={effectivePaused} />
               </div>
               <div className="flex items-center justify-end gap-1.5 text-slate-400">
                 <Calendar className="w-3 h-3 text-rose-400" />
@@ -5925,6 +6123,47 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                 {isListening ? <Mic className="w-3 h-3" /> : <MicOff className="w-3 h-3" />}
               </button>
 
+              {(isThinking || isSaraSpeaking || readingStatus.active || effectivePaused || hasPausedSaraSpeech()) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (effectivePaused || readingStatus.paused || hasPausedSaraSpeech()) {
+                      if (onResumeStudio) {
+                        void onResumeStudio();
+                      } else {
+                        resumePausedSaraSpeech();
+                      }
+                    } else if (onPauseStudio) {
+                      onPauseStudio(false);
+                    } else {
+                      pauseSaraSpeech();
+                    }
+                  }}
+                  className={`px-2 py-1 rounded-lg border text-[10px] font-mono font-bold flex items-center gap-1 cursor-pointer transition ${
+                    effectivePaused || readingStatus.paused || hasPausedSaraSpeech()
+                      ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200 hover:bg-emerald-500/30'
+                      : 'bg-amber-500/15 border-amber-400/50 text-amber-200 hover:bg-amber-500/25'
+                  }`}
+                  title={
+                    effectivePaused || readingStatus.paused || hasPausedSaraSpeech()
+                      ? 'Continuar de onde parou'
+                      : 'Pausar fala ou geração atual'
+                  }
+                >
+                  {effectivePaused || readingStatus.paused || hasPausedSaraSpeech() ? (
+                    <>
+                      <Play className="w-3 h-3" />
+                      <span>Continuar</span>
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="w-3 h-3" />
+                      <span>Pausar</span>
+                    </>
+                  )}
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => {
@@ -5944,6 +6183,29 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               </button>
             </div>
           </div>
+
+          {effectivePaused && (
+            <div className="mx-3 mt-2 px-3 py-2 rounded-xl bg-amber-950/85 border border-amber-400/60 flex items-center justify-between gap-2 z-20 shrink-0">
+              <div className="flex items-center gap-2 text-xs font-mono font-bold text-amber-200">
+                <Pause className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                <span>⏸️ PAUSADO - à espera</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (onResumeStudio) {
+                    void onResumeStudio();
+                  } else {
+                    resumePausedSaraSpeech();
+                  }
+                }}
+                className="px-2.5 py-1 rounded-lg bg-emerald-500/25 border border-emerald-400/60 text-[11px] font-bold text-emerald-100 hover:bg-emerald-500/35 flex items-center gap-1 cursor-pointer"
+              >
+                <Play className="w-3 h-3" />
+                <span>Continuar</span>
+              </button>
+            </div>
+          )}
 
           {/* Palco Principal Dinâmico */}
           <div className="flex-1 min-h-0 p-2.5 sm:p-3 overflow-hidden relative flex flex-col">
@@ -5970,7 +6232,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                   <div className="hidden sm:flex flex-col gap-2 absolute top-14 right-3 z-20 w-[228px] pointer-events-auto">
 
                     {liveBuild?.isBuilding && (
-                      <div className="p-2.5 rounded-2xl bg-[#040B1A]/78 backdrop-blur-md border border-cyan-400/45 shadow-[0_0_22px_rgba(0,229,255,0.2)] space-y-1.5">
+                      <div
+                        className={`p-2.5 rounded-2xl bg-[#040B1A]/78 ${
+                          smartPerf.allowBlur ? 'backdrop-blur-md' : ''
+                        } border border-cyan-400/45 shadow-[0_0_22px_rgba(0,229,255,0.2)] space-y-1.5`}
+                      >
                         <div className="flex items-center justify-between text-[10px] font-mono">
                           <span className="text-cyan-300 font-bold flex items-center gap-1.5">
                             <Loader2 className="w-3 h-3 animate-spin" />
@@ -6006,7 +6272,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     )}
 
                     {!liveBuild?.isBuilding && completedBackgroundBuild && (
-                      <div className="p-2.5 rounded-2xl bg-[#040B1A]/82 backdrop-blur-md border border-emerald-400/55 shadow-[0_0_22px_rgba(16,185,129,0.22)] space-y-1.5">
+                      <div
+                        className={`p-2.5 rounded-2xl bg-[#040B1A]/82 ${
+                          smartPerf.allowBlur ? 'backdrop-blur-md' : ''
+                        } border border-emerald-400/55 shadow-[0_0_22px_rgba(16,185,129,0.22)] space-y-1.5`}
+                      >
                         <div className="flex items-center justify-between text-[10px] font-mono">
                           <span className="text-emerald-300 font-bold flex items-center gap-1">
                             <CheckCircle2 className="w-3 h-3" />
@@ -6046,7 +6316,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     )}
 
                     {readingStatus.active && (
-                      <div className="p-2.5 rounded-2xl bg-[#040B1A]/78 backdrop-blur-md border border-cyan-400/40 space-y-1.5">
+                      <div
+                        className={`p-2.5 rounded-2xl bg-[#040B1A]/78 ${
+                          smartPerf.allowBlur ? 'backdrop-blur-md' : ''
+                        } border border-cyan-400/40 space-y-1.5`}
+                      >
                         <div className="flex items-center justify-between text-[10px] font-mono">
                           <span className="text-cyan-300 font-bold flex items-center gap-1">
                             <BookOpen className="w-3 h-3" />
@@ -6089,7 +6363,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     )}
 
                     {isThinking && (
-                      <div className="p-2.5 rounded-2xl bg-[#040B1A]/78 backdrop-blur-md border border-rose-400/45 space-y-1">
+                      <div
+                        className={`p-2.5 rounded-2xl bg-[#040B1A]/78 ${
+                          smartPerf.allowBlur ? 'backdrop-blur-md' : ''
+                        } border border-rose-400/45 space-y-1`}
+                      >
                         <div className="flex items-center justify-between text-[10px] font-mono">
                           <span className="text-rose-300 font-bold flex items-center gap-1">
                             <Sparkles className="w-3 h-3 animate-spin" />
@@ -6113,7 +6391,9 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                           setActiveModule('agenda');
                           updatePanelOpen(true);
                         }}
-                        className="p-2 rounded-2xl bg-[#040B1A]/75 backdrop-blur-md border border-rose-500/35 flex items-center justify-between gap-2 text-left hover:border-rose-400 transition cursor-pointer"
+                        className={`p-2 rounded-2xl bg-[#040B1A]/75 ${
+                          smartPerf.allowBlur ? 'backdrop-blur-md' : ''
+                        } border border-rose-500/35 flex items-center justify-between gap-2 text-left hover:border-rose-400 transition cursor-pointer`}
                       >
                         <div className="flex items-center gap-2 min-w-0">
                           <AlarmClock className="w-3.5 h-3.5 text-rose-400 shrink-0" />
@@ -6138,6 +6418,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     isSpeaking={isSaraSpeaking}
                     isListening={isListening}
                     isThinking={isThinking}
+                    isPaused={effectivePaused}
                     size="full"
                   />
 
@@ -6212,7 +6493,12 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     <div className="px-2.5 py-1.5 rounded-xl bg-[#040B1A]/90 border border-cyan-500/25 flex items-center justify-between">
                       <div>
                         <div className="text-[8px] text-slate-400">PROC. NEURAL</div>
-                        <div className="text-cyan-200 font-bold tabular-nums">{neuralPct}%</div>
+                        <NeuralProcPercent
+                          isThinking={isThinking}
+                          thinkingPercent={thinkingPercent}
+                          isSaraSpeaking={isSaraSpeaking}
+                          isPaused={effectivePaused}
+                        />
                       </div>
                       <div className="text-right">
                         <div className="text-[8px] text-slate-400">APRENDIZADO</div>
@@ -6262,6 +6548,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                       isSpeaking={isSaraSpeaking}
                       isListening={isListening}
                       isThinking={isThinking}
+                      isPaused={effectivePaused}
                       size="split"
                       onClickHead={() => setStageLayout('focus')}
                     />
@@ -7076,7 +7363,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                 <div className="px-2 py-1.5 rounded-lg bg-[#071125] border border-cyan-500/20">
                   <div className="text-[8px] text-slate-400">UPTIME</div>
                   <div className="text-emerald-300 font-bold tabular-nums">
-                    {formatUptimeHMS(uptimeSeconds)}
+                    <LiveSessionUptime isPaused={effectivePaused} />
                   </div>
                 </div>
               </div>

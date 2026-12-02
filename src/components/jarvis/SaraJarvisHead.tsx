@@ -2,12 +2,14 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import type { JarvisHeadMood } from '../../types/jarvis';
+import { getSmartPerfProfile } from '../../utils/devicePerf';
 
 interface SaraJarvisHeadProps {
   mood: JarvisHeadMood;
   isSpeaking: boolean;
   isListening: boolean;
   isThinking: boolean;
+  isPaused?: boolean;
   size?: 'full' | 'split' | 'corner';
   onClickHead?: () => void;
 }
@@ -44,6 +46,7 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
   isSpeaking,
   isListening,
   isThinking,
+  isPaused = false,
   size = 'full',
   onClickHead,
 }) => {
@@ -58,6 +61,7 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
     isSpeaking,
     isListening,
     isThinking,
+    isPaused,
     targetYaw: 0,
     targetPitch: 0,
   });
@@ -67,7 +71,8 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
     stateRef.current.isSpeaking = isSpeaking;
     stateRef.current.isListening = isListening;
     stateRef.current.isThinking = isThinking;
-  }, [mood, isSpeaking, isListening, isThinking]);
+    stateRef.current.isPaused = isPaused;
+  }, [mood, isSpeaking, isListening, isThinking, isPaused]);
 
   // Cena WebGL Three.js Real 3D (Cabeça feminina aos ombros + anéis orbitais + diamante + olhos + voz)
   useEffect(() => {
@@ -80,12 +85,15 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
       return;
     }
 
+    const perf = getSmartPerfProfile();
+    const lightweightGpu = isSoftware || perf.isLowEnd;
+
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({
-        antialias: !isSoftware,
+        antialias: !lightweightGpu,
         alpha: true,
-        powerPreference: isSoftware ? 'low-power' : 'high-performance',
+        powerPreference: lightweightGpu ? 'low-power' : 'high-performance',
       });
     } catch {
       setUseCanvasFallback(true);
@@ -95,7 +103,7 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
     const width = Math.max(120, mountEl.clientWidth || (size === 'corner' ? 124 : size === 'split' ? 240 : 380));
     const height = Math.max(130, mountEl.clientHeight || (size === 'corner' ? 132 : size === 'split' ? 275 : 400));
 
-    renderer.setPixelRatio(isSoftware ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setPixelRatio(isSoftware ? 1 : Math.min(window.devicePixelRatio || 1, perf.maxDpr));
     renderer.setSize(width, height, false);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -117,14 +125,18 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
     const camera = new THREE.PerspectiveCamera(35, width / height, 0.1, 40);
     camera.position.set(0, 0.08, size === 'corner' ? 4.4 : 4.25);
 
-    const pmremGenerator = new THREE.PMREMGenerator(renderer);
-    const roomEnv = new RoomEnvironment();
-    const envTarget = pmremGenerator.fromScene(roomEnv, 0.04);
-    scene.environment = envTarget.texture;
-    roomEnv.dispose();
+    let pmremGenerator: THREE.PMREMGenerator | null = null;
+    let envTarget: THREE.WebGLRenderTarget | null = null;
+    if (!lightweightGpu) {
+      pmremGenerator = new THREE.PMREMGenerator(renderer);
+      const roomEnv = new RoomEnvironment();
+      envTarget = pmremGenerator.fromScene(roomEnv, 0.04);
+      scene.environment = envTarget.texture;
+      roomEnv.dispose();
+    }
 
     // Iluminação cinematográfica Stark
-    const hemiLight = new THREE.HemisphereLight('#67E8F9', '#1E1B4B', 0.9);
+    const hemiLight = new THREE.HemisphereLight('#67E8F9', '#1E1B4B', lightweightGpu ? 1.15 : 0.9);
     scene.add(hemiLight);
 
     const keyLight = new THREE.DirectionalLight('#00E5FF', 2.0);
@@ -148,21 +160,32 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
     const rootGroup = new THREE.Group();
     scene.add(rootGroup);
 
-    // Materiais holográficos partilhados
+    // Materiais holográficos partilhados (modo leve em smartwatch mantém exatamente a mesma estética sem multi-pass transmission)
     const holoSkinMat = track(
-      new THREE.MeshPhysicalMaterial({
-        color: new THREE.Color('#073250'),
-        emissive: new THREE.Color('#006B8F'),
-        emissiveIntensity: 0.48,
-        roughness: 0.2,
-        metalness: 0.18,
-        transmission: 0.38,
-        transparent: true,
-        opacity: 0.56,
-        clearcoat: 0.85,
-        clearcoatRoughness: 0.15,
-        side: THREE.DoubleSide,
-      })
+      lightweightGpu
+        ? new THREE.MeshStandardMaterial({
+            color: new THREE.Color('#073250'),
+            emissive: new THREE.Color('#00749A'),
+            emissiveIntensity: 0.56,
+            roughness: 0.22,
+            metalness: 0.2,
+            transparent: true,
+            opacity: 0.6,
+            side: THREE.DoubleSide,
+          })
+        : new THREE.MeshPhysicalMaterial({
+            color: new THREE.Color('#073250'),
+            emissive: new THREE.Color('#006B8F'),
+            emissiveIntensity: 0.48,
+            roughness: 0.2,
+            metalness: 0.18,
+            transmission: 0.38,
+            transparent: true,
+            opacity: 0.56,
+            clearcoat: 0.85,
+            clearcoatRoughness: 0.15,
+            side: THREE.DoubleSide,
+          })
     );
 
     const holoWireMat = track(
@@ -182,16 +205,27 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
     );
 
     const armorMat = track(
-      new THREE.MeshPhysicalMaterial({
-        color: new THREE.Color('#061D36'),
-        emissive: new THREE.Color('#00486E'),
-        emissiveIntensity: 0.42,
-        roughness: 0.25,
-        metalness: 0.55,
-        transparent: true,
-        opacity: 0.72,
-        side: THREE.DoubleSide,
-      })
+      lightweightGpu
+        ? new THREE.MeshStandardMaterial({
+            color: new THREE.Color('#061D36'),
+            emissive: new THREE.Color('#00486E'),
+            emissiveIntensity: 0.48,
+            roughness: 0.25,
+            metalness: 0.55,
+            transparent: true,
+            opacity: 0.74,
+            side: THREE.DoubleSide,
+          })
+        : new THREE.MeshPhysicalMaterial({
+            color: new THREE.Color('#061D36'),
+            emissive: new THREE.Color('#00486E'),
+            emissiveIntensity: 0.42,
+            roughness: 0.25,
+            metalness: 0.55,
+            transparent: true,
+            opacity: 0.72,
+            side: THREE.DoubleSide,
+          })
     );
 
     // =========================================================
@@ -536,8 +570,9 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
     markerRed.position.set(-1.36, 0, 0);
     ring2.add(markerRed);
 
-    // Partículas holográficas ao redor
-    const particleCount = isSoftware ? 70 : size === 'corner' ? 50 : 120;
+    // Partículas holográficas ao redor (escaladas no modo leve para manter fluidez no relógio sem perder estética)
+    const baseParticles = isSoftware ? 70 : size === 'corner' ? 50 : 120;
+    const particleCount = Math.max(28, Math.round(baseParticles * perf.particleScale));
     const pPositions = new Float32Array(particleCount * 3);
     const pColors = new Float32Array(particleCount * 3);
     for (let i = 0; i < particleCount; i++) {
@@ -578,20 +613,41 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
       typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null;
     resizeObs?.observe(mountEl);
 
-    // Estado de piscar natural & loop de animação
+    // Estado de piscar natural & loop de animação (congelável ao pausar sem apagar nada)
     let rafId = 0;
     let nextBlinkAt = 1.8 + Math.random() * 2.8;
     let blinkProgress = 0;
-    let lastTime = performance.now() * 0.001;
+    let lastNowMs = performance.now();
+    let lastRenderMs = 0;
+    let animClockSec = 0;
     let currentYaw = 0;
     let currentPitch = 0;
+    let renderedFrozenFrame = false;
+    const minFrameMs = perf.targetFps < 55 ? 1000 / perf.targetFps : 0;
 
     const animate = (nowMs: number) => {
-      const t = nowMs * 0.001;
-      const dt = Math.min(0.05, Math.max(0.001, t - lastTime));
-      lastTime = t;
+      rafId = requestAnimationFrame(animate);
 
       const s = stateRef.current;
+      if (s.isPaused) {
+        lastNowMs = nowMs;
+        if (!renderedFrozenFrame) {
+          renderedFrozenFrame = true;
+          renderer.render(scene, camera);
+        }
+        return;
+      }
+      renderedFrozenFrame = false;
+
+      if (minFrameMs > 0 && nowMs - lastRenderMs < minFrameMs) {
+        return;
+      }
+      lastRenderMs = nowMs;
+
+      const dt = Math.min(0.05, Math.max(0.001, (nowMs - lastNowMs) * 0.001));
+      lastNowMs = nowMs;
+      animClockSec += dt;
+      const t = animClockSec;
 
       // Flutuação holográfica suave
       rootGroup.position.y = Math.sin(t * 1.9) * 0.045;
@@ -687,7 +743,6 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
       scanRingMat.opacity = s.isThinking ? 0.62 : 0.34;
 
       renderer.render(scene, camera);
-      rafId = requestAnimationFrame(animate);
     };
 
     rafId = requestAnimationFrame(animate);
@@ -703,8 +758,8 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
           // ignore
         }
       }
-      envTarget.dispose();
-      pmremGenerator.dispose();
+      envTarget?.dispose();
+      pmremGenerator?.dispose();
       renderer.dispose();
     };
   }, [size]);
@@ -717,12 +772,33 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const perf = getSmartPerfProfile();
+    const minFrameMs = perf.targetFps < 55 ? 1000 / perf.targetFps : 0;
     let raf = 0;
+    let lastMs = performance.now();
+    let lastDrawMs = 0;
+    let canvasClock = 0;
+    let drewFrozen = false;
+
     const draw = (ms: number) => {
-      const t = ms * 0.001;
+      raf = requestAnimationFrame(draw);
+      const s = stateRef.current;
+      if (s.isPaused) {
+        lastMs = ms;
+        if (drewFrozen) return;
+        drewFrozen = true;
+      } else {
+        drewFrozen = false;
+        if (minFrameMs > 0 && ms - lastDrawMs < minFrameMs) return;
+        lastDrawMs = ms;
+        canvasClock += Math.min(0.05, Math.max(0.001, (ms - lastMs) * 0.001));
+        lastMs = ms;
+      }
+
+      const t = canvasClock;
       const w = canvas.clientWidth || 320;
       const h = canvas.clientHeight || 360;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const dpr = Math.min(window.devicePixelRatio || 1, perf.maxDpr);
       if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
         canvas.width = Math.round(w * dpr);
         canvas.height = Math.round(h * dpr);
@@ -732,7 +808,6 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
 
       const cx = w / 2;
       const cy = h * 0.46 + Math.sin(t * 1.8) * 4;
-      const s = stateRef.current;
       const scale = Math.min(w, h) * 0.34;
       const yaw = s.targetYaw * 1.4 + Math.sin(t * 0.9) * 0.08;
 
@@ -814,8 +889,6 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
       ctx.beginPath();
       ctx.arc(corePt.x, corePt.y, 11, 0, Math.PI * 2);
       ctx.stroke();
-
-      raf = requestAnimationFrame(draw);
     };
 
     raf = requestAnimationFrame(draw);
@@ -844,7 +917,9 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
       ? 'w-[240px] h-[270px] sm:w-[270px] sm:h-[305px]'
       : 'w-[300px] h-[320px] sm:w-[400px] sm:h-[410px] xl:w-[440px] xl:h-[440px]';
 
-  const statusText = isThinking
+  const statusText = isPaused
+    ? '⏸️ PAUSADO - À ESPERA'
+    : isThinking
     ? 'PROCESSAMENTO NEURAL ATIVO'
     : isSpeaking
     ? 'VOZ SINTÉTICA EM EMISSÃO'
@@ -869,7 +944,9 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
         <div
           className="pointer-events-none absolute inset-4 rounded-full opacity-75"
           style={{
-            background: isThinking
+            background: isPaused
+              ? 'radial-gradient(circle, rgba(245,158,11,0.18) 0%, rgba(0,229,255,0.08) 50%, rgba(0,0,0,0) 74%)'
+              : isThinking
               ? 'radial-gradient(circle, rgba(255,42,75,0.18) 0%, rgba(0,229,255,0.12) 48%, rgba(0,0,0,0) 74%)'
               : 'radial-gradient(circle, rgba(0,229,255,0.22) 0%, rgba(255,42,75,0.08) 52%, rgba(0,0,0,0) 75%)',
           }}
@@ -894,7 +971,9 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
         <div className="mt-1 px-3 py-1 rounded-full bg-[#040B1A] border border-cyan-500/35 flex items-center gap-2 text-[10px] font-mono tracking-[0.2em] uppercase">
           <span
             className={`w-2 h-2 rounded-full ${
-              isThinking
+              isPaused
+                ? 'bg-amber-400'
+                : isThinking
                 ? 'bg-[#FF2A4B]'
                 : isSpeaking
                 ? 'bg-[#00E5FF]'
@@ -903,7 +982,9 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
                 : 'bg-[#00E5FF]'
             }`}
           />
-          <span className={isThinking ? 'text-rose-300' : 'text-cyan-300'}>{statusText}</span>
+          <span className={isPaused ? 'text-amber-300' : isThinking ? 'text-rose-300' : 'text-cyan-300'}>
+            {statusText}
+          </span>
         </div>
       )}
     </div>

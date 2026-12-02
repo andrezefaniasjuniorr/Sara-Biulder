@@ -1273,9 +1273,9 @@ export function parseVoiceCommand(
 
   // "Sara, pausa / pausa a construção / pausa o projeto / para aí" = Pausa o que está a fazer mas continua a ouvir
   if (
-    /^(?:sara[,\s]+)?(?:pausa|pausar)(?:\s+(?:a\s+construcao|o\s+projeto|a\s+criacao|tudo|isso|agora))?$/i.test(lower) ||
-    /^(?:sara[,\s]+)?(?:para\s+ai|espera\s+ai)$/i.test(lower) ||
-    /\b(?:pausa|pausar)\s+(?:a\s+construcao|o\s+projeto|a\s+criacao)\b/i.test(lower)
+    /^(?:sara[,\s]+)?(?:pausa|pausar)(?:\s+(?:a\s+construcao|o\s+projeto|a\s+criacao|a\s+explicacao|a\s+fala|tudo|isso|agora))?$/i.test(lower) ||
+    /^(?:sara[,\s]+)?(?:para\s+ai|espera\s+ai|pausa\s+ai)$/i.test(lower) ||
+    /\b(?:pausa|pausar)\s+(?:a\s+construcao|o\s+projeto|a\s+criacao|a\s+explicacao|a\s+fala)\b/i.test(lower)
   ) {
     return { type: 'pause_current_activity', raw: clean };
   }
@@ -1283,12 +1283,14 @@ export function parseVoiceCommand(
   // "Sara, continua / pode continuar / continua a construção / retoma o projeto"
   if (
     (context?.isStudioPaused ||
-      /\b(?:construcao|projeto|criacao)\b/i.test(lower) ||
+      hasPausedSaraSpeech() ||
+      readingPaused ||
+      /\b(?:construcao|projeto|criacao|explicacao)\b/i.test(lower) ||
       !context?.hasActiveMedia) &&
-    (/^(?:sara[,\s]+)?(?:(?:pode|podes)\s+)?(?:continuar|continua|retoma|retomar|prossegue|segue)(?:\s+(?:a\s+construcao|o\s+projeto|a\s+criacao|agora|de\s+onde\s+paraste|daqui))?$/i.test(
+    (/^(?:sara[,\s]+)?(?:(?:pode|podes)\s+)?(?:continuar|continua|retoma|retomar|prossegue|segue)(?:\s+(?:a\s+construcao|o\s+projeto|a\s+criacao|a\s+explicacao|agora|de\s+onde\s+paraste|daqui))?$/i.test(
       lower
     ) ||
-      /\b(?:continua|retoma|retomar)\s+(?:a\s+construcao|o\s+projeto|a\s+criacao)\b/i.test(lower))
+      /\b(?:continua|retoma|retomar)\s+(?:a\s+construcao|o\s+projeto|a\s+criacao|a\s+explicacao)\b/i.test(lower))
   ) {
     return { type: 'resume_project_build', raw: clean };
   }
@@ -2720,6 +2722,94 @@ let vigiaModeVoiceOnly = false;
 let vigiaWakeHandler: (() => void) | null = null;
 let vigiaModeToggleNotifier: ((active: boolean) => void) | null = null;
 let activeStreamingAbortFn: (() => void) | null = null;
+let activeStreamingPauseFn: (() => string[]) | null = null;
+let activeSpeakPauseFn: (() => boolean) | null = null;
+
+interface PausedSpeechSnapshot {
+  chunks: string[];
+  cursor: number;
+  enabled: boolean;
+  options?: SpeakOptions;
+}
+
+let pausedSpeechState: PausedSpeechSnapshot | null = null;
+
+// Keep-alive silencioso via WebAudio + WakeLock opcional durante TTS para evitar suspensão no Android Chrome
+let speechKeepAliveAudioCtx: AudioContext | null = null;
+let speechKeepAliveOsc: OscillatorNode | null = null;
+let speechWakeLockSentinel: { release?: () => Promise<void> } | null = null;
+
+function startSpeechKeepAlive(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!speechKeepAliveAudioCtx) {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.frequency.value = 18;
+        gain.gain.value = 0.0001;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        speechKeepAliveAudioCtx = ctx;
+        speechKeepAliveOsc = osc;
+      }
+    } else if (speechKeepAliveAudioCtx.state === 'suspended') {
+      void speechKeepAliveAudioCtx.resume().catch(() => {});
+    }
+  } catch {
+    // ignore WebAudio restrictions
+  }
+  try {
+    const wl = (navigator as any)?.wakeLock;
+    if (wl && typeof wl.request === 'function' && !speechWakeLockSentinel) {
+      void wl
+        .request('screen')
+        .then((sentinel: any) => {
+          speechWakeLockSentinel = sentinel;
+        })
+        .catch(() => {});
+    }
+  } catch {
+    // ignore WakeLock restrictions
+  }
+}
+
+function stopSpeechKeepAlive(): void {
+  if (speechKeepAliveOsc) {
+    try {
+      speechKeepAliveOsc.stop();
+      speechKeepAliveOsc.disconnect();
+    } catch {
+      // ignore
+    }
+    speechKeepAliveOsc = null;
+  }
+  if (speechKeepAliveAudioCtx) {
+    try {
+      void speechKeepAliveAudioCtx.close();
+    } catch {
+      // ignore
+    }
+    speechKeepAliveAudioCtx = null;
+  }
+  if (speechWakeLockSentinel) {
+    try {
+      void speechWakeLockSentinel.release?.();
+    } catch {
+      // ignore
+    }
+    speechWakeLockSentinel = null;
+  }
+}
+
+export function hasPausedSaraSpeech(): boolean {
+  return Boolean(
+    pausedSpeechState && pausedSpeechState.cursor < pausedSpeechState.chunks.length
+  );
+}
 
 export function setVoiceVigiaMode(active: boolean, onWake?: () => void): void {
   if (onWake) vigiaWakeHandler = onWake;
@@ -3213,6 +3303,10 @@ export function interruptSaraForBargeIn(): void {
   }
   activeStreamingAbortFn?.();
   activeStreamingAbortFn = null;
+  activeStreamingPauseFn = null;
+  activeSpeakPauseFn = null;
+  pausedSpeechState = null;
+  stopSpeechKeepAlive();
   clearActiveVoiceBufferFn?.();
   bargeInEpoch += 1;
   lastBargeInAt = Date.now();
@@ -3334,7 +3428,7 @@ export function resumirParaVoz(
   if (!normalizedText) return '';
 
   if (level === 'full') {
-    return normalizedText.slice(0, 6500);
+    return normalizedText.slice(0, 12000);
   }
 
   const sentences = normalizedText
@@ -4208,10 +4302,18 @@ export function setSpeakingStateListener(cb: ((speaking: boolean) => void) | nul
 
 const queuedSpeeches: Array<{ text: string; enabled: boolean; options?: SpeakOptions }> = [];
 
-export function stopSaraSpeech(): void {
+export function stopSaraSpeech(preservePaused = false): void {
   pauseRecognitionForTtsFn?.();
   currentSpeechSeq += 1;
   queuedSpeeches.length = 0;
+  activeStreamingAbortFn?.();
+  activeStreamingAbortFn = null;
+  activeStreamingPauseFn = null;
+  activeSpeakPauseFn = null;
+  if (!preservePaused) {
+    pausedSpeechState = null;
+  }
+  stopSpeechKeepAlive();
   clearActiveVoiceBufferFn?.();
   if (saraEstaAFalar || currentUtteranceNormalized) {
     lastSaraSpeechEndedAt = Date.now();
@@ -4242,6 +4344,55 @@ export function stopSaraSpeech(): void {
   }
 }
 
+export function pauseSaraSpeech(): boolean {
+  let captured = false;
+
+  if (readingActive && !readingPaused) {
+    pauseVoiceReading();
+    captured = true;
+  }
+
+  if (activeStreamingPauseFn) {
+    const remaining = activeStreamingPauseFn();
+    activeStreamingPauseFn = null;
+    if (remaining.length > 0) {
+      pausedSpeechState = {
+        chunks: remaining,
+        cursor: 0,
+        enabled: true,
+        options: { level: 'full', forceSpeak: true, isQuestionReply: true },
+      };
+      captured = true;
+    }
+  } else if (activeSpeakPauseFn && activeSpeakPauseFn()) {
+    captured = true;
+  }
+
+  stopSaraSpeech(true);
+  return captured;
+}
+
+export function resumePausedSaraSpeech(): boolean {
+  if (readingActive && readingPaused) {
+    return resumeVoiceReading();
+  }
+  const snap = pausedSpeechState;
+  if (!snap || snap.cursor >= snap.chunks.length) {
+    pausedSpeechState = null;
+    return false;
+  }
+  const remainingText = snap.chunks.slice(snap.cursor).join(' ').trim();
+  pausedSpeechState = null;
+  if (!remainingText) return false;
+  speakAsSara(remainingText, snap.enabled, {
+    ...(snap.options || {}),
+    level: 'full',
+    forceSpeak: true,
+    bypassSilence: true,
+  });
+  return true;
+}
+
 /**
  * Interrupção imediata (Barge-In): cala a Sara no instante (< 200ms),
  * ativa a trava de 3s, limpa todo o áudio antigo e religa o microfone após 800ms.
@@ -4266,6 +4417,7 @@ export interface SpeakOptions {
   allowInfraMention?: boolean;
   queueIfSpeaking?: boolean;
   isBargeInAck?: boolean;
+  preservePausedSpeech?: boolean;
   onFinished?: () => void;
 }
 
@@ -4308,12 +4460,12 @@ export function adjustVoiceSpeed(direction: 'faster' | 'slower' | 'normal'): num
 
 /**
  * Fala com sincronização exata de lábios via speechSynthesis.onstart / onend.
- * A boca NUNCA mexe antes do áudio realmente começar a tocar.
+ * Partes curtas (<= 145 caracteres) impedem cortes de ~15s no Chrome/Android.
  */
-function splitTextForFluentSpeech(text: string): string[] {
+function splitTextForFluentSpeech(text: string, maxLen = 145): string[] {
   const clean = text.replace(/\s+/g, ' ').trim();
   if (!clean) return [];
-  if (clean.length <= 215) return [clean];
+  if (clean.length <= maxLen) return [clean];
 
   const rawSentences = clean.split(/(?<=[.!?])\s+/);
   const chunks: string[] = [];
@@ -4329,11 +4481,23 @@ function splitTextForFluentSpeech(text: string): string[] {
   for (const s of rawSentences) {
     const trimmed = s.trim();
     if (!trimmed) continue;
-    if (trimmed.length > 215) {
+    if (trimmed.length > maxLen) {
       flushBuf();
       const parts = trimmed.split(/(?<=[,;:])\s+/);
       for (const p of parts) {
-        if ((buffer + ' ' + p).trim().length > 210 && buffer) {
+        if (p.length > maxLen) {
+          flushBuf();
+          const words = p.split(/\s+/);
+          for (const w of words) {
+            if ((buffer + ' ' + w).trim().length > maxLen && buffer) {
+              flushBuf();
+            }
+            buffer = buffer ? `${buffer} ${w}` : w;
+          }
+          flushBuf();
+          continue;
+        }
+        if ((buffer + ' ' + p).trim().length > maxLen && buffer) {
           flushBuf();
         }
         buffer = buffer ? `${buffer} ${p}` : p;
@@ -4341,7 +4505,7 @@ function splitTextForFluentSpeech(text: string): string[] {
       flushBuf();
       continue;
     }
-    if ((buffer + ' ' + trimmed).trim().length > 215 && buffer) {
+    if ((buffer + ' ' + trimmed).trim().length > maxLen && buffer) {
       flushBuf();
     }
     buffer = buffer ? `${buffer} ${trimmed}` : trimmed;
@@ -4378,7 +4542,8 @@ export function speakAsSara(
   }
 
   try {
-    let spoken = resumirParaVoz(text, opts.level || 'short', {
+    const resolvedLevel: VoiceLevel = opts.level || (opts.isQuestionReply ? 'full' : 'short');
+    const spoken = resumirParaVoz(text, resolvedLevel, {
       allowInfraMention: opts.allowInfraMention,
     });
     if (!spoken) {
@@ -4389,7 +4554,6 @@ export function speakAsSara(
     // Permite responder sempre naturalmente sem substituir por frases robóticas repetidas
     const normKey = normalizeForRepeatCheck(spoken);
     if (!opts.forceSpeak && !opts.isQuestionReply && normKey && recentSpokenNormalized.includes(normKey)) {
-      // Ainda regista no log mas evita apenas repetir mensagens de sistema exatamente idênticas em sequência imediata
       if (recentSpokenNormalized[recentSpokenNormalized.length - 1] === normKey) {
         opts.onFinished?.();
         return;
@@ -4408,8 +4572,11 @@ export function speakAsSara(
     if (!opts.queueIfSpeaking) {
       queuedSpeeches.length = 0;
     }
+    if (!opts.preservePausedSpeech) {
+      pausedSpeechState = null;
+    }
 
-    const speechChunks = splitTextForFluentSpeech(spoken);
+    const speechChunks = splitTextForFluentSpeech(spoken, 145);
     if (speechChunks.length === 0) {
       opts.onFinished?.();
       return;
@@ -4418,6 +4585,10 @@ export function speakAsSara(
     // Desliga completamente o reconhecimento de voz durante o TTS e limpa áudio antigo
     pauseRecognitionForTtsFn?.();
     clearActiveVoiceBufferFn?.();
+    activeStreamingAbortFn?.();
+    activeStreamingAbortFn = null;
+    activeStreamingPauseFn = null;
+
     const mySpeechSeq = ++currentSpeechSeq;
     const isAckSpeech = Boolean(opts.isBargeInAck);
     saraEstaAFalar = true;
@@ -4426,6 +4597,7 @@ export function speakAsSara(
     currentUtteranceNormalized = normalizeForRepeatCheck(spoken);
     recordSpokenEcho(spoken);
     speakingStateListener?.(false);
+    startSpeechKeepAlive();
 
     window.speechSynthesis.cancel();
 
@@ -4434,10 +4606,26 @@ export function speakAsSara(
     let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
     let activeChunkTimer: ReturnType<typeof setTimeout> | null = null;
     let finishedAll = false;
+    let currentChunkIdx = 0;
+    let recoveredSpeechFaultOnce = false;
+
+    activeSpeakPauseFn = () => {
+      if (finishedAll || mySpeechSeq !== currentSpeechSeq) return false;
+      const tailChunks = speechChunks.slice(currentChunkIdx);
+      if (tailChunks.length === 0) return false;
+      pausedSpeechState = {
+        chunks: tailChunks,
+        cursor: 0,
+        enabled,
+        options: { ...opts, level: 'full', forceSpeak: true },
+      };
+      return true;
+    };
 
     const finalizeAllSpeech = () => {
       if (finishedAll) return;
       finishedAll = true;
+      activeSpeakPauseFn = null;
       if (activeChunkTimer) clearTimeout(activeChunkTimer);
       if (keepAliveTimer) clearInterval(keepAliveTimer);
       clearActiveVoiceBufferFn?.();
@@ -4457,6 +4645,7 @@ export function speakAsSara(
         return;
       }
 
+      stopSpeechKeepAlive();
       saraEstaAFalar = false;
       currentUtteranceNormalized = '';
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -4490,15 +4679,16 @@ export function speakAsSara(
       } catch {
         // ignore
       }
-    }, 1800);
+    }, 1000);
 
-    // Encadeia frases naturalmente sem nunca cortar explicações longas aos 16s
+    // Encadeia frases curtas sequencialmente sem nunca cortar no limite de ~15s do Chrome
     const speakChunkAt = (chunkIdx: number) => {
       if (mySpeechSeq !== currentSpeechSeq || finishedAll) return;
       if (chunkIdx >= speechChunks.length) {
         finalizeAllSpeech();
         return;
       }
+      currentChunkIdx = chunkIdx;
 
       const chunkText = speechChunks[chunkIdx];
       const hasExcitement = chunkText.includes('!');
@@ -4553,9 +4743,39 @@ export function speakAsSara(
         speakingStateListener?.(true);
       };
       utterance.onend = onChunkFinished;
-      utterance.onerror = onChunkFinished;
+      utterance.onerror = (ev: any) => {
+        if (chunkDone) return;
+        const errKind = String(ev?.error || '');
+        const wasDeliberateStop =
+          mySpeechSeq !== currentSpeechSeq ||
+          finishedAll ||
+          !saraEstaAFalar ||
+          errKind === 'canceled' ||
+          errKind === 'interrupted';
+        if (!wasDeliberateStop && !recoveredSpeechFaultOnce && chunkText.length > 6) {
+          recoveredSpeechFaultOnce = true;
+          chunkDone = true;
+          if (activeChunkTimer) {
+            clearTimeout(activeChunkTimer);
+            activeChunkTimer = null;
+          }
+          try {
+            window.speechSynthesis.cancel();
+          } catch {
+            // ignore
+          }
+          speechChunks.splice(
+            chunkIdx,
+            0,
+            'Opa, deu uma falhazinha aqui, mas já estou a continuar.'
+          );
+          setTimeout(() => speakChunkAt(chunkIdx), 120);
+          return;
+        }
+        onChunkFinished();
+      };
 
-      const chunkSafetyMs = Math.min(26000, Math.max(3500, chunkText.length * 105));
+      const chunkSafetyMs = Math.min(26000, Math.max(4200, chunkText.length * 115));
       activeChunkTimer = setTimeout(onChunkFinished, chunkSafetyMs);
 
       window.speechSynthesis.speak(utterance);
@@ -4563,6 +4783,7 @@ export function speakAsSara(
 
     speakChunkAt(0);
   } catch {
+    stopSpeechKeepAlive();
     lastSaraSpeechEndedAt = Date.now();
     saraEstaAFalar = false;
     speakingStateListener?.(false);
@@ -4649,8 +4870,8 @@ export function extractReadySentences(
 
     const isEndPunc = ch === '.' || ch === '!' || ch === '?';
     if (!isEndPunc) {
-      // Só divide numa vírgula/ponto-e-vírgula se uma única frase passar 240 caracteres sem ponto final
-      if ((ch === ';' || ch === ',') && i - cursor > 235 && /\s/.test(nextCh)) {
+      // Divide em vírgula/ponto-e-vírgula se passar de ~135 caracteres sem ponto final (evita limite de 15s no Android Chrome)
+      if ((ch === ';' || ch === ',') && i - cursor > 135 && /\s/.test(nextCh)) {
         const longSeg = source.slice(cursor, i + 1).trim();
         if (longSeg.length >= 16) {
           sentences.push(longSeg);
@@ -4724,8 +4945,8 @@ export interface StreamingSpeechSession {
 }
 
 /**
- * Sessão de fala contínua por fila de frases (Frase 1 a falar, Frase 2 a preparar, Frase 3 a gerar).
- * Começa a falar na primeira frase completa sem esperar o fim da IA e sem pausas robóticas.
+ * Sessão de fala contínua por fila de frases (Frase 1 a falar, Frase 2 preparada na fila JS, Frase 3 a gerar).
+ * Entrega 1 frase curta (<=145 chars) de cada vez ao Web Speech para nunca cortar no Android Chrome.
  * REGRA v5.1: PROIBIDO dizer "hmm", "h m m", "ahn", "ehh" ou inventar qualquer som de espera.
  */
 export function createStreamingSpeechSession(
@@ -4756,6 +4977,7 @@ export function createStreamingSpeechSession(
     restartAfterSpeechTimer = null;
   }
 
+  pausedSpeechState = null;
   const mySeq = ++currentSpeechSeq;
   queuedSpeeches.length = 0;
 
@@ -4766,6 +4988,8 @@ export function createStreamingSpeechSession(
   let synthStarted = false;
   let activeInSynth = 0;
   let lastSentenceNorm = '';
+  let recoveredStreamFaultOnce = false;
+  let activeItem: { text: string; utterance: SpeechSynthesisUtterance } | null = null;
 
   const preparedQueue: Array<{ text: string; utterance: SpeechSynthesisUtterance }> = [];
   let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
@@ -4774,6 +4998,7 @@ export function createStreamingSpeechSession(
   const abortThisSession = () => {
     if (aborted || finalized) return;
     aborted = true;
+    activeItem = null;
     if (keepAliveTimer) {
       clearInterval(keepAliveTimer);
       keepAliveTimer = null;
@@ -4784,8 +5009,19 @@ export function createStreamingSpeechSession(
     if (activeStreamingAbortFn === abortThisSession) {
       activeStreamingAbortFn = null;
     }
+    activeStreamingPauseFn = null;
   };
   activeStreamingAbortFn = abortThisSession;
+
+  activeStreamingPauseFn = () => {
+    const remaining: string[] = [];
+    if (activeItem?.text) remaining.push(activeItem.text);
+    for (const q of preparedQueue) {
+      if (q.text) remaining.push(q.text);
+    }
+    abortThisSession();
+    return remaining;
+  };
 
   const ensureSpeechModeLocked = () => {
     if (!synthStarted) {
@@ -4795,6 +5031,7 @@ export function createStreamingSpeechSession(
       saraEstaAFalar = true;
       bargeInAckActive = false;
       bargeInAckNormalized = '';
+      startSpeechKeepAlive();
       try {
         if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
           window.speechSynthesis.cancel();
@@ -4817,13 +5054,14 @@ export function createStreamingSpeechSession(
         } catch {
           // ignore
         }
-      }, 1500);
+      }, 1000);
     }
   };
 
   const finalizeSession = () => {
     if (finalized) return;
     finalized = true;
+    activeItem = null;
     if (keepAliveTimer) {
       clearInterval(keepAliveTimer);
       keepAliveTimer = null;
@@ -4831,6 +5069,7 @@ export function createStreamingSpeechSession(
     if (activeStreamingAbortFn === abortThisSession) {
       activeStreamingAbortFn = null;
     }
+    activeStreamingPauseFn = null;
     activeTimers.forEach((t) => clearTimeout(t));
     activeTimers.clear();
     preparedQueue.length = 0;
@@ -4841,6 +5080,15 @@ export function createStreamingSpeechSession(
       lastSaraSpeechEndedAt = Date.now();
       saraEstaAFalar = false;
       currentUtteranceNormalized = '';
+
+      const nextQueued = queuedSpeeches.shift();
+      if (nextQueued && !saraSilenciada && !saraModoChamada) {
+        speakAsSara(nextQueued.text, nextQueued.enabled, nextQueued.options);
+        opts.onFinished?.();
+        return;
+      }
+
+      stopSpeechKeepAlive();
       if (synthStarted) {
         try {
           window.speechSynthesis.cancel();
@@ -4888,14 +5136,15 @@ export function createStreamingSpeechSession(
   const pumpQueue = () => {
     if (aborted || finalized || mySeq !== currentSpeechSeq) return;
 
-    // Mantém até 2 frases no pipeline nativo (Frase 1 a falar + Frase 2 já preparada sem pausa)
-    while (activeInSynth < 2 && preparedQueue.length > 0) {
+    // 1 frase curta de cada vez no Web Speech nativo + próximas frases já prontas na fila JS (zero perda de onend no Android Chrome)
+    while (activeInSynth < 1 && preparedQueue.length > 0) {
       const item = preparedQueue.shift()!;
       ensureSpeechModeLocked();
-      activeInSynth += 1;
+      activeInSynth = 1;
+      activeItem = item;
       let itemDone = false;
 
-      const safetyMs = Math.min(26000, Math.max(3200, item.text.length * 105));
+      const safetyMs = Math.min(26000, Math.max(4200, item.text.length * 115));
       let safetyTimer: ReturnType<typeof setTimeout>;
 
       const finishItem = () => {
@@ -4903,13 +5152,14 @@ export function createStreamingSpeechSession(
         itemDone = true;
         clearTimeout(safetyTimer);
         activeTimers.delete(safetyTimer);
-        activeInSynth = Math.max(0, activeInSynth - 1);
+        activeInSynth = 0;
+        if (activeItem === item) activeItem = null;
 
         if (aborted || finalized || mySeq !== currentSpeechSeq) return;
 
         if (preparedQueue.length > 0) {
           pumpQueue();
-        } else if (activeInSynth === 0 && streamEnded) {
+        } else if (streamEnded) {
           finalizeSession();
         }
       };
@@ -4925,7 +5175,43 @@ export function createStreamingSpeechSession(
         speakingStateListener?.(true);
       };
       item.utterance.onend = finishItem;
-      item.utterance.onerror = finishItem;
+      item.utterance.onerror = (ev: any) => {
+        if (itemDone) return;
+        const errKind = String(ev?.error || '');
+        const deliberate =
+          aborted ||
+          finalized ||
+          mySeq !== currentSpeechSeq ||
+          !saraEstaAFalar ||
+          errKind === 'canceled' ||
+          errKind === 'interrupted';
+
+        if (!deliberate && !recoveredStreamFaultOnce && item.text.length > 6) {
+          recoveredStreamFaultOnce = true;
+          itemDone = true;
+          clearTimeout(safetyTimer);
+          activeTimers.delete(safetyTimer);
+          activeInSynth = 0;
+          activeItem = null;
+          try {
+            window.speechSynthesis.cancel();
+          } catch {
+            // ignore
+          }
+          const recoveryText = 'Opa, deu uma falhazinha aqui, mas já estou a continuar.';
+          preparedQueue.unshift(
+            { text: recoveryText, utterance: buildUtterance(recoveryText) },
+            { text: item.text, utterance: buildUtterance(item.text) }
+          );
+          const recTimer = setTimeout(() => {
+            activeTimers.delete(recTimer);
+            pumpQueue();
+          }, 110);
+          activeTimers.add(recTimer);
+          return;
+        }
+        finishItem();
+      };
 
       try {
         window.speechSynthesis.speak(item.utterance);
@@ -4937,8 +5223,11 @@ export function createStreamingSpeechSession(
 
   const enqueuePrepared = (cleanText: string) => {
     if (aborted || finalized || mySeq !== currentSpeechSeq || !cleanText) return;
-    const utterance = buildUtterance(cleanText);
-    preparedQueue.push({ text: cleanText, utterance });
+    const shortChunks = splitTextForFluentSpeech(cleanText, 145);
+    for (const sub of shortChunks) {
+      const utterance = buildUtterance(sub);
+      preparedQueue.push({ text: sub, utterance });
+    }
     pumpQueue();
   };
 
@@ -5075,13 +5364,13 @@ function splitTextForVoiceReading(raw: string): string[] {
   for (const s of rawSentences) {
     const trimmed = s.trim();
     if (!trimmed) continue;
-    if (trimmed.length <= 210) {
+    if (trimmed.length <= 145) {
       chunks.push(trimmed);
     } else {
       const subParts = trimmed.split(/(?<=[,;:])\s+/);
       let buf = '';
       for (const part of subParts) {
-        if ((buf + ' ' + part).trim().length > 200 && buf) {
+        if ((buf + ' ' + part).trim().length > 140 && buf) {
           chunks.push(buf.trim());
           buf = part;
         } else {
@@ -5103,6 +5392,7 @@ function speakNextReadingChunk(mySeq: number): void {
     readingCursor = 0;
     readingChunks = [];
     lastSaraSpeechEndedAt = Date.now();
+    stopSpeechKeepAlive();
     saraEstaAFalar = false;
     currentUtteranceNormalized = '';
     speakingStateListener?.(false);
@@ -5122,6 +5412,7 @@ function speakNextReadingChunk(mySeq: number): void {
 
   // Desliga reconhecimento de voz e limpa buffer durante a leitura
   pauseRecognitionForTtsFn?.();
+  startSpeechKeepAlive();
   saraEstaAFalar = true;
   currentUtteranceNormalized = normalizeForRepeatCheck(chunk);
   recordSpokenEcho(chunk);
@@ -5151,7 +5442,7 @@ function speakNextReadingChunk(mySeq: number): void {
   utter.onend = finishChunk;
   utter.onerror = finishChunk;
 
-  const guardTimer = setTimeout(finishChunk, Math.min(22000, Math.max(4000, chunk.length * 105)));
+  const guardTimer = setTimeout(finishChunk, Math.min(22000, Math.max(4200, chunk.length * 115)));
   try {
     window.speechSynthesis.cancel();
     window.speechSynthesis.speak(utter);
@@ -5181,6 +5472,7 @@ export function pauseVoiceReading(): boolean {
   if (!readingActive || readingPaused) return false;
   readingSeq += 1;
   readingPaused = true;
+  stopSpeechKeepAlive();
   clearActiveVoiceBufferFn?.();
   lastSaraSpeechEndedAt = Date.now();
   saraEstaAFalar = false;
@@ -5219,6 +5511,7 @@ export function stopVoiceReading(): void {
   readingCursor = 0;
   readingChunks = [];
   readingTitle = '';
+  stopSpeechKeepAlive();
   clearActiveVoiceBufferFn?.();
   lastSaraSpeechEndedAt = Date.now();
   saraEstaAFalar = false;

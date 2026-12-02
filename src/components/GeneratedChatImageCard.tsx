@@ -202,7 +202,7 @@ export const GeneratedChatImageCard: React.FC<GeneratedChatImageCardProps> = ({
             className="px-2.5 py-1.5 rounded-lg bg-[#09162E] hover:bg-cyan-500/20 border border-cyan-500/40 text-[11px] font-bold text-cyan-100 flex items-center gap-1.5 cursor-pointer transition"
           >
             <Download className="w-3.5 h-3.5 text-[#00E5FF] shrink-0" />
-            <span>Baixar</span>
+            <span>Baixar imagem</span>
           </button>
 
           <button

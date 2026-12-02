@@ -1855,19 +1855,25 @@ async function runSingleJarvisAttempt(
   headers: Record<string, string>,
   prompt: string,
   callbacks: JarvisStreamCallbacks | undefined,
-  isOwner: boolean
+  isOwner: boolean,
+  signal?: AbortSignal
 ): Promise<
   | { ok: true; response: JarvisAssistantResponse }
-  | { ok: false; busy: boolean }
+  | { ok: false; busy: boolean; aborted?: boolean }
 > {
   let streamRetryable = false;
   let streamError = '';
+
+  if (signal?.aborted) {
+    return { ok: false, busy: false, aborted: true };
+  }
 
   try {
     const resp = await fetch('/api/jarvis-stream', {
       method: 'POST',
       headers,
       body: requestBody,
+      signal,
     });
 
     if (!resp.ok) {
@@ -2078,11 +2084,18 @@ async function runSingleJarvisAttempt(
         };
       }
     }
-  } catch {
+  } catch (err: any) {
+    if (signal?.aborted || err?.name === 'AbortError') {
+      return { ok: false, busy: false, aborted: true };
+    }
     // fallback para /api/jarvis padrão abaixo
   }
 
-  return askJarvisAssistantFallbackJson(requestBody, headers, prompt, callbacks, isOwner, streamRetryable, streamError);
+  if (signal?.aborted) {
+    return { ok: false, busy: false, aborted: true };
+  }
+
+  return askJarvisAssistantFallbackJson(requestBody, headers, prompt, callbacks, isOwner, streamRetryable, streamError, signal);
 }
 
 export async function askJarvisAssistantStream(
@@ -2102,9 +2115,10 @@ export async function askJarvisAssistantStream(
     userIdentity?: SaraUserIdentityPayload | null;
     recentUserUtterances?: string[];
     lastDomain?: string;
+    signal?: AbortSignal;
   },
   callbacks?: JarvisStreamCallbacks
-): Promise<JarvisAssistantResponse> {
+): Promise<JarvisAssistantResponse & { aborted?: boolean }> {
   const isOwner = Boolean(params.userIdentity?.isOwner);
   const apiKey = getSavedGeminiKey();
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -2156,15 +2170,36 @@ export async function askJarvisAssistantStream(
 
   let lastWasBusy = false;
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (params.signal?.aborted) {
+      return {
+        reply: '',
+        chatSummary: '',
+        voiceSummary: '',
+        mood: 'idle',
+        actions: [],
+        aborted: true,
+      };
+    }
     const attemptResult = await runSingleJarvisAttempt(
       requestBody,
       headers,
       params.prompt,
       callbacks,
-      isOwner
+      isOwner,
+      params.signal
     );
     if (attemptResult.ok) {
       return attemptResult.response;
+    }
+    if (attemptResult.aborted || params.signal?.aborted) {
+      return {
+        reply: '',
+        chatSummary: '',
+        voiceSummary: '',
+        mood: 'idle',
+        actions: [],
+        aborted: true,
+      };
     }
 
     lastWasBusy = attemptResult.busy;
@@ -2197,13 +2232,15 @@ async function askJarvisAssistantFallbackJson(
   callbacks?: JarvisStreamCallbacks,
   isOwner = false,
   priorBusyHint = false,
-  priorErrorText = ''
-): Promise<{ ok: true; response: JarvisAssistantResponse } | { ok: false; busy: boolean }> {
+  priorErrorText = '',
+  signal?: AbortSignal
+): Promise<{ ok: true; response: JarvisAssistantResponse } | { ok: false; busy: boolean; aborted?: boolean }> {
   try {
     const resp = await fetch('/api/jarvis', {
       method: 'POST',
       headers,
       body: requestBody,
+      signal,
     });
     if (resp.ok) {
       const data = (await resp.json()) as JarvisAssistantResponse;
