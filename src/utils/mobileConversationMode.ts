@@ -21,12 +21,24 @@ export interface TranscriptionDiagnosticEntry {
   transcript?: string;
 }
 
+export interface DirectAudioUtterancePayload {
+  audioBase64: string;
+  mimeType: string;
+  recordedMimeType: string;
+  convertedToWav: boolean;
+  sizeKb: number;
+  durationSec: number;
+}
+
 export interface MobileConversationOptions {
   userIdentity?: { isOwner?: boolean; callName?: string };
-  silenceMs?: number; // padrão 1500ms (entre 1.2s e 1.8s)
+  silenceMs?: number; // padrão 700ms (entre 600ms e 800ms)
   lang?: string;
   onPhaseChange?: (phase: ConversationLoopPhase) => void;
   onTranscript: (text: string) => void;
+  onDirectAudioUtterance?: (
+    payload: DirectAudioUtterancePayload
+  ) => boolean | void | Promise<boolean | void>;
   onDiagnostic?: (entry: TranscriptionDiagnosticEntry) => void;
   onBargeIn?: () => void;
   onError: (message: string, fatal: boolean) => void;
@@ -41,15 +53,53 @@ export interface MobileConversationController {
   forceResumeListening: () => void;
 }
 
-const DEFAULT_SILENCE_MS = 1500; // 1.5s (no meio de 1.2s - 1.8s)
-const MIN_SPEECH_HOLD_MS = 180; // ignora toques/cliques curtos
-const MIN_SPEECH_DURATION_MS = 500; // nunca envia áudios com menos de 0.5s
-const MAX_UTTERANCE_MS = 30000; // segurança contra ruído contínuo
-const IDLE_ROLLOVER_MS = 12000; // reinicia recorder se silêncio longo (nunca envia vazio)
-const POST_SPEECH_COOLDOWN_MS = 380; // espera decaimento do eco antes de voltar a ouvir
-const BARGE_IN_GRACE_MS = 750; // não deteta barge-in no início imediato do TTS
-const BARGE_IN_HOLD_MS = 500; // exige fala forte sustentada para interromper a Sara
-const MIN_AUDIO_BLOB_BYTES = 2000;
+export function extractWakeWordAndRemainder(text: string): {
+  matched: boolean;
+  remainder: string;
+  wakeOnly: boolean;
+} {
+  const raw = String(text || '').trim();
+  if (!raw) return { matched: false, remainder: '', wakeOnly: false };
+  const cleaned = raw.replace(/^[,\s.!?;:]+/, '');
+  // Aceita formas naturais em português: "Sara...", "ó Sara...", "ei Sara...", "oi Sara...", "olha Sara...", "ouve Sara..."
+  const prefixRe = /^(?:[oó]|ei|oi|ol[aá]|olha|ouve|hey|ok|fala|diz(?:\s+a[ií])?)?\s*sara\b[\s,.:;!?-]*/i;
+  const prefixMatch = cleaned.match(prefixRe);
+  if (prefixMatch) {
+    const remainder = cleaned.slice(prefixMatch[0].length).trim();
+    return { matched: true, remainder, wakeOnly: remainder.length === 0 };
+  }
+  // Também deteta vocativo curto no final: "que horas são, Sara?"
+  const suffixRe = /[\s,]+sara[\s.!?]*$/i;
+  if (suffixRe.test(cleaned)) {
+    const remainder = cleaned.replace(suffixRe, '').trim();
+    return { matched: true, remainder, wakeOnly: remainder.length === 0 };
+  }
+  return { matched: false, remainder: cleaned, wakeOnly: false };
+}
+
+export function isNaturalStopPhrase(text: string): boolean {
+  const norm = String(text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\w\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!norm || norm.length > 48) return false;
+  return /^(?:(?:o|ei|oi|olha)\s+)?(?:sara\s+)?(?:para|parar|pare|calma|calma ai|pera|pera ai|espera|espera ai|silencio|quieto|quieta|chega|basta|ta bom|esta bem|tudo bem|ok|ja entendi|entendi|pode parar|chega por agora|fica calada|cala te|cala|shh|shiu)(?:\s+sara)?$/.test(
+    norm
+  );
+}
+
+const DEFAULT_SILENCE_MS = 700; // 700ms (resposta rápida entre 600ms e 800ms)
+const MIN_SPEECH_HOLD_MS = 140; // ignora toques/cliques curtos
+const MIN_SPEECH_DURATION_MS = 380; // nunca envia áudios demasiado curtos
+const MAX_UTTERANCE_MS = 26000; // segurança contra ruído contínuo
+const IDLE_ROLLOVER_MS = 10000; // reinicia recorder se silêncio longo (nunca envia vazio)
+const POST_SPEECH_COOLDOWN_MS = 260; // espera curta de decaimento do eco antes de voltar a ouvir
+const BARGE_IN_GRACE_MS = 480; // deteção ágil de interrupção com cancelamento de eco
+const BARGE_IN_HOLD_MS = 320; // exige fala sustentada para interromper a Sara
+const MIN_AUDIO_BLOB_BYTES = 1800;
 const TARGET_WAV_SAMPLE_RATE = 16000;
 
 function pickSupportedAudioMimeType(): string {
@@ -191,11 +241,16 @@ async function convertBlobToWavMono16k(
       monoSamples = mixAudioBufferToMono(decoded);
     }
 
-    const wavBlob = encodeFloat32ToWavMono16k(monoSamples, outSampleRate);
+    const trimmedSamples = trimSilenceSamples(monoSamples, outSampleRate);
+    const trimmedDurationMs = Math.max(
+      1,
+      Math.round((trimmedSamples.length / outSampleRate) * 1000)
+    );
+    const wavBlob = encodeFloat32ToWavMono16k(trimmedSamples, outSampleRate);
     return {
       blob: wavBlob,
       mimeType: 'audio/wav',
-      durationMs: realDurationMs,
+      durationMs: Math.min(realDurationMs, trimmedDurationMs),
       convertedToWav: true,
     };
   } catch (convErr) {
@@ -236,10 +291,34 @@ function nowTimeLabel(): string {
   });
 }
 
+function trimSilenceSamples(samples: Float32Array, sampleRate: number): Float32Array {
+  if (!samples || samples.length === 0) return samples;
+  const threshold = 0.012;
+  const padSamples = Math.round(sampleRate * 0.09); // 90ms de margem natural
+  let start = 0;
+  let end = samples.length - 1;
+
+  while (start < end && Math.abs(samples[start]) < threshold) {
+    start++;
+  }
+  while (end > start && Math.abs(samples[end]) < threshold) {
+    end--;
+  }
+
+  // Se for tudo silêncio, devolve vazio curto para não gastar rede
+  if (start >= end) {
+    return samples.subarray(0, 0);
+  }
+
+  const paddedStart = Math.max(0, start - padSamples);
+  const paddedEnd = Math.min(samples.length, end + padSamples + 1);
+  return samples.subarray(paddedStart, paddedEnd);
+}
+
 export function createMobileConversationController(
   options: MobileConversationOptions
 ): MobileConversationController {
-  const silenceMs = Math.min(1800, Math.max(1200, options.silenceMs ?? DEFAULT_SILENCE_MS));
+  const silenceMs = Math.min(900, Math.max(550, options.silenceMs ?? DEFAULT_SILENCE_MS));
   const lang = options.lang || 'pt-PT';
 
   let active = false;
@@ -286,8 +365,6 @@ export function createMobileConversationController(
   const computeEffectivePhase = (): ConversationLoopPhase => {
     if (!active) return 'off';
     if (extSpeaking) return 'speaking';
-    if (isTranscribing) return 'transcribing';
-    if (extThinking) return 'thinking';
     return 'listening';
   };
 
@@ -337,7 +414,8 @@ export function createMobileConversationController(
     }
 
     isTranscribing = true;
-    emitPhase('transcribing');
+    // Processamento invisível: não mostra "A transcrever..." nem "A pensar..." na interface
+    emitPhase(extSpeaking ? 'speaking' : 'listening');
 
     if (transcribeAbort) {
       try {
@@ -364,18 +442,57 @@ export function createMobileConversationController(
       sizeKb = Number((prepared.blob.size / 1024).toFixed(1));
       const durationSec = Number((durationMs / 1000).toFixed(2));
 
-      if (durationMs < MIN_SPEECH_DURATION_MS) {
+      if (durationMs < MIN_SPEECH_DURATION_MS || prepared.blob.size < 800) {
         console.info(
-          `[SARA Transcribe] Descartado após descodificação (<0.5s): ${durationSec}s, ${sizeKb}KB`
+          `[SARA Transcribe] Descartado após trim/descodificação (<0.38s ou silêncio): ${durationSec}s, ${sizeKb}KB`
         );
         isTranscribing = false;
         emitPhase(computeEffectivePhase());
-        scheduleResumeListening(220);
+        scheduleResumeListening(180);
         return;
       }
 
       const audioBase64 = await blobToCleanBase64(prepared.blob);
       if (!active || controller.signal.aborted) return;
+
+      // Fluxo principal em 1 ÚNICA chamada direta (áudio -> streaming de resposta + transcrição paralela)
+      if (options.onDirectAudioUtterance) {
+        const directHandled = await options.onDirectAudioUtterance({
+          audioBase64,
+          mimeType: sentMimeType,
+          recordedMimeType,
+          convertedToWav,
+          sizeKb,
+          durationSec,
+        });
+        if (directHandled !== false) {
+          options.onDiagnostic?.({
+            id: `tr_dir_${Date.now()}`,
+            timestamp: nowTimeLabel(),
+            ok: true,
+            url: '/api/jarvis-stream',
+            method: 'POST',
+            httpStatus: 200,
+            recordedMimeType,
+            sentMimeType,
+            convertedToWav,
+            sizeKb,
+            durationSec,
+            model: 'stream-direct-audio',
+            attempt: 1,
+          });
+          isTranscribing = false;
+          emitPhase(computeEffectivePhase());
+          clearResumeTimer();
+          resumeTimer = setTimeout(() => {
+            resumeTimer = null;
+            if (active && !extSpeaking && !extThinking && !isTranscribing && !recorder) {
+              startListeningSegment();
+            }
+          }, 1200);
+          return;
+        }
+      }
 
       const maxAttempts = 2;
       const endpointCandidates = ['/api/jarvis', '/api/transcribe'];
@@ -1009,12 +1126,12 @@ export function createMobileConversationController(
     if (extThinking || isTranscribing) {
       clearResumeTimer();
       if (recorder) stopCurrentRecorder(true);
-      emitPhase(isTranscribing ? 'transcribing' : 'thinking');
+      emitPhase('listening');
       return;
     }
 
     if ((prevSpeaking || prevThinking) && !extSpeaking && !extThinking && !isTranscribing) {
-      scheduleResumeListening(prevSpeaking ? POST_SPEECH_COOLDOWN_MS : 260);
+      scheduleResumeListening(prevSpeaking ? POST_SPEECH_COOLDOWN_MS : 200);
     }
   };
 

@@ -18,6 +18,9 @@ export async function onRequestPost(context) {
   let body = {};
   try {
     body = await context.request.json();
+    if (body?.action === 'warmup') {
+      return jsonResponse({ ok: true, warm: true, ts: Date.now() }, 200);
+    }
     if (body?.action === 'youtube_search') {
       const track = await searchYouTubeTrackEdge(body?.query || '', body?.kind || 'music');
       return jsonResponse({ track }, 200);

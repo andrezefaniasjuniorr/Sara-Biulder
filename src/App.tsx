@@ -268,10 +268,12 @@ import {
   type ConversationLoopPhase,
   type MobileConversationController,
   type TranscriptionDiagnosticEntry,
+  type DirectAudioUtterancePayload,
 } from './utils/mobileConversationMode';
 import {
   loadJarvisAlarms,
   saveJarvisAlarms,
+  warmupJarvisConnection,
 } from './services/jarvisService';
 import {
   computeAlarmTargetFromOffset,
@@ -1019,6 +1021,9 @@ export default function App() {
   const jarvisContinueRef = useRef<(() => Promise<void>) | null>(null);
   const jarvisPauseAbortRef = useRef<(() => void) | null>(null);
   const jarvisResumeGenRef = useRef<(() => Promise<void>) | null>(null);
+  const jarvisDirectAudioRef = useRef<
+    ((payload: DirectAudioUtterancePayload) => Promise<boolean>) | null
+  >(null);
   const jarvisMediaControlRef = useRef<{
     pause: () => void;
     resume: () => void;
@@ -10280,17 +10285,27 @@ Pedido do utilizador: ${activePrompt}`
       releasePersistentMicStream();
       stopMicRef.current?.();
       stopMicRef.current = null;
+      warmupJarvisConnection(true);
 
       const controller = createMobileConversationController({
         userIdentity: session
           ? { isOwner: session.isOwner, callName: session.callName }
           : undefined,
-        silenceMs: 1500,
+        silenceMs: 700,
         lang: 'pt-PT',
         onPhaseChange: (phase) => {
-          setConversationPhase(phase);
-          setIsListening(phase === 'listening');
-          setIsVoiceProcessing(phase === 'transcribing' || phase === 'thinking');
+          const uiPhase: ConversationLoopPhase =
+            phase === 'speaking' ? 'speaking' : phase === 'off' ? 'off' : 'listening';
+          setConversationPhase(uiPhase);
+          setIsListening(uiPhase === 'listening');
+          setIsVoiceProcessing(false);
+        },
+        onDirectAudioUtterance: async (payload) => {
+          if (workspaceModeRef.current === 'jarvis' && jarvisDirectAudioRef.current) {
+            unlockMobileAudio();
+            return jarvisDirectAudioRef.current(payload);
+          }
+          return false;
         },
         onTranscript: (transcript) => {
           unlockMobileAudio();
@@ -10315,14 +10330,16 @@ Pedido do utilizador: ${activePrompt}`
           addConsoleLog(entry.ok ? 'info' : 'error', summary);
         },
         onBargeIn: () => {
+          jarvisPauseAbortRef.current?.();
           stopSaraSpeech();
           stopVoiceReading();
           setIsVoiceProcessing(false);
           mobileConvRef.current?.forceResumeListening();
         },
         onError: (errMsg, fatal) => {
-          setMicErrorMsg(errMsg);
+          addConsoleLog('error', `[Voz/Microfone] ${errMsg}`);
           if (fatal) {
+            setMicErrorMsg(errMsg);
             shouldKeepListeningRef.current = false;
             setIsListening(false);
             setIsVoiceProcessing(false);
@@ -10741,6 +10758,7 @@ Pedido do utilizador: ${activePrompt}`
           onResumeStudio={resumeStudioActivity}
           externalPauseAbortRef={jarvisPauseAbortRef}
           externalResumeGenRef={jarvisResumeGenRef}
+          externalDirectAudioRef={jarvisDirectAudioRef}
         />
       ) : (
         <>
@@ -11111,12 +11129,6 @@ Pedido do utilizador: ${activePrompt}`
               )}
               {isListeningAfterBargeIn && <span className="hidden sm:inline">Ativo</span>}
             </button>
-            {isVoiceProcessing && (
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-mono font-semibold text-cyan-200 px-1.5">
-                <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin" />
-                <span>A processar...</span>
-              </span>
-            )}
           </div>
         </div>
       )}

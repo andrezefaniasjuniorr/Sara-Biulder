@@ -292,27 +292,88 @@ async function startServer() {
       let streamed = false;
       let lastError: any = null;
 
-      const useGoogleSearch = shouldEnableGoogleSearchForPrompt(req.body?.prompt);
-      const chain = preparedBody?.documentAttachment ? MODEL_PRIORITY_CHAIN : FAST_VOICE_MODEL_CHAIN;
+      const hasDirectAudio = Boolean(
+        req.body?.audioBase64 && String(req.body.audioBase64).length > 100
+      );
+      const rawPromptStr = String(req.body?.prompt || '');
+      const isComplexPrompt = Boolean(
+        preparedBody?.documentAttachment ||
+          rawPromptStr.length > 420 ||
+          /\b(explica\s+em\s+detalhe|calcula\s+passo\s+a\s+passo|analisa\s+profund|arquitetura\s+completa|c[oó]digo\s+completo|demonstra[cç][aã]o\s+matem[aá]tica|prova\s+formal)\b/i.test(
+            rawPromptStr
+          )
+      );
+
+      let streamContents: any = contents;
+      if (hasDirectAudio) {
+        const cleanB64 = String(req.body.audioBase64)
+          .replace(/^data:audio\/[^;]+;base64,/i, '')
+          .replace(/\s+/g, '');
+        const audioMime = String(req.body?.audioMimeType || 'audio/wav')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        const audioInstr =
+          '\n[ÁUDIO DIRETO DO UTILIZADOR]: Ouve o áudio anexado e responde logo em português (pt-PT). ' +
+          'Primeiro emite <JARVIS_TRANSCRIPT>transcrição exata do que foi dito</JARVIS_TRANSCRIPT>. ' +
+          'Se for silêncio, ruído ou não tiver sentido, emite <JARVIS_TRANSCRIPT></JARVIS_TRANSCRIPT><JARVIS_REPLY></JARVIS_REPLY> e mais nada. ' +
+          'Se for dirigido a ti, responde logo de forma curta, direta e natural com <JARVIS_SPEAK>...</JARVIS_SPEAK> e <JARVIS_REPLY>...</JARVIS_REPLY>.';
+        if (Array.isArray(contents)) {
+          streamContents = [
+            ...contents,
+            {
+              role: 'user',
+              parts: [
+                { inlineData: { mimeType: audioMime || 'audio/wav', data: cleanB64 } },
+                { text: audioInstr },
+              ],
+            },
+          ];
+        } else {
+          streamContents = [
+            {
+              role: 'user',
+              parts: [
+                { inlineData: { mimeType: audioMime || 'audio/wav', data: cleanB64 } },
+                { text: `${String(contents || '')}${audioInstr}` },
+              ],
+            },
+          ];
+        }
+      }
+
+      const useGoogleSearch =
+        !hasDirectAudio && shouldEnableGoogleSearchForPrompt(req.body?.prompt);
+      const chain = isComplexPrompt ? MODEL_PRIORITY_CHAIN : FAST_VOICE_MODEL_CHAIN;
+      const baseSystemInstr =
+        getSaraJarvisStreamPrompt(req.body?.userIdentity) || SARA_JARVIS_STREAM_PROTOCOL;
+      const fastBrevityHint = isComplexPrompt
+        ? ''
+        : '\n[VELOCIDADE E NATURALIDADE]: Responde de forma curta, direta e humana (1 a 2 frases curtas por padrão). Só alonga se pedirem explicação completa. Nunca uses frases padrão repetidas.';
+
       for (const model of chain) {
         const streamStart = Date.now();
         try {
           sendEvent({ type: 'status', model });
+          const useMinimal =
+            model.startsWith('gemini-3.5-flash-lite') ||
+            model.startsWith('gemini-3.1') ||
+            model.startsWith('gemini-helium');
           const streamResp = await withTimeout(
             ai.models.generateContentStream({
               model,
-              contents,
+              contents: streamContents,
               config: {
-                systemInstruction: getSaraJarvisStreamPrompt(req.body?.userIdentity) || SARA_JARVIS_STREAM_PROTOCOL,
+                systemInstruction: `${baseSystemInstr}${fastBrevityHint}`,
                 ...(useGoogleSearch ? { tools: [{ googleSearch: {} }] } : {}),
                 ...(model.startsWith('gemini-4')
                   ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                  : model.startsWith('gemini-3.1')
+                  : useMinimal
                   ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
-                  : { temperature: 0.9 }),
+                  : { temperature: 0.85 }),
               },
             }),
-            9000,
+            8000,
             model
           );
 
@@ -388,6 +449,9 @@ async function startServer() {
 
   const handleJarvisRequest = async (req: express.Request, res: express.Response) => {
     try {
+      if (req.body?.action === 'warmup') {
+        return res.json({ ok: true, warm: true, ts: Date.now() });
+      }
       if (req.body?.action === 'youtube_search') {
         const track = await searchYouTubeTrackNode(
           req.body?.query || '',

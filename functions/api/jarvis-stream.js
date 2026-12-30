@@ -62,26 +62,72 @@ export async function onRequestPost(context) {
       let lastError = null;
       const maxKeys = Math.min(apiKeys.length, 6);
 
-      const chain = preparedBody?.documentAttachment ? MODEL_PRIORITY_CHAIN : FAST_VOICE_MODEL_CHAIN;
+      const hasDirectAudio = Boolean(body?.audioBase64 && String(body.audioBase64).length > 100);
+      const rawPromptStr = String(body?.prompt || '');
+      const isComplexPrompt = Boolean(
+        preparedBody?.documentAttachment ||
+          rawPromptStr.length > 420 ||
+          /\b(explica\s+em\s+detalhe|calcula\s+passo\s+a\s+passo|analisa\s+profund|arquitetura\s+completa|c[oó]digo\s+completo|demonstra[cç][aã]o\s+matem[aá]tica|prova\s+formal)\b/i.test(
+            rawPromptStr
+          )
+      );
+
+      let streamContents = contents;
+      if (hasDirectAudio) {
+        const cleanB64 = String(body.audioBase64)
+          .replace(/^data:audio\/[^;]+;base64,/i, '')
+          .replace(/\s+/g, '');
+        const audioMime = String(body?.audioMimeType || 'audio/wav')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        const audioInstr =
+          '\n[ÁUDIO DIRETO DO UTILIZADOR]: Ouve o áudio anexado e responde logo em português (pt-PT). ' +
+          'Primeiro emite <JARVIS_TRANSCRIPT>transcrição exata do que foi dito</JARVIS_TRANSCRIPT>. ' +
+          'Se for silêncio, ruído ou não tiver sentido, emite <JARVIS_TRANSCRIPT></JARVIS_TRANSCRIPT><JARVIS_REPLY></JARVIS_REPLY> e mais nada. ' +
+          'Se for dirigido a ti, responde logo de forma curta, direta e natural com <JARVIS_SPEAK>...</JARVIS_SPEAK> e <JARVIS_REPLY>...</JARVIS_REPLY>.';
+        streamContents = [
+          ...(Array.isArray(contents) ? contents : []),
+          {
+            role: 'user',
+            parts: [
+              { inlineData: { mimeType: audioMime || 'audio/wav', data: cleanB64 } },
+              { text: audioInstr },
+            ],
+          },
+        ];
+      }
+
+      const chain = isComplexPrompt ? MODEL_PRIORITY_CHAIN : FAST_VOICE_MODEL_CHAIN;
+      const baseSystemText =
+        getSaraJarvisStreamPrompt(body?.userIdentity, body) || SARA_JARVIS_STREAM_PROTOCOL;
+      const fastBrevityHint = isComplexPrompt
+        ? ''
+        : '\n[VELOCIDADE E NATURALIDADE]: Responde de forma curta, direta e humana (1 a 2 frases curtas por padrão). Só alonga se pedirem explicação completa. Nunca uses frases padrão repetidas.';
+
       for (const model of chain) {
         let modelUnavailableGlobally = false;
 
         for (let kIdx = 0; kIdx < maxKeys; kIdx++) {
           const activeKey = apiKeys[kIdx];
           const abortCtrl = new AbortController();
-          const connectTimeoutId = setTimeout(() => abortCtrl.abort(), 9000);
+          const connectTimeoutId = setTimeout(() => abortCtrl.abort(), 8000);
 
           try {
             sendEvent({ type: 'status', model });
 
             const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
+            const useMinimal =
+              model.startsWith('gemini-3.5-flash-lite') ||
+              model.startsWith('gemini-3.1') ||
+              model.startsWith('gemini-helium');
             const generationConfig = model.startsWith('gemini-4')
               ? { thinkingConfig: { thinkingLevel: 'LOW' } }
-              : model.startsWith('gemini-3.1')
+              : useMinimal
               ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } }
-              : { temperature: 0.9 };
+              : { temperature: 0.85 };
 
-            const useGoogleSearch = shouldEnableGoogleSearchForPromptEdge(body?.prompt);
+            const useGoogleSearch = !hasDirectAudio && shouldEnableGoogleSearchForPromptEdge(body?.prompt);
             const resp = await fetch(url, {
               method: 'POST',
               signal: abortCtrl.signal,
@@ -91,8 +137,8 @@ export async function onRequestPost(context) {
                 'User-Agent': 'aistudio-build',
               },
               body: JSON.stringify({
-                system_instruction: { parts: [{ text: getSaraJarvisStreamPrompt(body?.userIdentity, body) || SARA_JARVIS_STREAM_PROTOCOL }] },
-                contents,
+                system_instruction: { parts: [{ text: `${baseSystemText}${fastBrevityHint}` }] },
+                contents: streamContents,
                 ...(useGoogleSearch ? { tools: [{ googleSearch: {} }] } : {}),
                 generationConfig,
               }),

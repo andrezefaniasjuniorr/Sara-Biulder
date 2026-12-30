@@ -1778,9 +1778,20 @@ function parseStreamingJarvisTags(buffer: string): {
   speakComplete: boolean;
   chatSummary: string;
   reply: string;
+  transcript: string;
   actions: JarvisActionPayload[];
   mood?: JarvisHeadMood;
 } {
+  const trOpen = buffer.indexOf('<JARVIS_TRANSCRIPT>');
+  const trClose = buffer.indexOf('</JARVIS_TRANSCRIPT>');
+  let transcript = '';
+  if (trOpen !== -1) {
+    transcript =
+      trClose !== -1
+        ? buffer.slice(trOpen + 19, trClose).trim()
+        : buffer.slice(trOpen + 19).trim();
+  }
+
   const speakOpen = buffer.indexOf('<JARVIS_SPEAK>');
   const speakClose = buffer.indexOf('</JARVIS_SPEAK>');
   let speak = '';
@@ -1830,10 +1841,117 @@ function parseStreamingJarvisTags(buffer: string): {
   const moodMatch = buffer.match(/<JARVIS_MOOD>\s*(idle|listening|thinking|speaking|happy|focus)\s*<\/JARVIS_MOOD>/i);
   const mood = moodMatch?.[1] as JarvisHeadMood | undefined;
 
-  return { speak, speakComplete, chatSummary, reply, actions, mood };
+  return { speak, speakComplete, chatSummary, reply, transcript, actions, mood };
+}
+
+export interface TurnLatencyEntry {
+  id: string;
+  timestamp: string;
+  source: 'voice' | 'text';
+  model: string;
+  promptToFirstWordMs: number | null;
+  firstWordToFirstSpeechMs: number | null;
+  promptToFirstSpeechMs: number | null;
+  imageBgMs: number | null;
+  imageStatus: 'none' | 'running' | 'ok' | 'erro';
+}
+
+const latencyEntries: TurnLatencyEntry[] = [];
+const latencyListeners = new Set<(entries: TurnLatencyEntry[]) => void>();
+
+function notifyLatencyListeners(): void {
+  const snapshot = latencyEntries.slice();
+  latencyListeners.forEach((cb) => {
+    try {
+      cb(snapshot);
+    } catch {
+      // ignore
+    }
+  });
+}
+
+export function getTurnLatencyLogs(): TurnLatencyEntry[] {
+  return latencyEntries.slice();
+}
+
+export function subscribeTurnLatencyLogs(
+  cb: (entries: TurnLatencyEntry[]) => void
+): () => void {
+  latencyListeners.add(cb);
+  cb(latencyEntries.slice());
+  return () => {
+    latencyListeners.delete(cb);
+  };
+}
+
+export function clearTurnLatencyLogs(): void {
+  latencyEntries.length = 0;
+  notifyLatencyListeners();
+}
+
+export function recordTurnLatency(
+  entry: Omit<TurnLatencyEntry, 'id' | 'timestamp'>
+): string {
+  const id = `lat_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+  const timestamp = new Date().toLocaleTimeString('pt-PT', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  latencyEntries.unshift({ ...entry, id, timestamp });
+  if (latencyEntries.length > 15) {
+    latencyEntries.length = 15;
+  }
+  notifyLatencyListeners();
+  return id;
+}
+
+export function updateLatestImageLatency(
+  id: string | null,
+  imageBgMs: number,
+  imageStatus: 'ok' | 'erro'
+): void {
+  if (id) {
+    const found = latencyEntries.find((e) => e.id === id);
+    if (found) {
+      found.imageBgMs = Math.round(imageBgMs);
+      found.imageStatus = imageStatus;
+      notifyLatencyListeners();
+      return;
+    }
+  }
+  const running = latencyEntries.find((e) => e.imageStatus === 'running');
+  if (running) {
+    running.imageBgMs = Math.round(imageBgMs);
+    running.imageStatus = imageStatus;
+    notifyLatencyListeners();
+  }
+}
+
+let lastWarmupAt = 0;
+export function warmupJarvisConnection(force = false): void {
+  if (typeof window === 'undefined' || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return;
+  }
+  const now = Date.now();
+  if (!force && now - lastWarmupAt < 25000) return;
+  lastWarmupAt = now;
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const apiKey = getSavedGeminiKey();
+  if (apiKey) headers['x-gemini-api-key'] = apiKey;
+  void fetch('/api/jarvis', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ action: 'warmup' }),
+    keepalive: true,
+  }).catch(() => {
+    // ignore silent warmup failure
+  });
 }
 
 export interface JarvisStreamCallbacks {
+  onTranscript?: (transcript: string) => void;
+  onFirstWord?: (ms: number, model: string) => void;
   onSpeakSentence?: (sentence: string) => void;
   onSpeakReady?: (speakText: string) => void;
   onReplyPartial?: (partialReply: string) => void;
@@ -1841,7 +1959,7 @@ export interface JarvisStreamCallbacks {
   onBusyRetry?: (message: string, attempt: number) => void;
 }
 
-const BUSY_RETRY_MESSAGE = 'Núcleo ocupado, a tentar de novo...';
+const BUSY_RETRY_MESSAGE = 'Núcleo ocupado. Tenta novamente.';
 
 function isBusyStatusOrText(status?: number, errText?: string, retryable?: boolean): boolean {
   if (retryable) return true;
@@ -1891,6 +2009,9 @@ async function runSingleJarvisAttempt(
       let replyRawCursor = 0;
       let sentenceCountEmitted = 0;
       let lastPartialReply = '';
+      let lastTranscript = '';
+      let firstWordSent = false;
+      const attemptStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       let enrichedActionsFromServer: JarvisActionPayload[] | null = null;
 
       while (true) {
@@ -1912,6 +2033,17 @@ async function runSingleJarvisAttempt(
             } else if (evt.type === 'chunk' && evt.text) {
               rawAccum += evt.text;
               const parsed = parseStreamingJarvisTags(rawAccum);
+
+              if (parsed.transcript && parsed.transcript !== lastTranscript) {
+                lastTranscript = parsed.transcript;
+                callbacks?.onTranscript?.(parsed.transcript);
+              }
+
+              if (!firstWordSent && (parsed.speak || parsed.reply)) {
+                firstWordSent = true;
+                const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - attemptStartMs;
+                callbacks?.onFirstWord?.(Math.round(elapsed), modelUsed || 'flash');
+              }
 
               // Regra de Ouro Parte 5: fala IMEDIATAMENTE frase a frase assim que terminar em . ! ?
               if (parsed.speak && callbacks?.onSpeakSentence) {
@@ -1935,7 +2067,7 @@ async function runSingleJarvisAttempt(
                 !parsed.speak &&
                 parsed.reply &&
                 !rawAccum.includes('<JARVIS_SPEAK>') &&
-                parsed.reply.length > 24 &&
+                parsed.reply.length > 18 &&
                 callbacks?.onSpeakSentence
               ) {
                 const { sentences, nextIndex } = extractReadySentences(
@@ -1966,9 +2098,10 @@ async function runSingleJarvisAttempt(
                   callbacks?.onSpeakReady?.(cleanSpeak);
                 }
               }
-              if (parsed.reply) {
+              const partialText = parsed.reply || parsed.speak;
+              if (partialText) {
                 const cleanPartial = sanitizeNonOwnerAiReply(
-                  sanitizeAssistantPlainText(parsed.reply),
+                  sanitizeAssistantPlainText(partialText),
                   isOwner
                 );
                 if (cleanPartial && cleanPartial !== lastPartialReply) {
@@ -1997,6 +2130,7 @@ async function runSingleJarvisAttempt(
       if (rawAccum.trim()) {
         const finalParsed = parseStreamingJarvisTags(rawAccum);
         const strippedFallback = rawAccum
+          .replace(/<JARVIS_TRANSCRIPT>[\s\S]*?<\/JARVIS_TRANSCRIPT>/gi, '')
           .replace(/<JARVIS_SPEAK>[\s\S]*?<\/JARVIS_SPEAK>/gi, '')
           .replace(/<JARVIS_CHAT>[\s\S]*?<\/JARVIS_CHAT>/gi, '')
           .replace(/<JARVIS_ACTIONS>[\s\S]*?<\/JARVIS_ACTIONS>/gi, '')
@@ -2119,40 +2253,79 @@ export async function askJarvisAssistantStream(
     userIdentity?: SaraUserIdentityPayload | null;
     recentUserUtterances?: string[];
     lastDomain?: string;
+    audioBase64?: string;
+    audioMimeType?: string;
+    isComplex?: boolean;
     signal?: AbortSignal;
   },
   callbacks?: JarvisStreamCallbacks
-): Promise<JarvisAssistantResponse & { aborted?: boolean }> {
+): Promise<JarvisAssistantResponse & { aborted?: boolean; transcript?: string }> {
   const isOwner = Boolean(params.userIdentity?.isOwner);
   const apiKey = getSavedGeminiKey();
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (apiKey) headers['x-gemini-api-key'] = apiKey;
 
-  const wantsWeatherContext = isWeatherOrLocationQuery(params.prompt);
+  const pText = params.prompt || '';
+  const hasDirectAudio = Boolean(params.audioBase64);
+  const wantsWeatherContext = !hasDirectAudio && isWeatherOrLocationQuery(pText);
+  const wantsAgendaContext = hasDirectAudio || /(agenda|compromisso|reuni[aã]o|evento|amanh[aã]|marcar|hor[aá]rio)/i.test(pText);
+  const wantsTasksContext = hasDirectAudio || /(tarefa|lista|pendente|fazer|afazer)/i.test(pText);
+  const wantsAlarmsContext = /(alarme|despertador|lembrete|acordar)/i.test(pText);
+  const wantsTelemetryContext = /(cpu|ram|bateria|rede|sistema|mem[oó]ria|telemetria|estado)/i.test(pText);
+  const wantsMediaContext = /(m[uú]sica|tocar|pausar|som|v[ií]deo|volume|faixa|playlist)/i.test(pText);
+  const wantsBuilderContext = /(projeto|app|site|c[oó]digo|ficheiro|est[uú]dio|build|html|react)/i.test(pText);
+  const wantsActiveDocContext =
+    Boolean(params.documentAttachment) ||
+    /(documento|pdf|ficheiro|anexo|resumir|texto|p[aá]gina)/i.test(pText);
+
+  const slimHistory = (params.history || []).slice(-6).map((h) => ({
+    id: h.id,
+    sender: h.sender,
+    text: String(h.text || '').slice(0, 260),
+    timestamp: h.timestamp,
+  }));
+
   const speechStyle = getSavedSpeechStyle();
   const userArea = getSavedUserAreaProfile(params.userIdentity?.userId).area;
-  const includeLightHumor = nextReplyShouldIncludeLightHumor(params.prompt);
+  const includeLightHumor = nextReplyShouldIncludeLightHumor(pText);
   const requestBody = JSON.stringify({
     prompt: params.prompt,
-    history: params.history.slice(-10),
-    memory: params.memory,
-    agenda: params.agenda,
-    tasks: params.tasks,
-    alarms: params.alarms,
+    audioBase64: params.audioBase64 || undefined,
+    audioMimeType: params.audioMimeType || undefined,
+    isComplex: Boolean(params.isComplex || params.documentAttachment),
+    history: slimHistory,
+    memory: {
+      lastDomain: params.memory?.lastDomain,
+      lastTopic: params.memory?.lastTopic,
+      lastVisitDate: params.memory?.lastVisitDate,
+      lastActiveProjectName: params.memory?.lastActiveProjectName,
+    },
+    agenda: wantsAgendaContext ? params.agenda.slice(0, 8) : [],
+    tasks: wantsTasksContext ? params.tasks.slice(0, 10) : [],
+    alarms: wantsAlarmsContext ? params.alarms.slice(0, 8) : [],
     weather: wantsWeatherContext ? params.weather || null : null,
-    telemetry: params.telemetry || null,
-    mediaState: params.mediaState || null,
-    builderContext: params.builderContext || null,
+    telemetry: wantsTelemetryContext ? params.telemetry || null : null,
+    mediaState: wantsMediaContext ? params.mediaState || null : null,
+    builderContext: wantsBuilderContext && params.builderContext
+      ? {
+          activeProjectName: params.builderContext.activeProjectName,
+          activeProjectFiles: (params.builderContext.activeProjectFiles || []).slice(0, 20),
+          isBuilding: params.builderContext.isBuilding,
+          phase: params.builderContext.phase,
+          progressPct: params.builderContext.progressPct,
+          currentStepLabel: params.builderContext.currentStepLabel,
+        }
+      : null,
     userIdentity: params.userIdentity || null,
     speechStyle,
     userArea,
     humorHint: includeLightHumor ? pickNonRepeatingJoke() : null,
-    userEmotion: isUserSadOrTired(params.prompt)
+    userEmotion: isUserSadOrTired(pText)
       ? 'sad_or_tired'
-      : isUserJoking(params.prompt)
+      : isUserJoking(pText)
       ? 'joking'
       : 'neutral',
-    recentUserUtterances: params.recentUserUtterances?.slice(-5) || [],
+    recentUserUtterances: params.recentUserUtterances?.slice(-3) || [],
     lastDomain: params.lastDomain || params.memory?.lastDomain || 'general',
     documentAttachment: params.documentAttachment
       ? {
@@ -2162,7 +2335,7 @@ export async function askJarvisAssistantStream(
           base64Data: params.documentAttachment.base64Data,
         }
       : null,
-    activeDocument: params.activeDocument
+    activeDocument: wantsActiveDocContext && params.activeDocument
       ? {
           name: params.activeDocument.name,
           summary: params.activeDocument.summary,
@@ -2172,59 +2345,59 @@ export async function askJarvisAssistantStream(
     nowIso: new Date().toISOString(),
   });
 
-  let lastWasBusy = false;
-  let lastErrorMessage = '';
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (params.signal?.aborted) {
-      return {
-        reply: '',
-        chatSummary: '',
-        voiceSummary: '',
-        mood: 'idle',
-        actions: [],
-        aborted: true,
-      };
-    }
-    const attemptResult = await runSingleJarvisAttempt(
-      requestBody,
-      headers,
-      params.prompt,
-      callbacks,
-      isOwner,
-      params.signal
-    );
-    if (attemptResult.ok) {
-      return attemptResult.response;
-    }
-    if (attemptResult.aborted || params.signal?.aborted) {
-      return {
-        reply: '',
-        chatSummary: '',
-        voiceSummary: '',
-        mood: 'idle',
-        actions: [],
-        aborted: true,
-      };
-    }
+  if (params.signal?.aborted) {
+    return {
+      reply: '',
+      chatSummary: '',
+      voiceSummary: '',
+      mood: 'idle',
+      actions: [],
+      aborted: true,
+    };
+  }
 
-    lastWasBusy = attemptResult.busy;
-    if (attemptResult.errorMessage) {
-      lastErrorMessage = attemptResult.errorMessage;
-    }
-    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
-    if (!attemptResult.busy || attempt >= 2 || isOffline) {
-      break;
-    }
+  let capturedTranscript = '';
+  const wrappedCallbacks: JarvisStreamCallbacks = {
+    ...callbacks,
+    onTranscript: (tr) => {
+      capturedTranscript = tr;
+      callbacks?.onTranscript?.(tr);
+    },
+  };
 
-    callbacks?.onBusyRetry?.(BUSY_RETRY_MESSAGE, attempt + 1);
-    await new Promise((resolve) => setTimeout(resolve, 3000));
+  // Chamada única rápida (sem loop oculto de retries nem atrasos de 3s)
+  const attemptResult = await runSingleJarvisAttempt(
+    requestBody,
+    headers,
+    params.prompt,
+    wrappedCallbacks,
+    isOwner,
+    params.signal
+  );
+
+  if (attemptResult.ok) {
+    return {
+      ...attemptResult.response,
+      transcript: capturedTranscript || undefined,
+    };
+  }
+
+  if (attemptResult.aborted || params.signal?.aborted) {
+    return {
+      reply: '',
+      chatSummary: '',
+      voiceSummary: '',
+      mood: 'idle',
+      actions: [],
+      aborted: true,
+    };
   }
 
   const finalUnavailable =
-    lastErrorMessage ||
-    (lastWasBusy
+    attemptResult.errorMessage ||
+    (attemptResult.busy
       ? BUSY_RETRY_MESSAGE
-      : 'Núcleo offline. A tentar reconectar...');
+      : 'Núcleo indisponível neste momento.');
   callbacks?.onSpeakReady?.(finalUnavailable);
   return {
     reply: finalUnavailable,
@@ -2232,6 +2405,7 @@ export async function askJarvisAssistantStream(
     voiceSummary: finalUnavailable,
     mood: 'idle',
     actions: [],
+    transcript: capturedTranscript || undefined,
   };
 }
 

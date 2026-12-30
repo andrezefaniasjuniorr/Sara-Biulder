@@ -13,11 +13,11 @@ export const MODEL_PRIORITY_CHAIN = [
 
 // Cadeia ultra-rápida para resposta falada inicial (kickoff) e diálogo de voz com latência mínima
 export const FAST_VOICE_MODEL_CHAIN = [
+  'gemini-3.5-flash-lite',
+  'gemini-helium',
   'gemini-3.1-flash-lite',
-  'gemini-flash-lite-latest',
-  'gemini-4-hydrogen',
   'gemini-2.5-flash-lite',
-  'gemini-flash-latest',
+  'gemini-flash-lite-latest',
   'gemini-2.5-flash',
 ];
 

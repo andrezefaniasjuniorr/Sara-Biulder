@@ -80,15 +80,18 @@ import type {
 import {
   askJarvisAssistantStream,
   buildQuickElectricalCalcStageAction,
+  clearTurnLatencyLogs,
   DEFAULT_JARVIS_MEMORY,
   fetchLiveHudFeed,
   fetchLiveWeather,
+  getTurnLatencyLogs,
   isFullBuilderAppRequest,
   loadJarvisAlarms,
   loadJarvisLocalBundle,
   playJarvisAlarmSound,
   readDocumentFile,
   readSyncSystemTelemetry,
+  recordTurnLatency,
   sanitizeAssistantPlainText,
   saveJarvisAgenda,
   saveJarvisAlarms,
@@ -98,6 +101,10 @@ import {
   saveJarvisPlaylist,
   saveJarvisTasks,
   searchYouTubeTrack,
+  subscribeTurnLatencyLogs,
+  updateLatestImageLatency,
+  warmupJarvisConnection,
+  type TurnLatencyEntry,
 } from '../../services/jarvisService';
 import {
   buscarJarvisStateFirebase,
@@ -155,6 +162,11 @@ import {
   type VoiceCommandAction,
   type VoiceReadingStatus,
 } from '../../utils/voiceService';
+import {
+  extractWakeWordAndRemainder,
+  isNaturalStopPhrase,
+  type DirectAudioUtterancePayload,
+} from '../../utils/mobileConversationMode';
 import { useSmartPerfProfile } from '../../utils/devicePerf';
 import {
   buildLocalTrackFromFile,
@@ -392,6 +404,9 @@ interface JarvisWorkspaceProps {
   onResumeStudio?: () => Promise<void> | void;
   externalPauseAbortRef?: React.MutableRefObject<(() => void) | null>;
   externalResumeGenRef?: React.MutableRefObject<(() => Promise<void>) | null>;
+  externalDirectAudioRef?: React.MutableRefObject<
+    ((payload: DirectAudioUtterancePayload) => Promise<boolean>) | null
+  >;
 }
 
 const IRON_MAN_PROCESS_LINES = [
@@ -888,6 +903,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   onResumeStudio,
   externalPauseAbortRef,
   externalResumeGenRef,
+  externalDirectAudioRef,
 }) => {
   const smartPerf = useSmartPerfProfile();
   const effectivePaused = Boolean(isStudioPaused);
@@ -907,13 +923,20 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   );
   const [ttsStatus, setTtsStatus] = useState<TtsStatusSnapshot>(() => getTtsStatusSnapshot());
   const [ttsLogs, setTtsLogs] = useState<TtsDiagnosticEntry[]>(() => getTtsDiagnosticLogs());
+  const [latencyLogs, setLatencyLogs] = useState<TurnLatencyEntry[]>(() => getTurnLatencyLogs());
   useEffect(() => {
     const refreshTts = () => {
       setTtsStatus(getTtsStatusSnapshot());
       setTtsLogs(getTtsDiagnosticLogs());
     };
     refreshTts();
-    return subscribeTtsDiagnostics(refreshTts);
+    const unsubTts = subscribeTtsDiagnostics(refreshTts);
+    const unsubLatency = subscribeTurnLatencyLogs(setLatencyLogs);
+    warmupJarvisConnection(true);
+    return () => {
+      unsubTts();
+      unsubLatency();
+    };
   }, []);
   const [musicElapsedSec, setMusicElapsedSec] = useState(0);
   const [isPanelOpen, setIsPanelOpen] = useState(false);
@@ -1015,6 +1038,13 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
 
   const [minuteNow, setMinuteNow] = useState<Date>(() => new Date());
   const activeJarvisAbortRef = useRef<AbortController | null>(null);
+  const activeSpeechSessionRef = useRef<ReturnType<typeof createStreamingSpeechSession> | null>(null);
+  const conversationActiveUntilRef = useRef<number>(0);
+  const pendingParallelImageRef = useRef<{
+    prompt: string;
+    style: SaraImageStyle;
+    qualityTop?: boolean;
+  } | null>(null);
   const pausedJarvisPromptRef = useRef<{ prompt: string; source: 'voice' | 'text' } | null>(null);
 
   const [weather, setWeather] = useState<JarvisWeatherInfo>({
@@ -1170,6 +1200,9 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         previousSeed?: number;
         qualityTop?: boolean;
         spokenConfirmText?: string;
+        skipParallelSpeech?: boolean;
+        skipFinishSpeak?: boolean;
+        latencyRecordIdRef?: { current: string | null };
       }
     ) => {
       const nowTime = getMaputoNowParts().timeHHmm;
@@ -1240,20 +1273,29 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         setConversation((prev) => [...prev.slice(-26), ...entriesToAppend]);
       }
 
-      const parallelSpeech = buildParallelImageExplanationSpeech(imgPrompt, chosenStyle);
-      speakAsSara(parallelSpeech, voiceEnabled, {
-        level: 'full',
-        forceSpeak: true,
-        isQuestionReply: true,
-      });
+      if (!options?.skipParallelSpeech) {
+        const parallelSpeech = buildParallelImageExplanationSpeech(imgPrompt, chosenStyle);
+        speakAsSara(parallelSpeech, voiceEnabled, {
+          level: 'full',
+          forceSpeak: true,
+          isQuestionReply: true,
+        });
+      }
 
-      setMood('thinking');
+      const imgBgStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const res = await generateSaraImage(imgPrompt, {
         style: chosenStyle,
         seed: nextSeed,
         previousSeed: options?.previousSeed,
         qualityMode: isTop ? 'top' : 'auto',
       });
+      const imgBgElapsed =
+        (typeof performance !== 'undefined' ? performance.now() : Date.now()) - imgBgStartMs;
+      updateLatestImageLatency(
+        options?.latencyRecordIdRef?.current ?? null,
+        imgBgElapsed,
+        res.ok ? 'ok' : 'erro'
+      );
 
       if (res.ok) {
         const displayUrl = normalizeImageDisplaySrc(res.dataUrl) || res.dataUrl;
@@ -1294,11 +1336,13 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               : entry
           )
         );
-        speakAsSara(options?.spokenConfirmText || 'Já está aqui, olha.', voiceEnabled, {
-          level: 'short',
-          forceSpeak: true,
-          queueIfSpeaking: true,
-        });
+        if (!options?.skipFinishSpeak) {
+          speakAsSara(options?.spokenConfirmText || 'Pronto, ficou pronta.', voiceEnabled, {
+            level: 'short',
+            forceSpeak: true,
+            queueIfSpeaking: true,
+          });
+        }
       } else {
         setMood('idle');
         setStageContent({
@@ -1328,10 +1372,12 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               : entry
           )
         );
-        speakAsSara(res.error, voiceEnabled, {
-          level: 'short',
-          forceSpeak: true,
-        });
+        if (!options?.skipFinishSpeak) {
+          speakAsSara(res.error, voiceEnabled, {
+            level: 'short',
+            forceSpeak: true,
+          });
+        }
       }
     },
     [onUserActivity, voiceEnabled]
@@ -3589,6 +3635,78 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       if (!rawClean && !docToSend) return;
       touchInteractiveActivity('jarvis_prompt');
 
+      // Interrupção natural a falar ("Sara para", "silêncio", "calma", "chega", "já entendi", etc.)
+      if (source === 'voice' && isNaturalStopPhrase(rawClean) && !docToSend) {
+        if (activeJarvisAbortRef.current) {
+          try {
+            activeJarvisAbortRef.current.abort();
+          } catch {
+            // ignore
+          }
+          activeJarvisAbortRef.current = null;
+        }
+        activeSpeechSessionRef.current?.abort();
+        activeSpeechSessionRef.current = null;
+        pauseSaraSpeech();
+        setIsThinking(false);
+        setStreamingReply(null);
+        setMood('idle');
+        conversationActiveUntilRef.current = Date.now() + 25000;
+        // Às vezes fica simplesmente em silêncio à espera (mais humano); outras vezes dá uma reação curta espontânea
+        if (Math.random() < 0.55) {
+          return;
+        }
+        const reactAbort = new AbortController();
+        activeJarvisAbortRef.current = reactAbort;
+        const reactSession =
+          voiceEnabled && !isSaraCallMode()
+            ? createStreamingSpeechSession(voiceEnabled, {
+                isQuestionReply: true,
+                enableThinkingFiller: false,
+              })
+            : null;
+        activeSpeechSessionRef.current = reactSession;
+        void askJarvisAssistantStream(
+          {
+            prompt: `O utilizador interrompeu-te dizendo "${rawClean}". Responde com UMA reação humana curtíssima e espontânea (2 a 4 palavras no máximo), sem repetir frases feitas.`,
+            history: aiHistoryRef.current.slice(-2),
+            memory,
+            agenda: [],
+            tasks: [],
+            alarms: [],
+            userIdentity,
+            signal: reactAbort.signal,
+          },
+          {
+            onSpeakSentence: (s) => {
+              if (!reactAbort.signal.aborted && !isSaraCallMode()) reactSession?.pushSentence(s);
+            },
+            onSpeakReady: (s) => {
+              if (!reactAbort.signal.aborted && !isSaraCallMode()) reactSession?.finish(s);
+            },
+          }
+        ).finally(() => {
+          if (activeJarvisAbortRef.current === reactAbort) activeJarvisAbortRef.current = null;
+        });
+        return;
+      }
+
+      // Gate "SARA" para voz: fora da janela ativa (~25s), ignora ruído/conversa paralela sem chamar o nome dela
+      let wakeStrippedRaw = rawClean;
+      if (source === 'voice' && !docToSend && !isCallMode && !isSaraSilenced) {
+        const wakeInfo = extractWakeWordAndRemainder(rawClean);
+        const withinActiveWindow = Date.now() < conversationActiveUntilRef.current;
+        if (!wakeInfo.matched && !withinActiveWindow) {
+          return;
+        }
+        conversationActiveUntilRef.current = Date.now() + 25000;
+        if (wakeInfo.matched && wakeInfo.remainder) {
+          wakeStrippedRaw = wakeInfo.remainder;
+        }
+      } else {
+        conversationActiveUntilRef.current = Date.now() + 25000;
+      }
+
       // Em Modo Silêncio ou Modo Chamada, comandos de voz não liberam conversa nem disparam IA
       if (source === 'voice' && (isCallMode || isSaraSilenced)) {
         const wakeOrSilence = parseVoiceCommand(rawClean, {
@@ -3611,8 +3729,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       }
 
       // PROTEÇÃO TOTAL (Lealdade, Admin Invisível, Segredo & Privacidade) para não-donos antes de qualquer comando ou IA
-      if (rawClean) {
-        const guard = evaluateNonOwnerGuard(rawClean, session);
+      if (wakeStrippedRaw) {
+        const guard = evaluateNonOwnerGuard(wakeStrippedRaw, session);
         if (guard.intercepted && guard.reply) {
           const guardTime = new Date().toLocaleTimeString('pt-PT', {
             hour: '2-digit',
@@ -3736,12 +3854,12 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         const imgReq = extractImageGenRequest(clean);
         if (imgReq) {
           if (source === 'text') setInputText('');
-          await runJarvisImageGeneration(imgReq.prompt, {
-            userDisplayText: source === 'text' ? clean : undefined,
+          // PROIBIDO esperar pela imagem: lança em paralelo em 2.º plano e segue já para resposta em streaming!
+          pendingParallelImageRef.current = {
+            prompt: imgReq.prompt,
             style: imgReq.style || 'realistic',
             qualityTop: imgReq.qualityTop,
-          });
-          return;
+          };
         }
       }
 
@@ -4076,9 +4194,28 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         setPendingDoc(null);
       }
 
+      const turnStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      let firstWordMs: number | null = null;
+      let firstSpeechMs: number | null = null;
+      let turnModelUsed = 'flash';
+      const parallelImgReq = pendingParallelImageRef.current;
+      pendingParallelImageRef.current = null;
+      const parallelLatencyRef: { current: string | null } = { current: null };
+
+      if (parallelImgReq) {
+        // Lança geração da imagem IMEDIATAMENTE em segundo plano, sem await, nunca bloqueia a voz nem o texto!
+        void runJarvisImageGeneration(parallelImgReq.prompt, {
+          style: parallelImgReq.style,
+          qualityTop: parallelImgReq.qualityTop,
+          skipParallelSpeech: true,
+          skipFinishSpeak: true,
+          latencyRecordIdRef: parallelLatencyRef,
+        });
+      }
+
       setIsThinking(true);
       setStreamingReply(null);
-      setMood('thinking');
+      setMood('listening');
 
       let spokenDuringStream = false;
       let streamedSentences = 0;
@@ -4086,18 +4223,17 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         voiceEnabled && !isSaraCallMode()
           ? createStreamingSpeechSession(voiceEnabled, {
               isQuestionReply: true,
-              enableThinkingFiller: true,
+              enableThinkingFiller: false,
             })
           : null;
+      activeSpeechSessionRef.current = speechSession;
 
-      let effectiveWeather = weather;
+      const effectiveWeather = weather;
       if (isWeatherOrLocationQuery(userLabel) && !weather.loadedFromApi && navigator.onLine) {
-        try {
-          effectiveWeather = await fetchLiveWeather(false);
-          setWeather(effectiveWeather);
-        } catch {
-          // ignore
-        }
+        // Nunca bloquear a primeira resposta à espera do clima — atualiza em paralelo!
+        void fetchLiveWeather(false)
+          .then((freshW) => setWeather(freshW))
+          .catch(() => {});
       }
 
       if (activeJarvisAbortRef.current) {
@@ -4111,10 +4247,20 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       activeJarvisAbortRef.current = jarvisAbortController;
       pausedJarvisPromptRef.current = { prompt: userLabel, source };
 
+      const recordFirstSpeech = () => {
+        if (firstSpeechMs === null) {
+          firstSpeechMs = Math.round(
+            (typeof performance !== 'undefined' ? performance.now() : Date.now()) - turnStartMs
+          );
+        }
+      };
+
       const res = await askJarvisAssistantStream(
         {
-          prompt: userLabel,
-          history: aiHistoryRef.current.slice(-10),
+          prompt: parallelImgReq
+            ? `${userLabel}\n[A imagem já está a ser gerada em segundo plano. Responde de forma curta e natural agora sem esperar pela imagem e sem dizer que está a processar.]`
+            : userLabel,
+          history: aiHistoryRef.current.slice(-6),
           memory,
           agenda,
           tasks,
@@ -4140,17 +4286,28 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           signal: jarvisAbortController.signal,
         },
         {
+          onModelStatus: (m) => {
+            if (m) turnModelUsed = m;
+          },
+          onFirstWord: (ms, m) => {
+            if (firstWordMs === null) firstWordMs = ms;
+            if (m) turnModelUsed = m;
+          },
           onSpeakSentence: (sentence) => {
             if (!sentence || isSaraCallMode() || jarvisAbortController.signal.aborted) return;
+            recordFirstSpeech();
             streamedSentences += 1;
             spokenDuringStream = true;
+            setMood('speaking');
             speechSession?.pushSentence(sentence);
           },
           onSpeakReady: (speakText) => {
             if (!speakText || spokenDuringStream || isSaraCallMode() || jarvisAbortController.signal.aborted) {
               return;
             }
+            recordFirstSpeech();
             spokenDuringStream = true;
+            setMood('speaking');
             if (speechSession) {
               speechSession.finish(speakText);
             } else {
@@ -4162,16 +4319,29 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             }
           },
           onReplyPartial: (partialReply) => {
-            if (wantsFullTextInChat && !isSaraCallMode() && !jarvisAbortController.signal.aborted) {
+            // STREAMING LIVE PARA TODAS AS PERGUNTAS (escrita e voz), sem esperar resposta completa!
+            if (!isSaraCallMode() && !jarvisAbortController.signal.aborted) {
               setStreamingReply(sanitizeAssistantPlainText(partialReply));
             }
           },
           onBusyRetry: (busyMsg) => {
-            setStreamingReply(busyMsg);
             onNotify(busyMsg);
           },
         }
       );
+
+      parallelLatencyRef.current = recordTurnLatency({
+        source,
+        model: res.modelUsed || turnModelUsed,
+        promptToFirstWordMs: firstWordMs,
+        firstWordToFirstSpeechMs:
+          firstWordMs !== null && firstSpeechMs !== null
+            ? Math.max(0, firstSpeechMs - firstWordMs)
+            : null,
+        promptToFirstSpeechMs: firstSpeechMs,
+        imageBgMs: null,
+        imageStatus: parallelImgReq ? 'running' : 'none',
+      });
 
       if (activeJarvisAbortRef.current === jarvisAbortController) {
         activeJarvisAbortRef.current = null;
@@ -4501,6 +4671,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         }
         activeJarvisAbortRef.current = null;
       }
+      activeSpeechSessionRef.current?.abort();
+      activeSpeechSessionRef.current = null;
       pauseSaraSpeech();
       setIsThinking(false);
       setStreamingReply(null);
@@ -4510,6 +4682,219 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       externalPauseAbortRef.current = null;
     };
   }, [externalPauseAbortRef]);
+
+  useEffect(() => {
+    if (!externalDirectAudioRef) return;
+    externalDirectAudioRef.current = async (payload: DirectAudioUtterancePayload): Promise<boolean> => {
+      if (isCallMode || isSaraSilenced) return true;
+      const turnStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      let firstWordMs: number | null = null;
+      let firstSpeechMs: number | null = null;
+      let turnModelUsed = 'stream-direct-audio';
+      let spokenDuringStream = false;
+      let transcriptCommitted = false;
+      let wakeRejected = false;
+      let userMsgId = '';
+
+      if (activeJarvisAbortRef.current) {
+        try {
+          activeJarvisAbortRef.current.abort();
+        } catch {
+          // ignore
+        }
+      }
+      activeSpeechSessionRef.current?.abort();
+      const abortCtrl = new AbortController();
+      activeJarvisAbortRef.current = abortCtrl;
+
+      const speechSession =
+        voiceEnabled && !isSaraCallMode()
+          ? createStreamingSpeechSession(voiceEnabled, {
+              isQuestionReply: true,
+              enableThinkingFiller: false,
+            })
+          : null;
+      activeSpeechSessionRef.current = speechSession;
+      setStreamingReply(null);
+
+      const recordFirstSpeech = () => {
+        if (firstSpeechMs === null) {
+          firstSpeechMs = Math.round(
+            (typeof performance !== 'undefined' ? performance.now() : Date.now()) - turnStartMs
+          );
+        }
+      };
+
+      const checkTranscriptGate = (trText: string) => {
+        const cleanTr = trText.trim();
+        if (!cleanTr) return;
+        if (isNaturalStopPhrase(cleanTr)) {
+          wakeRejected = true;
+          abortCtrl.abort();
+          speechSession?.abort();
+          pauseSaraSpeech();
+          setStreamingReply(null);
+          setMood('idle');
+          conversationActiveUntilRef.current = Date.now() + 25000;
+          return;
+        }
+        const wakeInfo = extractWakeWordAndRemainder(cleanTr);
+        const withinActiveWindow = Date.now() < conversationActiveUntilRef.current;
+        if (!wakeInfo.matched && !withinActiveWindow) {
+          wakeRejected = true;
+          abortCtrl.abort();
+          speechSession?.abort();
+          setStreamingReply(null);
+          setMood('idle');
+          return;
+        }
+        conversationActiveUntilRef.current = Date.now() + 25000;
+        if (!transcriptCommitted) {
+          transcriptCommitted = true;
+          const nowT = new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' });
+          userMsgId = `usr_v_${Date.now()}`;
+          const entry: JarvisConversationEntry = {
+            id: userMsgId,
+            sender: 'user',
+            text: cleanTr,
+            timestamp: nowT,
+          };
+          aiHistoryRef.current = [...aiHistoryRef.current.slice(-18), entry];
+          setConversation((prev) => [...prev, entry]);
+        } else if (userMsgId) {
+          setConversation((prev) =>
+            prev.map((e) => (e.id === userMsgId ? { ...e, text: cleanTr } : e))
+          );
+        }
+      };
+
+      const res = await askJarvisAssistantStream(
+        {
+          prompt: '',
+          audioBase64: payload.audioBase64,
+          audioMimeType: payload.mimeType,
+          history: aiHistoryRef.current.slice(-6),
+          memory,
+          agenda,
+          tasks,
+          alarms,
+          weather: null,
+          telemetry: null,
+          mediaState: null,
+          userIdentity,
+          recentUserUtterances: recentUserUtterancesRef.current,
+          lastDomain: lastDomainRef.current,
+          signal: abortCtrl.signal,
+        },
+        {
+          onTranscript: (tr) => {
+            if (!abortCtrl.signal.aborted) checkTranscriptGate(tr);
+          },
+          onModelStatus: (m) => {
+            if (m) turnModelUsed = m;
+          },
+          onFirstWord: (ms, m) => {
+            if (firstWordMs === null) firstWordMs = ms;
+            if (m) turnModelUsed = m;
+          },
+          onSpeakSentence: (sentence) => {
+            if (wakeRejected || !sentence || isSaraCallMode() || abortCtrl.signal.aborted) return;
+            recordFirstSpeech();
+            spokenDuringStream = true;
+            setMood('speaking');
+            speechSession?.pushSentence(sentence);
+          },
+          onSpeakReady: (speakText) => {
+            if (
+              wakeRejected ||
+              !speakText ||
+              spokenDuringStream ||
+              isSaraCallMode() ||
+              abortCtrl.signal.aborted
+            ) {
+              return;
+            }
+            recordFirstSpeech();
+            spokenDuringStream = true;
+            setMood('speaking');
+            if (speechSession) {
+              speechSession.finish(speakText);
+            } else {
+              speakAsSara(speakText, voiceEnabled, {
+                level: 'full',
+                isQuestionReply: true,
+                forceSpeak: true,
+              });
+            }
+          },
+          onReplyPartial: (partialReply) => {
+            if (!wakeRejected && !isSaraCallMode() && !abortCtrl.signal.aborted) {
+              setStreamingReply(sanitizeAssistantPlainText(partialReply));
+            }
+          },
+        }
+      );
+
+      if (activeJarvisAbortRef.current === abortCtrl) {
+        activeJarvisAbortRef.current = null;
+      }
+      setStreamingReply(null);
+
+      if (wakeRejected || res.aborted || abortCtrl.signal.aborted) {
+        setMood('idle');
+        return true;
+      }
+
+      if (res.transcript && !transcriptCommitted) {
+        checkTranscriptGate(res.transcript);
+        if (wakeRejected) {
+          setMood('idle');
+          return true;
+        }
+      }
+
+      recordTurnLatency({
+        source: 'voice',
+        model: res.modelUsed || turnModelUsed,
+        promptToFirstWordMs: firstWordMs,
+        firstWordToFirstSpeechMs:
+          firstWordMs !== null && firstSpeechMs !== null
+            ? Math.max(0, firstSpeechMs - firstWordMs)
+            : null,
+        promptToFirstSpeechMs: firstSpeechMs,
+        imageBgMs: null,
+        imageStatus: 'none',
+      });
+
+      const cleanFinalReply = sanitizeAssistantPlainText(res.reply) || '';
+      if (cleanFinalReply) {
+        const saraTime = new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' });
+        const saraEntry: JarvisConversationEntry = {
+          id: `sara_v_${Date.now()}`,
+          sender: 'sara',
+          text: cleanFinalReply,
+          timestamp: saraTime,
+        };
+        aiHistoryRef.current = [...aiHistoryRef.current.slice(-18), saraEntry];
+        setConversation((prev) => [...prev, saraEntry]);
+      }
+      setMood(res.mood && res.mood !== 'speaking' ? res.mood : 'idle');
+      return true;
+    };
+    return () => {
+      externalDirectAudioRef.current = null;
+    };
+  }, [
+    externalDirectAudioRef,
+    isCallMode,
+    isSaraSilenced,
+    voiceEnabled,
+    memory,
+    agenda,
+    tasks,
+    alarms,
+    userIdentity,
+  ]);
 
   useEffect(() => {
     if (!externalResumeGenRef) return;
@@ -4560,7 +4945,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           voiceEnabled && !isSaraCallMode()
             ? createStreamingSpeechSession(voiceEnabled, {
                 isQuestionReply: true,
-                enableThinkingFiller: true,
+                enableThinkingFiller: false,
               })
             : null;
         onUserActivity?.('docs');
@@ -4903,11 +5288,6 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                       </button>
                     </div>
 
-                    {micErrorMsg && (
-                      <div className="p-2.5 rounded-xl bg-rose-950/80 border border-rose-400/60 text-xs font-mono text-rose-100 break-words">
-                        {micErrorMsg}
-                      </div>
-                    )}
                   </div>
 
                   <div className="space-y-1.5">
@@ -6516,7 +6896,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                       </div>
                     )}
 
-                    {isThinking && (
+                    {false && isThinking && (
                       <div
                         className={`p-2.5 rounded-2xl bg-[#040B1A]/78 ${
                           smartPerf.allowBlur ? 'backdrop-blur-md' : ''
@@ -6678,8 +7058,6 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                           ? 'MODO CHAMADA'
                           : isSaraSilenced
                           ? 'SILENCIADA'
-                          : conversationPhase === 'transcribing' || conversationPhase === 'thinking' || isThinking
-                          ? 'A PENSAR'
                           : conversationPhase === 'speaking' || isSaraSpeaking
                           ? 'A FALAR'
                           : conversationPhase === 'listening' || isListening
@@ -7034,30 +7412,9 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                 <span>Microfone requer HTTPS no celular. Abre com https:// (podes continuar por texto).</span>
               </div>
             )}
-            {micErrorMsg && (
-              <div className="mb-1.5 px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-400/40 text-[10px] text-rose-200 flex items-center justify-between gap-2">
-                <span className="min-w-0 leading-snug break-words">{micErrorMsg}</span>
-                {onDismissMicError && (
-                  <button
-                    type="button"
-                    onClick={onDismissMicError}
-                    className="shrink-0 text-rose-300 hover:text-white font-bold px-1 cursor-pointer"
-                    aria-label="Fechar aviso do microfone"
-                  >
-                    ✕
-                  </button>
-                )}
-              </div>
-            )}
             {isListening && interimVoiceText && (
               <div className="mb-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-[10px] text-emerald-200 truncate">
                 A ouvir: {interimVoiceText}
-              </div>
-            )}
-            {conversationPhase === 'transcribing' && (
-              <div className="mb-1.5 px-2.5 py-1 rounded-lg bg-cyan-500/15 border border-cyan-400/40 text-[10px] text-cyan-200 flex items-center gap-1.5">
-                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-                <span>A transcrever e preparar resposta...</span>
               </div>
             )}
             <form
@@ -7077,29 +7434,21 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                 className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 border transition cursor-pointer ${
                   conversationPhase === 'listening' || isListening
                     ? 'bg-emerald-500/25 border-emerald-400 text-emerald-300 shadow-[0_0_22px_rgba(16,185,129,0.45)] animate-pulse'
-                    : conversationPhase === 'transcribing' || conversationPhase === 'thinking'
-                    ? 'bg-rose-500/25 border-rose-400 text-rose-200 shadow-[0_0_18px_rgba(244,63,94,0.4)]'
                     : conversationPhase === 'speaking'
                     ? 'bg-cyan-500/25 border-cyan-300 text-cyan-100 shadow-[0_0_18px_rgba(0,229,255,0.45)]'
                     : 'bg-gradient-to-br from-cyan-500/25 to-[#FF2A4B]/20 border-[#00E5FF]/60 text-cyan-200 hover:shadow-[0_0_18px_rgba(0,229,255,0.35)]'
                 }`}
                 title={
-                  conversationPhase === 'listening' || isListening
-                    ? 'A ouvir — toca para desligar Modo Conversa'
-                    : conversationPhase === 'transcribing' || conversationPhase === 'thinking'
-                    ? 'A pensar — toca para desligar Modo Conversa'
-                    : conversationPhase === 'speaking'
+                  conversationPhase === 'speaking'
                     ? 'A falar — toca para interromper / desligar'
+                    : conversationPhase === 'listening' || isListening
+                    ? 'A ouvir — toca para desligar Modo Conversa'
                     : 'Desligado — toca para ligar Modo Conversa'
                 }
                 aria-label={
                   conversationPhase && conversationPhase !== 'off'
                     ? `Modo Conversa: ${
-                        conversationPhase === 'listening'
-                          ? 'A ouvir'
-                          : conversationPhase === 'speaking'
-                          ? 'A falar'
-                          : 'A pensar'
+                        conversationPhase === 'speaking' ? 'A falar' : 'A ouvir'
                       }. Toca para desligar.`
                     : 'Modo Conversa desligado. Toca para ligar.'
                 }
@@ -7142,7 +7491,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
 
               <button
                 type="submit"
-                disabled={isThinking || (!inputText.trim() && !pendingDoc)}
+                disabled={!inputText.trim() && !pendingDoc}
                 className="px-4 h-10 rounded-xl bg-gradient-to-r from-[#00E5FF] to-[#FF2A4B] text-[#020612] font-extrabold text-xs flex items-center gap-1.5 disabled:opacity-45 cursor-pointer shrink-0 shadow-[0_0_16px_rgba(0,229,255,0.3)]"
               >
                 <Send className="w-3.5 h-3.5" />
@@ -7161,34 +7510,71 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               mobileSection === 'log' ? 'flex flex-1' : 'hidden lg:flex'
             }`}
           >
-            {/* Caixa especial estilo Homem de Ferro quando pensa */}
-            {isThinking && (
-              <div className="m-2.5 p-2.5 rounded-2xl bg-[#030916] border border-[#FF2A4B]/60 shadow-[0_0_24px_rgba(255,42,75,0.22)] shrink-0">
-                <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-widest mb-1.5">
-                  <span className="text-rose-300 font-bold flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 animate-spin" />
-                    SARA a pensar
-                  </span>
-                  <span className="text-cyan-300 font-bold tabular-nums">{thinkingPercent}%</span>
-                </div>
-                <div className="h-1.5 rounded-full bg-[#091224] overflow-hidden mb-1.5">
-                  <div
-                    className="h-full bg-gradient-to-r from-[#00E5FF] to-[#FF2A4B] transition-all duration-300"
-                    style={{ width: `${thinkingPercent}%` }}
-                  />
-                </div>
-                <div className="font-mono text-[10px] text-cyan-300/85 space-y-0.5 max-h-20 overflow-hidden">
-                  {thinkingLogs.map((ln, idx) => (
-                    <div key={idx} className="truncate">
-                      {ln}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
             {/* Log Tempo Real de Comunicação */}
             <div className="flex-1 min-h-0 overflow-y-auto sara-scroll p-2.5 space-y-2">
+              <div className="p-2.5 rounded-2xl bg-[#071022] border border-emerald-400/35 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
+                  <span className="text-emerald-300 font-bold tracking-wider uppercase">
+                    Latência (Tempo Real)
+                  </span>
+                  {latencyLogs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => clearTurnLatencyLogs()}
+                      className="text-slate-400 hover:text-rose-300 cursor-pointer"
+                    >
+                      Limpar
+                    </button>
+                  )}
+                </div>
+                {latencyLogs.length === 0 ? (
+                  <div className="text-[10px] font-mono text-slate-400">
+                    Sem medições ainda. Envia uma pergunta por texto ou voz.
+                  </div>
+                ) : (
+                  <div className="space-y-1 max-h-36 overflow-y-auto sara-scroll pr-0.5">
+                    {latencyLogs.slice(0, 6).map((lat) => (
+                      <div
+                        key={lat.id}
+                        className="px-2 py-1 rounded-lg bg-[#040916] border border-emerald-500/20 text-[10px] font-mono leading-snug text-slate-200 tabular-nums"
+                      >
+                        <div className="flex items-center justify-between text-[9px] text-slate-400">
+                          <span className="text-cyan-300 font-bold">
+                            {lat.source === 'voice' ? 'VOZ' : 'TEXTO'} • {lat.model}
+                          </span>
+                          <span>{lat.timestamp}</span>
+                        </div>
+                        <div>
+                          1.ª palavra:{' '}
+                          <span className="text-emerald-300 font-bold">
+                            {lat.promptToFirstWordMs !== null ? `${lat.promptToFirstWordMs}ms` : '--'}
+                          </span>{' '}
+                          • 1.ª fala:{' '}
+                          <span className="text-cyan-300 font-bold">
+                            {lat.firstWordToFirstSpeechMs !== null ? `${lat.firstWordToFirstSpeechMs}ms` : '--'}
+                          </span>
+                        </div>
+                        <div>
+                          Total → 1.ª fala:{' '}
+                          <span className="text-amber-300 font-bold">
+                            {lat.promptToFirstSpeechMs !== null ? `${lat.promptToFirstSpeechMs}ms` : '--'}
+                          </span>
+                          {lat.imageStatus !== 'none' && (
+                            <span className="text-rose-300">
+                              {' '}• Img 2.º plano:{' '}
+                              {lat.imageStatus === 'running'
+                                ? 'em curso'
+                                : lat.imageBgMs !== null
+                                ? `${lat.imageBgMs}ms (${lat.imageStatus})`
+                                : lat.imageStatus}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
               <div className="p-2.5 rounded-2xl bg-[#071022] border border-cyan-400/35 space-y-2">
                 <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
                   <span className="text-cyan-300 font-bold tracking-wider uppercase flex items-center gap-1.5">
