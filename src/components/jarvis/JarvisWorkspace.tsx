@@ -202,18 +202,10 @@ import type {
   SaraDeviceRecord,
   SharedPeerLocation,
 } from '../../types/location';
-import {
-  RadarMapPanel,
-  type RadarExternalControlHandle,
-} from '../map/RadarMapPanel';
-import {
-  ProfileAndFindPhonePanel,
-  type ProfileSubTab,
-} from '../profile/ProfileAndFindPhonePanel';
-import {
-  CenteredTechnicalFigureModal,
-  type CenteredTechnicalFigureData,
-} from '../CenteredTechnicalFigureModal';
+import type { RadarExternalControlHandle } from '../map/RadarMapPanel';
+import type { ProfileSubTab } from '../profile/ProfileAndFindPhonePanel';
+import type { CenteredTechnicalFigureData } from '../CenteredTechnicalFigureModal';
+import { ModuleErrorBoundary } from '../ModuleErrorBoundary';
 import { renderMathLatexToHtml } from '../../utils/richContentRenderer';
 import {
   inferDetailedDiagramSubject,
@@ -223,10 +215,18 @@ import {
 } from '../../services/technicalSvgEngine';
 import { GeneratedDocumentCard } from '../GeneratedDocumentCard';
 import { parseDocumentRequest } from '../../utils/documentIntent';
-import { planAdaptiveDocument } from '../../services/documentPlannerService';
-import { generateDocumentBinaryArtifact } from '../../services/documentExporter';
-import { saveGeneratedDocumentToStorage } from '../../services/documentStorageService';
-import { researchRealDiagramOnline } from '../../services/diagramResearchService';
+
+const LazyRadarMapPanel = React.lazy(() =>
+  import('../map/RadarMapPanel').then((m) => ({ default: m.RadarMapPanel }))
+);
+const LazyProfileAndFindPhonePanel = React.lazy(() =>
+  import('../profile/ProfileAndFindPhonePanel').then((m) => ({ default: m.ProfileAndFindPhonePanel }))
+);
+const LazyCenteredTechnicalFigureModal = React.lazy(() =>
+  import('../CenteredTechnicalFigureModal').then((m) => ({ default: m.CenteredTechnicalFigureModal }))
+);
+
+const MOBILE_SECTION_STORAGE_KEY = 'sara_jarvis_mobile_section_v1';
 
 interface JarvisWorkspaceProps {
   session: SaraSession;
@@ -868,7 +868,30 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   );
   const [musicElapsedSec, setMusicElapsedSec] = useState(0);
   const [isPanelOpen, setIsPanelOpen] = useState(false);
-  const [mobileSection, setMobileSection] = useState<'stage' | 'hud' | 'log'>('stage');
+  const [mobileSection, setMobileSection] = useState<'stage' | 'hud' | 'log'>(() => {
+    try {
+      const saved = localStorage.getItem(MOBILE_SECTION_STORAGE_KEY);
+      if (saved === 'stage' || saved === 'hud' || saved === 'log') return saved;
+    } catch {
+      // ignore
+    }
+    return 'stage';
+  });
+  const [isDocHidden, setIsDocHidden] = useState<boolean>(
+    () => typeof document !== 'undefined' && document.hidden
+  );
+  useEffect(() => {
+    try {
+      localStorage.setItem(MOBILE_SECTION_STORAGE_KEY, mobileSection);
+    } catch {
+      // ignore
+    }
+  }, [mobileSection]);
+  useEffect(() => {
+    const onVis = () => setIsDocHidden(typeof document !== 'undefined' && document.hidden);
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
   const [isMemoryExpanded, setIsMemoryExpanded] = useState(false);
 
   const [agenda, setAgenda] = useState<JarvisAgendaItem[]>(() =>
@@ -2692,6 +2715,17 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   telemetryLiveRef.current = telemetry;
   const effectivePausedRef = useRef(effectivePaused);
   effectivePausedRef.current = effectivePaused;
+  const activeBottomTabRef = useRef(activeBottomTab);
+  activeBottomTabRef.current = activeBottomTab;
+  const mobileSectionRef = useRef(mobileSection);
+  mobileSectionRef.current = mobileSection;
+  const isDocHiddenRef = useRef(isDocHidden);
+  isDocHiddenRef.current = isDocHidden;
+  const isAssistenteVisible = activeBottomTab === 'assistente' && !isDocHidden;
+  const isHologramVisible =
+    isAssistenteVisible && (!smartPerf.isMobile || focusMode || mobileSection === 'stage');
+  const isTelemetryTickActive =
+    isAssistenteVisible && !effectivePaused && (!smartPerf.isMobile || focusMode || mobileSection !== 'stage');
 
   // Gráficos Chart.js ao vivo (Sparkline Diagnóstico à esquerda + Tráfego de Rede à direita)
   useEffect(() => {
@@ -2787,9 +2821,14 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       }
     }
 
-    const chartTickMs = smartPerf.isWatch ? 2400 : 1200;
+    const chartTickMs = smartPerf.isWatch ? 2400 : smartPerf.isMobile ? 1600 : 1200;
     const liveInterval = setInterval(() => {
-      if (effectivePausedRef.current) return;
+      if (effectivePausedRef.current || isDocHiddenRef.current || activeBottomTabRef.current !== 'assistente') {
+        return;
+      }
+      if (smartPerf.isMobile && mobileSectionRef.current === 'stage') {
+        return;
+      }
       const activeBoost = isThinkingRef.current ? 16 : isSaraSpeakingRef.current ? 11 : 0;
       const curTelemetry = telemetryLiveRef.current;
       if (diagChartRef.current) {
@@ -2830,7 +2869,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       netChartRef.current?.destroy();
       netChartRef.current = null;
     };
-  }, [focusMode, smartPerf.isWatch]);
+  }, [focusMode, smartPerf.isWatch, smartPerf.isMobile]);
 
   // Animação estilo Homem de Ferro ao pensar
   useEffect(() => {
@@ -2859,10 +2898,18 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
     const ctx = c.getContext('2d');
     if (!ctx) return;
     let raf = 0;
+    let isDisposed = false;
     let lastDrawMs = 0;
     const minFrameMs = smartPerf.targetFps < 55 ? Math.round(1000 / smartPerf.targetFps) : 0;
 
+    const shouldSkipSpectrum = () =>
+      isDocHiddenRef.current ||
+      activeBottomTabRef.current !== 'assistente' ||
+      (smartPerf.isMobile && !focusMode && mobileSectionRef.current !== 'stage');
+
     const draw = (t: number) => {
+      raf = 0;
+      if (isDisposed || shouldSkipSpectrum()) return;
       raf = requestAnimationFrame(draw);
       if (minFrameMs > 0 && t - lastDrawMs < minFrameMs) return;
       lastDrawMs = t;
@@ -2870,7 +2917,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       const w = c.width;
       const h = c.height;
       ctx.clearRect(0, 0, w, h);
-      const bars = smartPerf.isWatch ? 28 : 40;
+      const bars = smartPerf.isWatch ? 28 : smartPerf.isMobile ? 32 : 40;
       const step = w / bars;
       const pausedNow = effectivePausedRef.current;
       const speakingNow = isSaraSpeakingRef.current;
@@ -2896,9 +2943,30 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         ctx.fillRect(i * step + 1, (h - bh) / 2, Math.max(2, step - 3), bh);
       }
     };
-    raf = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(raf);
-  }, [smartPerf.targetFps, smartPerf.isWatch]);
+
+    const startSpectrum = () => {
+      if (isDisposed || raf || shouldSkipSpectrum()) return;
+      raf = requestAnimationFrame(draw);
+    };
+    const onVis = () => {
+      if (shouldSkipSpectrum()) {
+        if (raf) {
+          cancelAnimationFrame(raf);
+          raf = 0;
+        }
+      } else {
+        startSpectrum();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    startSpectrum();
+
+    return () => {
+      isDisposed = true;
+      document.removeEventListener('visibilitychange', onVis);
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [smartPerf.targetFps, smartPerf.isWatch, smartPerf.isMobile, activeBottomTab, mobileSection, focusMode, isDocHidden]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -3822,7 +3890,17 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           }
           setIsThinking(true);
           setMood('thinking');
+          speakAsSara('Vou preparar o teu documento agora. Já te aviso assim que ficar pronto.', voiceEnabled, {
+            level: 'short',
+            forceSpeak: true,
+          });
           try {
+            const [{ planAdaptiveDocument }, { generateDocumentBinaryArtifact }, { saveGeneratedDocumentToStorage }] =
+              await Promise.all([
+                import('../../services/documentPlannerService'),
+                import('../../services/documentExporter'),
+                import('../../services/documentStorageService'),
+              ]);
             const { blueprint } = await planAdaptiveDocument({
               request: docReq,
               userName: session.callName || session.fullName || userIdentity?.callName || 'Utilizador',
@@ -4153,6 +4231,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
 
       if (pendingResearchAction) {
         void (async () => {
+          const { researchRealDiagramOnline } = await import('../../services/diagramResearchService');
           const researched = await researchRealDiagramOnline({
             topic: pendingResearchAction.researchTopic || pendingResearchAction.title || userLabel,
             prompt: userLabel,
@@ -5592,50 +5671,72 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
 
       {activeBottomTab === 'mapa' ? (
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-          <RadarMapPanel
-            session={session}
-            appearOnMap={appearOnMap}
-            ghostMode={ghostMode}
-            myCoords={myCoords}
-            devices={devices}
-            incomingPending={incomingPending}
-            outgoingGrants={outgoingGrants}
-            sharedPeers={sharedPeers}
-            isListening={isListening}
-            isSaraSpeaking={isSaraSpeaking}
-            onToggleMic={onToggleMic}
-            onToggleAppearOnMap={() => onToggleAppearOnMap?.()}
-            onActivateGhostMode={() => onActivateGhostMode?.()}
-            onStopSharingAll={() => onStopSharingAll?.()}
-            onUpdateMyCoords={(c) => onUpdateMyCoords?.(c)}
-            onNotify={onNotify}
-            onClose={() => onChangeBottomTab?.('assistente')}
-            radarControlRef={radarControlRef}
-          />
+          <ModuleErrorBoundary moduleName="o Mapa Radar">
+            <React.Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center bg-[#040916] text-cyan-300 text-xs font-mono gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  A carregar mapa...
+                </div>
+              }
+            >
+              <LazyRadarMapPanel
+                session={session}
+                appearOnMap={appearOnMap}
+                ghostMode={ghostMode}
+                myCoords={myCoords}
+                devices={devices}
+                incomingPending={incomingPending}
+                outgoingGrants={outgoingGrants}
+                sharedPeers={sharedPeers}
+                isListening={isListening}
+                isSaraSpeaking={isSaraSpeaking}
+                onToggleMic={onToggleMic}
+                onToggleAppearOnMap={() => onToggleAppearOnMap?.()}
+                onActivateGhostMode={() => onActivateGhostMode?.()}
+                onStopSharingAll={() => onStopSharingAll?.()}
+                onUpdateMyCoords={(c) => onUpdateMyCoords?.(c)}
+                onNotify={onNotify}
+                onClose={() => onChangeBottomTab?.('assistente')}
+                radarControlRef={radarControlRef}
+              />
+            </React.Suspense>
+          </ModuleErrorBoundary>
         </div>
       ) : activeBottomTab === 'perfil' && bgSettings ? (
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-          <ProfileAndFindPhonePanel
-            session={session}
-            initialTab={profileSubTab}
-            devices={devices}
-            bgSettings={bgSettings}
-            reminders={reminders}
-            notificationPermission={notificationPermission}
-            onUpdateBgSettings={(patch) => onUpdateBgSettings?.(patch)}
-            onPermitBackground={async () => {
-              if (onPermitBackground) await onPermitBackground();
-            }}
-            onStopBackground={async () => {
-              if (onStopBackground) await onStopBackground();
-            }}
-            onRefreshDeviceNow={async () => {
-              if (onRefreshDeviceNow) await onRefreshDeviceNow();
-            }}
-            onDeleteReminder={(id) => onDeleteReminder?.(id)}
-            onNotify={onNotify}
-            onClose={() => onChangeBottomTab?.('assistente')}
-          />
+          <ModuleErrorBoundary moduleName="o Perfil">
+            <React.Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center bg-[#040916] text-cyan-300 text-xs font-mono gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  A carregar perfil...
+                </div>
+              }
+            >
+              <LazyProfileAndFindPhonePanel
+                session={session}
+                initialTab={profileSubTab}
+                devices={devices}
+                bgSettings={bgSettings}
+                reminders={reminders}
+                notificationPermission={notificationPermission}
+                onUpdateBgSettings={(patch) => onUpdateBgSettings?.(patch)}
+                onPermitBackground={async () => {
+                  if (onPermitBackground) await onPermitBackground();
+                }}
+                onStopBackground={async () => {
+                  if (onStopBackground) await onStopBackground();
+                }}
+                onRefreshDeviceNow={async () => {
+                  if (onRefreshDeviceNow) await onRefreshDeviceNow();
+                }}
+                onDeleteReminder={(id) => onDeleteReminder?.(id)}
+                onNotify={onNotify}
+                onClose={() => onChangeBottomTab?.('assistente')}
+              />
+            </React.Suspense>
+          </ModuleErrorBoundary>
         </div>
       ) : (
         <>
@@ -5701,7 +5802,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               isSaraSpeaking={isSaraSpeaking}
               isListening={isListening}
               jsHeapPct={jsHeapPct}
-              isPaused={effectivePaused}
+              isPaused={!isTelemetryTickActive}
             />
 
             {/* 2. DIAGNÓSTICO + GRÁFICO SPARKLINE CHART.JS AO VIVO */}
@@ -5842,7 +5943,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               </div>
               <div className="flex items-center gap-1.5 text-slate-300">
                 <Clock className="w-3.5 h-3.5 text-cyan-400" />
-                <LiveHudClock isPaused={effectivePaused} />
+                <LiveHudClock isPaused={!isAssistenteVisible || effectivePaused} />
               </div>
               <div className="flex items-center justify-end gap-1.5 text-slate-400">
                 <Calendar className="w-3 h-3 text-rose-400" />
@@ -6413,14 +6514,17 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
 
                 {/* Holograma 3D Real Centered */}
                 <div className="flex-1 min-h-0 flex flex-col items-center justify-center w-full">
-                  <SaraJarvisHead
-                    mood={effectiveMood}
-                    isSpeaking={isSaraSpeaking}
-                    isListening={isListening}
-                    isThinking={isThinking}
-                    isPaused={effectivePaused}
-                    size="full"
-                  />
+                  <ModuleErrorBoundary moduleName="o Holograma 3D" fallbackCompact>
+                    <SaraJarvisHead
+                      mood={effectiveMood}
+                      isSpeaking={isSaraSpeaking}
+                      isListening={isListening}
+                      isThinking={isThinking}
+                      isPaused={effectivePaused}
+                      isSuspended={!isHologramVisible}
+                      size="full"
+                    />
+                  </ModuleErrorBoundary>
 
                   {/* Faixa compacta mobile para processos em 2.º plano (sem cobrir o holograma) */}
                   {(liveBuild?.isBuilding || completedBackgroundBuild || readingStatus.active) && (
@@ -6497,7 +6601,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                           isThinking={isThinking}
                           thinkingPercent={thinkingPercent}
                           isSaraSpeaking={isSaraSpeaking}
-                          isPaused={effectivePaused}
+                          isPaused={!isHologramVisible || effectivePaused}
                         />
                       </div>
                       <div className="text-right">
@@ -6518,7 +6622,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                           ? 'VOZ ATIVA'
                           : isListening
                           ? 'ESCUTA ATIVA'
-                          : 'PRONTO'}
+                          : 'ESCUTA EM ESPERA'}
                       </div>
                     </div>
 
@@ -6543,15 +6647,18 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[260px_1fr] gap-3 items-stretch">
                 <div className="flex flex-col items-center justify-between gap-2 rounded-2xl bg-[#040916]/85 border border-cyan-500/20 p-2 overflow-y-auto sara-scroll">
                   <div className="flex-1 flex items-center justify-center">
-                    <SaraJarvisHead
-                      mood={effectiveMood}
-                      isSpeaking={isSaraSpeaking}
-                      isListening={isListening}
-                      isThinking={isThinking}
-                      isPaused={effectivePaused}
-                      size="split"
-                      onClickHead={() => setStageLayout('focus')}
-                    />
+                    <ModuleErrorBoundary moduleName="o Holograma 3D" fallbackCompact>
+                      <SaraJarvisHead
+                        mood={effectiveMood}
+                        isSpeaking={isSaraSpeaking}
+                        isListening={isListening}
+                        isThinking={isThinking}
+                        isPaused={effectivePaused}
+                        isSuspended={!isAssistenteVisible}
+                        size="split"
+                        onClickHead={() => setStageLayout('focus')}
+                      />
+                    </ModuleErrorBoundary>
                   </div>
                   {(liveBuild?.isBuilding ||
                     completedBackgroundBuild ||
@@ -6819,14 +6926,17 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                   className="hidden sm:flex absolute bottom-3 left-3 z-20 rounded-2xl bg-[#040916] border border-cyan-400/50 shadow-[0_0_24px_rgba(0,229,255,0.28)] p-1"
                   title="Clica para dividir o ecrã com a Sara"
                 >
-                  <SaraJarvisHead
-                    mood={effectiveMood}
-                    isSpeaking={isSaraSpeaking}
-                    isListening={isListening}
-                    isThinking={isThinking}
-                    size="corner"
-                    onClickHead={() => setStageLayout('split')}
-                  />
+                  <ModuleErrorBoundary moduleName="o Holograma 3D" fallbackCompact>
+                    <SaraJarvisHead
+                      mood={effectiveMood}
+                      isSpeaking={isSaraSpeaking}
+                      isListening={isListening}
+                      isThinking={isThinking}
+                      isSuspended={!isAssistenteVisible}
+                      size="corner"
+                      onClickHead={() => setStageLayout('split')}
+                    />
+                  </ModuleErrorBoundary>
                 </div>
               </div>
             )}
@@ -6889,8 +6999,18 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                 type="text"
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
+                onFocus={(e) => {
+                  const el = e.currentTarget;
+                  setTimeout(() => {
+                    try {
+                      el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                    } catch {
+                      // ignore
+                    }
+                  }, 180);
+                }}
                 placeholder="Fala ou escreve à SARA (explicações, 3D, cálculos, música, vídeos, gráficos...)"
-                className="flex-1 min-w-0 px-4 py-3 rounded-xl bg-[#061024] border border-cyan-500/30 text-[15px] tracking-normal [word-spacing:normal] text-white placeholder-slate-400 focus:outline-none focus:border-[#00E5FF]"
+                className="flex-1 min-w-0 px-3 sm:px-4 py-2.5 sm:py-3 rounded-xl bg-[#061024] border border-cyan-500/30 text-[15px] tracking-normal [word-spacing:normal] text-white placeholder-slate-400 focus:outline-none focus:border-[#00E5FF]"
               />
 
               <button
@@ -7363,7 +7483,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                 <div className="px-2 py-1.5 rounded-lg bg-[#071125] border border-cyan-500/20">
                   <div className="text-[8px] text-slate-400">UPTIME</div>
                   <div className="text-emerald-300 font-bold tabular-nums">
-                    <LiveSessionUptime isPaused={effectivePaused} />
+                    <LiveSessionUptime isPaused={!isAssistenteVisible || effectivePaused} />
                   </div>
                 </div>
               </div>
@@ -7390,7 +7510,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
 
       {/* Barra Inferior Discreta: Assistente | Mapa | Perfil & Celular | 2.º Plano */}
       {onChangeBottomTab && (
-        <nav className="shrink-0 bg-[#030814] border-t border-cyan-500/25 px-2 py-1 grid grid-cols-4 gap-1 z-20">
+        <nav className="shrink-0 bg-[#030814] border-t border-cyan-500/25 px-2 pt-1 pb-[max(0.25rem,env(safe-area-inset-bottom))] grid grid-cols-4 gap-1 z-20">
           <button
             type="button"
             onClick={() => onChangeBottomTab('assistente')}
@@ -7456,11 +7576,17 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         </nav>
       )}
 
-      <CenteredTechnicalFigureModal
-        figure={centeredFigure}
-        onClose={() => setCenteredFigure(null)}
-        onNotify={onNotify}
-      />
+      {centeredFigure && (
+        <ModuleErrorBoundary moduleName="a figura técnica" fallbackCompact>
+          <React.Suspense fallback={null}>
+            <LazyCenteredTechnicalFigureModal
+              figure={centeredFigure}
+              onClose={() => setCenteredFigure(null)}
+              onNotify={onNotify}
+            />
+          </React.Suspense>
+        </ModuleErrorBoundary>
+      )}
     </div>
   );
 };

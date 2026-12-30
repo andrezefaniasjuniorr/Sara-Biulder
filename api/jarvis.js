@@ -2,6 +2,7 @@ import {
   fetchHudLiveFeedNode,
   formatFriendlyAiError,
   getGeminiClient,
+  isAuthCredentialError,
   runJarvisAssistant,
   searchYouTubeTrackNode,
 } from './_saraCore.js';
@@ -40,8 +41,11 @@ export default async function handler(req, res) {
   } catch (err) {
     console.error('Erro /api/jarvis:', err);
     const isOwner = Boolean(req.body?.userIdentity?.isOwner);
-    return res.status(err?.status === 403 ? 403 : 500).json({
+    const authFail = isAuthCredentialError(err);
+    return res.status(authFail ? 401 : err?.status === 403 ? 403 : 500).json({
       error: formatFriendlyAiError(err, isOwner),
+      retryable: !authFail,
+      code: authFail ? 'AUTH_INVALID' : undefined,
     });
   }
 }

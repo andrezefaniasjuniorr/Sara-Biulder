@@ -8,6 +8,7 @@ import {
   formatFriendlyAiError,
   getGeminiClient,
   getSaraJarvisStreamPrompt,
+  isAuthCredentialError,
   isModelOnlyError,
   isRetryableModelError,
   prepareJarvisContextNode,
@@ -126,6 +127,11 @@ export default async function handler(req, res) {
         } catch (err) {
           clearTimeout(chunkWatchdog);
           lastError = err;
+          if (isAuthCredentialError(err)) {
+            if (kIdx < maxClients - 1) continue;
+            modelUnavailableGlobally = false;
+            break;
+          }
           if (isModelOnlyError(err)) {
             modelUnavailableGlobally = true;
             break;
@@ -134,20 +140,25 @@ export default async function handler(req, res) {
         }
       }
 
-      if (streamed) break;
+      if (streamed || isAuthCredentialError(lastError)) break;
       if (modelUnavailableGlobally) continue;
     }
 
     if (!streamed) {
+      const authFail = isAuthCredentialError(lastError);
       sendEvent({
         type: 'error',
-        retryable: true,
-        error: formatFriendlyAiError(lastError, Boolean(req.body?.userIdentity?.isOwner)),
+        retryable: !authFail,
+        code: authFail ? 'AUTH_INVALID' : undefined,
+        error: formatFriendlyAiError(lastError, Boolean(preparedBody?.userIdentity?.isOwner)),
       });
     }
   } catch (err) {
+    const authFail = isAuthCredentialError(err);
     sendEvent({
       type: 'error',
+      retryable: !authFail,
+      code: authFail ? 'AUTH_INVALID' : undefined,
       error: formatFriendlyAiError(err, Boolean(req.body?.userIdentity?.isOwner)),
     });
   } finally {

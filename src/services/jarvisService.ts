@@ -1859,7 +1859,7 @@ async function runSingleJarvisAttempt(
   signal?: AbortSignal
 ): Promise<
   | { ok: true; response: JarvisAssistantResponse }
-  | { ok: false; busy: boolean; aborted?: boolean }
+  | { ok: false; busy: boolean; aborted?: boolean; errorMessage?: string }
 > {
   let streamRetryable = false;
   let streamError = '';
@@ -1980,6 +1980,10 @@ async function runSingleJarvisAttempt(
               enrichedActionsFromServer = evt.actions.map(normalizeJarvisAction);
             } else if (evt.type === 'error' && evt.error) {
               streamError = String(evt.error);
+              if (evt.retryable === false || evt.code === 'AUTH_INVALID') {
+                streamRetryable = false;
+                return { ok: false, busy: false, errorMessage: streamError };
+              }
               if (isBusyStatusOrText(undefined, streamError, Boolean(evt.retryable))) {
                 streamRetryable = true;
               }
@@ -2169,6 +2173,7 @@ export async function askJarvisAssistantStream(
   });
 
   let lastWasBusy = false;
+  let lastErrorMessage = '';
   for (let attempt = 0; attempt < 3; attempt++) {
     if (params.signal?.aborted) {
       return {
@@ -2203,6 +2208,9 @@ export async function askJarvisAssistantStream(
     }
 
     lastWasBusy = attemptResult.busy;
+    if (attemptResult.errorMessage) {
+      lastErrorMessage = attemptResult.errorMessage;
+    }
     const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
     if (!attemptResult.busy || attempt >= 2 || isOffline) {
       break;
@@ -2212,9 +2220,11 @@ export async function askJarvisAssistantStream(
     await new Promise((resolve) => setTimeout(resolve, 3000));
   }
 
-  const finalUnavailable = lastWasBusy
-    ? BUSY_RETRY_MESSAGE
-    : 'Núcleo offline. A tentar reconectar...';
+  const finalUnavailable =
+    lastErrorMessage ||
+    (lastWasBusy
+      ? BUSY_RETRY_MESSAGE
+      : 'Núcleo offline. A tentar reconectar...');
   callbacks?.onSpeakReady?.(finalUnavailable);
   return {
     reply: finalUnavailable,
@@ -2234,7 +2244,7 @@ async function askJarvisAssistantFallbackJson(
   priorBusyHint = false,
   priorErrorText = '',
   signal?: AbortSignal
-): Promise<{ ok: true; response: JarvisAssistantResponse } | { ok: false; busy: boolean; aborted?: boolean }> {
+): Promise<{ ok: true; response: JarvisAssistantResponse } | { ok: false; busy: boolean; aborted?: boolean; errorMessage?: string }> {
   try {
     const resp = await fetch('/api/jarvis', {
       method: 'POST',
@@ -2290,18 +2300,23 @@ async function askJarvisAssistantFallbackJson(
       }
     } else {
       const errBody = await resp.json().catch(() => ({} as any));
-      const busy = isBusyStatusOrText(
-        resp.status,
-        String(errBody?.error || priorErrorText || ''),
-        Boolean(errBody?.retryable) || priorBusyHint
-      );
-      return { ok: false, busy };
+      const errMsg = String(errBody?.error || priorErrorText || '').trim();
+      const nonRetryable =
+        resp.status === 401 || errBody?.retryable === false || errBody?.code === 'AUTH_INVALID';
+      const busy =
+        !nonRetryable &&
+        isBusyStatusOrText(
+          resp.status,
+          errMsg,
+          Boolean(errBody?.retryable) || priorBusyHint
+        );
+      return { ok: false, busy, errorMessage: errMsg || undefined };
     }
   } catch {
     // offline or timeout/abort failure
   }
 
-  return { ok: false, busy: priorBusyHint };
+  return { ok: false, busy: priorBusyHint, errorMessage: priorErrorText || undefined };
 }
 
 export async function askJarvisAssistant(params: {

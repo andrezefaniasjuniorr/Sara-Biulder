@@ -305,7 +305,24 @@ export function isModelOnlyError(err) {
   );
 }
 
+export function isAuthCredentialError(err) {
+  const target = err?.cause || err;
+  const status = target?.status || target?.code || err?.status || err?.code;
+  const msg = String(target?.message || err?.message || '').toLowerCase();
+  return (
+    Boolean(err?.isAuthError) ||
+    status === 401 ||
+    msg.includes('bound service account is deleted') ||
+    msg.includes('service account bound to the api key') ||
+    msg.includes('api_key_invalid') ||
+    msg.includes('api key not valid') ||
+    msg.includes('unauthenticated') ||
+    msg.includes('chave_nucleo_missing')
+  );
+}
+
 export function isRetryableModelError(err) {
+  if (isAuthCredentialError(err)) return false;
   const status = err?.status || err?.code;
   const msg = String(err?.message || '').toLowerCase();
   return (
@@ -315,16 +332,12 @@ export function isRetryableModelError(err) {
     status === 429 ||
     status === 408 ||
     status === 404 ||
-    status === 403 ||
-    status === 401 ||
     status === 500 ||
     (status === 400 && (msg.includes('thinking') || msg.includes('model') || msg.includes('schema'))) ||
     msg.includes('503') ||
     msg.includes('502') ||
     msg.includes('504') ||
     msg.includes('429') ||
-    msg.includes('401') ||
-    msg.includes('403') ||
     msg.includes('unavailable') ||
     msg.includes('high demand') ||
     msg.includes('overloaded') ||
@@ -340,19 +353,31 @@ export function isRetryableModelError(err) {
     msg.includes('fetch failed') ||
     msg.includes('network') ||
     msg.includes('empty') ||
-    msg.includes('thinking') ||
-    msg.includes('api_key_invalid') ||
-    msg.includes('permission_denied') ||
-    msg.includes('unauthenticated')
+    msg.includes('thinking')
   );
 }
 
 export function formatFriendlyAiError(err, isOwner = false) {
-  const msg = String(err?.message || '');
+  const target = err?.cause || err;
+  const msg = String(target?.message || err?.message || '');
+  const lower = msg.toLowerCase();
   if (msg.includes('CHAVE_NUCLEO_MISSING')) {
     return isOwner
-      ? 'Chave do Núcleo não configurada no servidor.'
-      : 'Núcleo SARA indisponível de momento.';
+      ? 'Chave do Núcleo (GEMINI_API_KEY) não configurada no servidor.'
+      : 'Serviço de IA indisponível de momento.';
+  }
+  if (
+    lower.includes('bound service account is deleted') ||
+    lower.includes('service account bound to the api key')
+  ) {
+    return isOwner
+      ? 'A chave de IA (GEMINI_API_KEY) do ambiente está inválida porque a conta de serviço associada foi removida ou desativada. Gera ou atualiza a chave GEMINI_API_KEY nas definições do ambiente.'
+      : 'A inteligência da SARA está temporariamente indisponível por falha de autenticação. Contacta o administrador.';
+  }
+  if (isAuthCredentialError(err)) {
+    return isOwner
+      ? 'A chave de IA (GEMINI_API_KEY) foi rejeitada (erro 401/autenticação). Verifica ou substitui a chave nas definições do ambiente.'
+      : 'A inteligência da SARA está temporariamente indisponível por falha de autenticação. Contacta o administrador.';
   }
   return 'Núcleo ocupado, a tentar de novo...';
 }
@@ -421,6 +446,15 @@ export async function generateWithFailover(
         return { response, modelUsed: model };
       } catch (err) {
         lastError = err;
+        if (isAuthCredentialError(err)) {
+          // Tenta a próxima chave se houver rotação; se esta for a última, sai imediatamente sem percorrer outros modelos
+          if (kIdx < maxClients - 1) continue;
+          const authErr = new Error(String(err?.message || 'UNAUTHENTICATED'));
+          authErr.status = 401;
+          authErr.isAuthError = true;
+          authErr.cause = err;
+          throw authErr;
+        }
         if (isModelOnlyError(err)) {
           modelUnavailableGlobally = true;
           break;
@@ -437,7 +471,8 @@ export async function generateWithFailover(
   }
 
   const exhaustedErr = new Error('Núcleo ocupado, a tentar de novo...');
-  exhaustedErr.status = 503;
+  exhaustedErr.status = isAuthCredentialError(lastError) ? 401 : 503;
+  exhaustedErr.isAuthError = isAuthCredentialError(lastError);
   exhaustedErr.allKeysExhausted = true;
   exhaustedErr.cause = lastError;
   throw exhaustedErr;

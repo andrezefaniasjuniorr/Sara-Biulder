@@ -17,6 +17,7 @@ import {
   fetchHudLiveFeedNode,
   formatFriendlyAiError,
   getGeminiClient,
+  isAuthCredentialError,
   isRetryableModelError,
   prepareJarvisContextNode,
   runBuilderGenerate,
@@ -216,9 +217,11 @@ async function startServer() {
           );
           sendEvent({ type: 'done', model: modelUsed });
         } catch (err: any) {
+          const authFail = isAuthCredentialError(err);
           sendEvent({
             type: 'error',
-            retryable: true,
+            retryable: !authFail,
+            code: authFail ? 'AUTH_INVALID' : undefined,
             error: formatFriendlyAiError(err, Boolean(req.body?.userIdentity?.isOwner)),
           });
         } finally {
@@ -231,8 +234,11 @@ async function startServer() {
       res.json(result);
     } catch (err: any) {
       console.error('Erro /api/sara:', err);
-      res.status(err?.status === 403 ? 403 : 500).json({
-        error: formatFriendlyAiError(err),
+      const authFail = isAuthCredentialError(err);
+      res.status(authFail ? 401 : err?.status === 403 ? 403 : 500).json({
+        error: formatFriendlyAiError(err, Boolean(req.body?.userIdentity?.isOwner)),
+        retryable: !authFail,
+        code: authFail ? 'AUTH_INVALID' : undefined,
       });
     }
   };
@@ -350,20 +356,28 @@ async function startServer() {
         } catch (err: any) {
           lastError = err;
           console.warn(`[Jarvis Stream Failover] ${model} falhou:`, err?.message?.slice(0, 140));
-          if (!isRetryableModelError(err)) break;
+          if (isAuthCredentialError(err) || !isRetryableModelError(err)) break;
         }
       }
 
       if (!streamed) {
+        const isOwner = Boolean(req.body?.userIdentity?.isOwner);
+        const authFail = isAuthCredentialError(lastError);
         sendEvent({
           type: 'error',
-          error: formatFriendlyAiError(lastError),
+          retryable: !authFail,
+          code: authFail ? 'AUTH_INVALID' : undefined,
+          error: formatFriendlyAiError(lastError, isOwner),
         });
       }
     } catch (err: any) {
+      const isOwner = Boolean(req.body?.userIdentity?.isOwner);
+      const authFail = isAuthCredentialError(err);
       sendEvent({
         type: 'error',
-        error: formatFriendlyAiError(err),
+        retryable: !authFail,
+        code: authFail ? 'AUTH_INVALID' : undefined,
+        error: formatFriendlyAiError(err, isOwner),
       });
     } finally {
       res.end();
@@ -390,8 +404,12 @@ async function startServer() {
       res.json(result);
     } catch (err: any) {
       console.error('Erro /api/jarvis:', err);
-      res.status(err?.status === 403 ? 403 : 500).json({
-        error: formatFriendlyAiError(err),
+      const isOwner = Boolean(req.body?.userIdentity?.isOwner);
+      const authFail = isAuthCredentialError(err);
+      res.status(authFail ? 401 : err?.status === 403 ? 403 : 500).json({
+        error: formatFriendlyAiError(err, isOwner),
+        retryable: !authFail,
+        code: authFail ? 'AUTH_INVALID' : undefined,
       });
     }
   };

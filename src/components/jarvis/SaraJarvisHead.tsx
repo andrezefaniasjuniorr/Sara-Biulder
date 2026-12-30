@@ -10,6 +10,7 @@ interface SaraJarvisHeadProps {
   isListening: boolean;
   isThinking: boolean;
   isPaused?: boolean;
+  isSuspended?: boolean;
   size?: 'full' | 'split' | 'corner';
   onClickHead?: () => void;
 }
@@ -47,6 +48,7 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
   isListening,
   isThinking,
   isPaused = false,
+  isSuspended = false,
   size = 'full',
   onClickHead,
 }) => {
@@ -62,9 +64,12 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
     isListening,
     isThinking,
     isPaused,
+    isSuspended,
     targetYaw: 0,
     targetPitch: 0,
   });
+  const resumeWebglLoopRef = useRef<(() => void) | null>(null);
+  const resumeCanvasLoopRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     stateRef.current.mood = mood;
@@ -72,7 +77,12 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
     stateRef.current.isListening = isListening;
     stateRef.current.isThinking = isThinking;
     stateRef.current.isPaused = isPaused;
-  }, [mood, isSpeaking, isListening, isThinking, isPaused]);
+    stateRef.current.isSuspended = isSuspended;
+    if (!isSuspended) {
+      resumeWebglLoopRef.current?.();
+      resumeCanvasLoopRef.current?.();
+    }
+  }, [mood, isSpeaking, isListening, isThinking, isPaused, isSuspended]);
 
   // Cena WebGL Three.js Real 3D (Cabeça feminina aos ombros + anéis orbitais + diamante + olhos + voz)
   useEffect(() => {
@@ -86,7 +96,7 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
     }
 
     const perf = getSmartPerfProfile();
-    const lightweightGpu = isSoftware || perf.isLowEnd;
+    const lightweightGpu = isSoftware || perf.isLowEnd || perf.isMobile;
 
     let renderer: THREE.WebGLRenderer;
     try {
@@ -613,8 +623,9 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
       typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null;
     resizeObs?.observe(mountEl);
 
-    // Estado de piscar natural & loop de animação (congelável ao pausar sem apagar nada)
+    // Estado de piscar natural & loop de animação (congelável ao pausar/ocultar sem apagar nada)
     let rafId = 0;
+    let isDisposed = false;
     let nextBlinkAt = 1.8 + Math.random() * 2.8;
     let blinkProgress = 0;
     let lastNowMs = performance.now();
@@ -625,7 +636,21 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
     let renderedFrozenFrame = false;
     const minFrameMs = perf.targetFps < 55 ? 1000 / perf.targetFps : 0;
 
+    const isHiddenNow = () =>
+      (typeof document !== 'undefined' && document.hidden) || stateRef.current.isSuspended;
+
+    const stopLoop = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
     const animate = (nowMs: number) => {
+      rafId = 0;
+      if (isDisposed || isHiddenNow()) {
+        return;
+      }
       rafId = requestAnimationFrame(animate);
 
       const s = stateRef.current;
@@ -745,10 +770,32 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
       renderer.render(scene, camera);
     };
 
-    rafId = requestAnimationFrame(animate);
+    const startLoop = () => {
+      if (isDisposed || rafId || isHiddenNow()) return;
+      lastNowMs = performance.now();
+      rafId = requestAnimationFrame(animate);
+    };
+
+    resumeWebglLoopRef.current = startLoop;
+
+    const handleVisibility = () => {
+      if (isHiddenNow()) {
+        stopLoop();
+      } else {
+        startLoop();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    // Render 1 initial frame immediately even if starting suspended on background tab, then loop only when visible
+    renderer.render(scene, camera);
+    startLoop();
 
     return () => {
-      cancelAnimationFrame(rafId);
+      isDisposed = true;
+      resumeWebglLoopRef.current = null;
+      stopLoop();
+      document.removeEventListener('visibilitychange', handleVisibility);
       resizeObs?.disconnect();
       renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
       for (const d of disposables) {
@@ -775,12 +822,25 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
     const perf = getSmartPerfProfile();
     const minFrameMs = perf.targetFps < 55 ? 1000 / perf.targetFps : 0;
     let raf = 0;
+    let isDisposed = false;
     let lastMs = performance.now();
     let lastDrawMs = 0;
     let canvasClock = 0;
     let drewFrozen = false;
 
+    const isHiddenNow = () =>
+      (typeof document !== 'undefined' && document.hidden) || stateRef.current.isSuspended;
+
+    const stopLoop = () => {
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
+
     const draw = (ms: number) => {
+      raf = 0;
+      if (isDisposed || isHiddenNow()) return;
       raf = requestAnimationFrame(draw);
       const s = stateRef.current;
       if (s.isPaused) {
@@ -891,8 +951,29 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
       ctx.stroke();
     };
 
-    raf = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(raf);
+    const startLoop = () => {
+      if (isDisposed || raf || isHiddenNow()) return;
+      lastMs = performance.now();
+      raf = requestAnimationFrame(draw);
+    };
+    resumeCanvasLoopRef.current = startLoop;
+
+    const handleVisibility = () => {
+      if (isHiddenNow()) {
+        stopLoop();
+      } else {
+        startLoop();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    startLoop();
+
+    return () => {
+      isDisposed = true;
+      resumeCanvasLoopRef.current = null;
+      stopLoop();
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [useCanvasFallback]);
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -927,7 +1008,7 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
     ? 'ESCUTA ATIVA EM CURSO'
     : mood === 'focus'
     ? 'MODO FOCO CALIBRADO'
-    : 'HOLOGRAMA STARK 3D ONLINE';
+    : 'ESCUTA EM ESPERA';
 
   return (
     <div

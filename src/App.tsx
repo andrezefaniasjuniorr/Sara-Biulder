@@ -311,6 +311,9 @@ const AGENT_MODE_KEY = 'sara_biulder_agent_mode_v1';
 const SAVED_MISSION_KEY = 'sara_biulder_saved_mission_v2';
 const ERRORS_FIXED_KEY = 'sara_biulder_errors_fixed_v1';
 const VOICE_LEVEL_KEY = 'sara_biulder_voice_level_v1';
+const VOICE_ENABLED_KEY = 'sara_voice_enabled_v1';
+const ACTIVE_BOTTOM_TAB_KEY = 'sara_active_bottom_tab_v1';
+const PROFILE_SUB_TAB_KEY = 'sara_profile_sub_tab_v1';
 const MIC_PERMISSION_GRANTED_KEY = 'sara_mic_allowed_v1';
 
 function scopedStorageKey(base: string, userId?: string): string {
@@ -679,8 +682,24 @@ export default function App() {
   const [guestSecondsLeft, setGuestSecondsLeft] = useState<number | null>(null);
 
   // Estado de Localização, Radar, Achar Meu Celular & Segundo Plano
-  const [activeBottomTab, setActiveBottomTab] = useState<'assistente' | 'mapa' | 'perfil'>('assistente');
-  const [profileSubTab, setProfileSubTab] = useState<ProfileSubTab>('perfil');
+  const [activeBottomTab, setActiveBottomTab] = useState<'assistente' | 'mapa' | 'perfil'>(() => {
+    try {
+      const saved = localStorage.getItem(ACTIVE_BOTTOM_TAB_KEY);
+      if (saved === 'assistente' || saved === 'mapa' || saved === 'perfil') return saved;
+    } catch {
+      // ignore
+    }
+    return 'assistente';
+  });
+  const [profileSubTab, setProfileSubTab] = useState<ProfileSubTab>(() => {
+    try {
+      const saved = localStorage.getItem(PROFILE_SUB_TAB_KEY);
+      if (saved === 'perfil' || saved === 'achar_celular' || saved === 'segundo_plano') return saved;
+    } catch {
+      // ignore
+    }
+    return 'perfil';
+  });
   const [appearOnMap, setAppearOnMap] = useState<boolean>(false);
   const [ghostMode, setGhostMode] = useState<boolean>(false);
   const [myCoords, setMyCoords] = useState<{
@@ -846,7 +865,16 @@ export default function App() {
     },
   ]);
 
-  const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [voiceEnabled, setVoiceEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(VOICE_ENABLED_KEY);
+      if (saved === 'false') return false;
+      if (saved === 'true') return true;
+    } catch {
+      // ignore
+    }
+    return true;
+  });
   const [voiceLevel, setVoiceLevel] = useState<VoiceLevel>(() =>
     loadInitialVoiceLevel(getSavedActiveSession())
   );
@@ -1036,7 +1064,21 @@ export default function App() {
 
   useEffect(() => {
     voiceEnabledRef.current = voiceEnabled;
+    try {
+      localStorage.setItem(VOICE_ENABLED_KEY, voiceEnabled ? 'true' : 'false');
+    } catch {
+      // ignore
+    }
   }, [voiceEnabled]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(ACTIVE_BOTTOM_TAB_KEY, activeBottomTab);
+      localStorage.setItem(PROFILE_SUB_TAB_KEY, profileSubTab);
+    } catch {
+      // ignore
+    }
+  }, [activeBottomTab, profileSubTab]);
 
   useEffect(() => {
     voiceLevelRef.current = voiceLevel;
@@ -1269,7 +1311,19 @@ export default function App() {
       setBgSettings(loadBackgroundSettings(newSession.userId));
       setReminders(loadBackgroundReminders(newSession.userId));
       setBubbleDismissed(false);
-      setActiveBottomTab('assistente');
+      try {
+        const savedTab = localStorage.getItem(ACTIVE_BOTTOM_TAB_KEY);
+        setActiveBottomTab(
+          savedTab === 'assistente' || savedTab === 'mapa' || savedTab === 'perfil'
+            ? savedTab
+            : 'assistente'
+        );
+        const savedVoice = localStorage.getItem(VOICE_ENABLED_KEY);
+        if (savedVoice === 'false') setVoiceEnabled(false);
+        else if (savedVoice === 'true') setVoiceEnabled(true);
+      } catch {
+        setActiveBottomTab('assistente');
+      }
 
       setSession(newSession);
 
@@ -9990,64 +10044,42 @@ Pedido do utilizador: ${activePrompt}`
   ]);
   startHandsFreeMicRef.current = startHandsFreeMic;
 
-  // Ligar o microfone AUTOMATICAMENTE ao abrir a SARA (com fallback silencioso na 1.ª interação se o browser bloquear antes de gesto)
+  // NÃO pedir permissão do microfone automaticamente ao abrir (evita bloqueio/popup no celular).
+  // Apenas verifica silenciosamente o estado já concedido no browser e guarda no localStorage;
+  // o pedido real só acontece quando o utilizador toca explicitamente no botão do microfone.
   useEffect(() => {
     if (!session) return;
     let cancelled = false;
-    let gestureRetryAttached = false;
-
-    const removeGestureListeners = () => {
-      if (!gestureRetryAttached) return;
-      gestureRetryAttached = false;
-      window.removeEventListener('pointerdown', onFirstGesture);
-      window.removeEventListener('keydown', onFirstGesture);
-      window.removeEventListener('touchstart', onFirstGesture);
-    };
-
-    const tryAutoEnableMic = async () => {
-      if (cancelled || shouldKeepListeningRef.current) {
-        removeGestureListeners();
-        return;
-      }
-      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) return;
+    const syncSilentMicPermission = async () => {
       try {
-        await acquireVoiceMicPermissionStream();
+        const perms = (navigator as Navigator & { permissions?: Permissions }).permissions;
+        if (!perms?.query) return;
+        const status = await perms.query({ name: 'microphone' as PermissionName });
         if (cancelled) return;
-        setMicErrorMsg(null);
-        setIsMicAllowedSaved(true);
-        try {
-          localStorage.setItem(MIC_PERMISSION_GRANTED_KEY, 'true');
-        } catch {
-          // ignore
+        if (status.state === 'granted') {
+          setIsMicAllowedSaved(true);
+          try {
+            localStorage.setItem(MIC_PERMISSION_GRANTED_KEY, 'true');
+          } catch {
+            // ignore
+          }
+        } else if (status.state === 'denied') {
+          setIsMicAllowedSaved(false);
+          try {
+            localStorage.removeItem(MIC_PERMISSION_GRANTED_KEY);
+          } catch {
+            // ignore
+          }
         }
-        startHandsFreeMic();
-        removeGestureListeners();
       } catch {
-        // Se o browser exigir gesto do utilizador antes de ligar o microfone, ativa automaticamente no 1.º toque/tecla
-        if (!cancelled && !gestureRetryAttached) {
-          gestureRetryAttached = true;
-          window.addEventListener('pointerdown', onFirstGesture, { once: true, passive: true });
-          window.addEventListener('keydown', onFirstGesture, { once: true, passive: true });
-          window.addEventListener('touchstart', onFirstGesture, { once: true, passive: true });
-        }
+        // browsers sem permissions.query('microphone') mantêm o valor guardado em localStorage
       }
     };
-
-    const onFirstGesture = () => {
-      gestureRetryAttached = false;
-      void tryAutoEnableMic();
-    };
-
-    const timer = setTimeout(() => {
-      void tryAutoEnableMic();
-    }, 350);
-
+    void syncSilentMicPermission();
     return () => {
       cancelled = true;
-      clearTimeout(timer);
-      removeGestureListeners();
     };
-  }, [session, startHandsFreeMic]);
+  }, [session]);
 
   const handleToggleMic = useCallback(async () => {
     if (isSaraSpeakingRef.current || isSaraActivelySpeaking()) {
@@ -10257,7 +10289,7 @@ Pedido do utilizador: ${activePrompt}`
   }
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#0A0A0F] text-white overflow-hidden">
+    <div className="h-[100dvh] w-full max-w-[100vw] flex flex-col bg-[#0A0A0F] text-white overflow-hidden">
       {/* Barra Superior */}
       <TopBar
         session={session}
