@@ -2906,10 +2906,199 @@ export function releasePersistentMicStream(): void {
   persistentMicStream = null;
 }
 
+export type TtsUnlockState = 'locked' | 'attempting' | 'unlocked' | 'error';
+
+export interface TtsDiagnosticEntry {
+  id: string;
+  timestamp: string;
+  level: 'info' | 'warn' | 'error';
+  message: string;
+  unlocked: boolean;
+  voicesCount: number;
+  selectedVoice: string;
+  speaking: boolean;
+  pending: boolean;
+  paused: boolean;
+}
+
+export interface TtsStatusSnapshot {
+  supported: boolean;
+  unlocked: boolean;
+  unlockState: TtsUnlockState;
+  voicesCount: number;
+  selectedVoice: string;
+  speaking: boolean;
+  pending: boolean;
+  paused: boolean;
+  silenced: boolean;
+  callMode: boolean;
+  lastError: string | null;
+}
+
+// Mantém referência global para o GC do Chrome Android não apagar utterances em andamento
+const globalActiveUtterances = new Set<SpeechSynthesisUtterance>();
+
+function anchorUtterance(u: SpeechSynthesisUtterance): void {
+  globalActiveUtterances.add(u);
+  if (typeof window !== 'undefined') {
+    (window as any).__saraActiveUtterance = u;
+    (window as any).__saraUtterancePool = Array.from(globalActiveUtterances);
+  }
+}
+
+function releaseUtterance(u: SpeechSynthesisUtterance): void {
+  globalActiveUtterances.delete(u);
+  if (typeof window !== 'undefined') {
+    if ((window as any).__saraActiveUtterance === u) {
+      const next = globalActiveUtterances.values().next().value || null;
+      (window as any).__saraActiveUtterance = next;
+    }
+    (window as any).__saraUtterancePool = Array.from(globalActiveUtterances);
+  }
+}
+
 let mobileAudioUnlocked = false;
 let mobileTtsUnlocked = false;
+let mobileTtsUnlockState: TtsUnlockState = 'locked';
+let ttsUnlockInFlight = false;
+let ttsLastError: string | null = null;
+const ttsDiagnosticLogs: TtsDiagnosticEntry[] = [];
+const ttsDiagnosticListeners = new Set<() => void>();
 
-export function unlockMobileAudio(): void {
+function formatTtsTimeNow(): string {
+  try {
+    return new Date().toLocaleTimeString('pt-PT', { hour12: false });
+  } catch {
+    return '00:00:00';
+  }
+}
+
+function notifyTtsDiagnosticListeners(): void {
+  ttsDiagnosticListeners.forEach((cb) => {
+    try {
+      cb();
+    } catch {
+      // ignore
+    }
+  });
+}
+
+function readRawTtsFlags(): {
+  supported: boolean;
+  voicesCount: number;
+  selectedVoice: string;
+  speaking: boolean;
+  pending: boolean;
+  paused: boolean;
+} {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    return {
+      supported: false,
+      voicesCount: 0,
+      selectedVoice: 'N/D',
+      speaking: false,
+      pending: false,
+      paused: false,
+    };
+  }
+  let voicesCount = 0;
+  try {
+    voicesCount = window.speechSynthesis.getVoices()?.length || 0;
+  } catch {
+    voicesCount = 0;
+  }
+  let speaking = false;
+  let pending = false;
+  let paused = false;
+  try {
+    speaking = Boolean(window.speechSynthesis.speaking);
+    pending = Boolean(window.speechSynthesis.pending);
+    paused = Boolean(window.speechSynthesis.paused);
+  } catch {
+    // ignore
+  }
+  const selected = cachedFemaleVoice
+    ? `${cachedFemaleVoice.name} (${cachedFemaleVoice.lang})`
+    : 'padrão (sistema)';
+  return {
+    supported: true,
+    voicesCount,
+    selectedVoice: selected,
+    speaking,
+    pending,
+    paused,
+  };
+}
+
+function pushTtsDiagnostic(level: 'info' | 'warn' | 'error', message: string): void {
+  const flags = readRawTtsFlags();
+  if (level === 'error') {
+    ttsLastError = message;
+  }
+  const entry: TtsDiagnosticEntry = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: formatTtsTimeNow(),
+    level,
+    message,
+    unlocked: mobileTtsUnlocked,
+    voicesCount: flags.voicesCount,
+    selectedVoice: flags.selectedVoice,
+    speaking: flags.speaking,
+    pending: flags.pending,
+    paused: flags.paused,
+  };
+  ttsDiagnosticLogs.unshift(entry);
+  if (ttsDiagnosticLogs.length > 25) {
+    ttsDiagnosticLogs.length = 25;
+  }
+  if (typeof console !== 'undefined') {
+    const line = `[SARA TTS] ${message} | unlocked=${entry.unlocked} | voices=${entry.voicesCount} | voice=${entry.selectedVoice} | s=${entry.speaking} p=${entry.pending} pa=${entry.paused}`;
+    if (level === 'error') console.error(line);
+    else if (level === 'warn') console.warn(line);
+    else console.info(line);
+  }
+  notifyTtsDiagnosticListeners();
+}
+
+export function isMobileTtsUnlocked(): boolean {
+  return mobileTtsUnlocked;
+}
+
+export function getTtsStatusSnapshot(): TtsStatusSnapshot {
+  const flags = readRawTtsFlags();
+  return {
+    supported: flags.supported,
+    unlocked: mobileTtsUnlocked,
+    unlockState: mobileTtsUnlockState,
+    voicesCount: flags.voicesCount,
+    selectedVoice: flags.selectedVoice,
+    speaking: flags.speaking,
+    pending: flags.pending,
+    paused: flags.paused,
+    silenced: saraSilenciada,
+    callMode: saraModoChamada,
+    lastError: ttsLastError,
+  };
+}
+
+export function getTtsDiagnosticLogs(): TtsDiagnosticEntry[] {
+  return ttsDiagnosticLogs.slice();
+}
+
+export function clearTtsDiagnosticLogs(): void {
+  ttsDiagnosticLogs.length = 0;
+  ttsLastError = null;
+  notifyTtsDiagnosticListeners();
+}
+
+export function subscribeTtsDiagnostics(cb: () => void): () => void {
+  ttsDiagnosticListeners.add(cb);
+  return () => {
+    ttsDiagnosticListeners.delete(cb);
+  };
+}
+
+export function unlockMobileAudio(forceRetry = false): void {
   if (typeof window === 'undefined') return;
   // 1. Criar ou retomar AudioContext dentro do gesto do utilizador
   try {
@@ -2919,7 +3108,14 @@ export function unlockMobileAudio(): void {
         speechKeepAliveAudioCtx = new AudioCtx();
       }
       if (speechKeepAliveAudioCtx.state === 'suspended') {
-        void speechKeepAliveAudioCtx.resume().catch(() => {});
+        void speechKeepAliveAudioCtx
+          .resume()
+          .then(() => {
+            if (speechKeepAliveAudioCtx?.state === 'running') {
+              mobileAudioUnlocked = true;
+            }
+          })
+          .catch(() => {});
       }
       if (!mobileAudioUnlocked && speechKeepAliveAudioCtx.state === 'running') {
         mobileAudioUnlocked = true;
@@ -2929,32 +3125,215 @@ export function unlockMobileAudio(): void {
     // ignore WebAudio errors
   }
 
-  // 2. Desbloquear speechSynthesis no Chrome Android com utterance vazia/curta no 1.º toque
+  // 2. Desbloquear speechSynthesis no Chrome Android com utterance silenciosa curta
   try {
-    if ('speechSynthesis' in window) {
-      // Pré-carrega vozes logo no toque
-      pickBestFemalePortugueseVoice();
-      if (!mobileTtsUnlocked && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
-        const primer = new SpeechSynthesisUtterance(' ');
-        primer.lang = 'pt-PT';
-        primer.volume = 0;
-        primer.rate = 1;
-        primer.pitch = 1;
-        primer.onend = () => {
-          mobileTtsUnlocked = true;
-        };
-        primer.onerror = () => {
-          mobileTtsUnlocked = true;
-        };
-        window.speechSynthesis.speak(primer);
-        mobileTtsUnlocked = true;
-      }
-      if (window.speechSynthesis.paused) {
+    if (!('speechSynthesis' in window)) {
+      mobileTtsUnlockState = 'error';
+      pushTtsDiagnostic('error', 'speechSynthesis não suportado neste navegador.');
+      return;
+    }
+
+    // Pré-carrega vozes logo no toque (sem bloquear se vier vazio)
+    pickBestFemalePortugueseVoice();
+
+    if (window.speechSynthesis.paused) {
+      try {
         window.speechSynthesis.resume();
+      } catch {
+        // ignore
+      }
+    }
+
+    const shouldPrime =
+      (!mobileTtsUnlocked && !ttsUnlockInFlight) || (forceRetry && !window.speechSynthesis.speaking);
+
+    if (shouldPrime && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+      ttsUnlockInFlight = true;
+      mobileTtsUnlockState = mobileTtsUnlocked ? 'unlocked' : 'attempting';
+      const primer = new SpeechSynthesisUtterance(' ');
+      primer.lang = 'pt-PT';
+      primer.volume = 0;
+      primer.rate = 1;
+      primer.pitch = 1;
+      anchorUtterance(primer);
+
+      let primerDone = false;
+      const finishPrimer = (ok: boolean, reason: string) => {
+        if (primerDone) return;
+        primerDone = true;
+        clearTimeout(primerTimer);
+        ttsUnlockInFlight = false;
+        releaseUtterance(primer);
+        if (ok) {
+          const wasUnlocked = mobileTtsUnlocked;
+          mobileTtsUnlocked = true;
+          mobileTtsUnlockState = 'unlocked';
+          if (!wasUnlocked) {
+            pushTtsDiagnostic('info', `Voz desbloqueada (${reason}).`);
+          } else {
+            notifyTtsDiagnosticListeners();
+          }
+        } else {
+          if (!mobileTtsUnlocked) {
+            mobileTtsUnlockState = 'error';
+          }
+          pushTtsDiagnostic('warn', `Desbloqueio de voz sem confirmação: ${reason}`);
+        }
+      };
+
+      const primerTimer = setTimeout(() => {
+        finishPrimer(false, 'timeout do primer silencioso (vai tentar no próximo toque)');
+      }, 2200);
+
+      primer.onstart = () => {
+        mobileTtsUnlocked = true;
+        mobileTtsUnlockState = 'unlocked';
+        notifyTtsDiagnosticListeners();
+      };
+      primer.onend = () => {
+        finishPrimer(true, 'primer onend');
+      };
+      primer.onerror = (ev: any) => {
+        const errKind = String(ev?.error || 'desconhecido');
+        if (errKind === 'canceled' || errKind === 'interrupted') {
+          finishPrimer(false, `primer ${errKind}`);
+        } else {
+          finishPrimer(false, `primer error=${errKind}`);
+        }
+      };
+
+      window.speechSynthesis.speak(primer);
+      notifyTtsDiagnosticListeners();
+    }
+  } catch (err: any) {
+    ttsUnlockInFlight = false;
+    mobileTtsUnlockState = 'error';
+    pushTtsDiagnostic('error', `Exceção ao desbloquear TTS: ${err?.message || String(err)}`);
+  }
+}
+
+export function testSaraVoice(phrase = 'Olá, eu sou a Sara'): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    pushTtsDiagnostic('error', 'Teste falhou: speechSynthesis indisponível neste navegador.');
+    return;
+  }
+
+  // Reaproveita o gesto do clique no botão "Testar voz" para garantir desbloqueio
+  try {
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (AudioCtx) {
+      if (!speechKeepAliveAudioCtx) {
+        speechKeepAliveAudioCtx = new AudioCtx();
+      }
+      if (speechKeepAliveAudioCtx.state === 'suspended') {
+        void speechKeepAliveAudioCtx.resume().catch(() => {});
       }
     }
   } catch {
-    // ignore TTS unlock errors
+    // ignore
+  }
+
+  const cleanText = String(phrase || 'Olá, eu sou a Sara').trim();
+  const voice = pickBestFemalePortugueseVoice();
+  const wasBusy = Boolean(window.speechSynthesis.speaking || window.speechSynthesis.pending);
+
+  pushTtsDiagnostic(
+    'info',
+    `Teste de voz iniciado: "${cleanText}"${saraSilenciada ? ' (aviso: Sara estava silenciada)' : ''}`
+  );
+
+  let keepAlive: ReturnType<typeof setInterval> | null = null;
+  let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+  let done = false;
+
+  const utterance = new SpeechSynthesisUtterance(cleanText);
+  utterance.lang = voice ? voice.lang || 'pt-PT' : 'pt-PT';
+  utterance.volume = 1;
+  utterance.rate = 1;
+  utterance.pitch = 1.03;
+  if (voice) {
+    utterance.voice = voice;
+  }
+  anchorUtterance(utterance);
+
+  const cleanup = () => {
+    if (done) return;
+    done = true;
+    if (keepAlive) {
+      clearInterval(keepAlive);
+      keepAlive = null;
+    }
+    if (safetyTimer) {
+      clearTimeout(safetyTimer);
+      safetyTimer = null;
+    }
+    releaseUtterance(utterance);
+    notifyTtsDiagnosticListeners();
+  };
+
+  utterance.onstart = () => {
+    mobileTtsUnlocked = true;
+    mobileTtsUnlockState = 'unlocked';
+    pushTtsDiagnostic('info', 'Teste de voz: reprodução iniciada (onstart).');
+  };
+  utterance.onpause = () => {
+    try {
+      if (window.speechSynthesis.paused) {
+        window.speechSynthesis.resume();
+      }
+    } catch {
+      // ignore
+    }
+  };
+  utterance.onend = () => {
+    pushTtsDiagnostic('info', 'Teste de voz concluído (onend).');
+    cleanup();
+  };
+  utterance.onerror = (ev: any) => {
+    pushTtsDiagnostic('error', `Teste de voz erro: ${String(ev?.error || 'desconhecido')}`);
+    cleanup();
+  };
+
+  safetyTimer = setTimeout(() => {
+    pushTtsDiagnostic('warn', 'Teste de voz: timeout de segurança (onend não disparou).');
+    cleanup();
+  }, 9000);
+
+  keepAlive = setInterval(() => {
+    if (done) {
+      if (keepAlive) clearInterval(keepAlive);
+      return;
+    }
+    try {
+      if (window.speechSynthesis.paused) {
+        window.speechSynthesis.resume();
+      }
+    } catch {
+      // ignore
+    }
+  }, 700);
+
+  const startSpeaking = () => {
+    try {
+      window.speechSynthesis.speak(utterance);
+      if (window.speechSynthesis.paused) {
+        window.speechSynthesis.resume();
+      }
+    } catch (err: any) {
+      pushTtsDiagnostic('error', `Exceção ao falar no teste: ${err?.message || String(err)}`);
+      cleanup();
+    }
+  };
+
+  if (wasBusy) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore
+    }
+    setTimeout(startSpeaking, 70);
+  } else {
+    startSpeaking();
   }
 }
 
@@ -3485,11 +3864,12 @@ export function resumirParaVoz(
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/<[^>]+>/g, ' ')
     .replace(/`[^`]*`/g, ' ')
-    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/\bwww\.\S+/gi, ' ')
     .replace(/\b(AIza[0-9A-Za-z\-_]{10,}|ghp_[0-9A-Za-z_]{10,}|github_pat_[0-9A-Za-z_]{10,})\b/g, ' ')
     .replace(/[*_~]/g, '')
-    .replace(/[#>|[\]{}()]/g, ' ')
-    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE00}-\u{FE0F}]/gu, '');
+    .replace(/[#>|[\]{}()=+^\\•▪▸►◆◇✓✔✗✘★☆➤➔→←↑↓]/g, ' ')
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE00}-\u{FE0F}\u{200D}]/gu, '');
 
   if (!options?.allowInfraMention) {
     cleaned = cleaned.replace(/\b(Firebase|sara_projetos|localStorage|pastas|estrutura de pastas)\b/gi, '');
@@ -4513,6 +4893,7 @@ function ensureVoicesLoadedListener(): void {
     pickBestFemalePortugueseVoice();
     const onVoices = () => {
       pickBestFemalePortugueseVoice();
+      pushTtsDiagnostic('info', 'Lista de vozes atualizada (voiceschanged).');
     };
     if (typeof window.speechSynthesis.addEventListener === 'function') {
       window.speechSynthesis.addEventListener('voiceschanged', onVoices);
@@ -4758,11 +5139,16 @@ export function speakAsSara(
 
   // Regra de Ouro do Silêncio: quando silenciada ou em Modo Chamada, não emite NENHUMA fala nem som (só desbloqueia com bypassSilence explícito do utilizador)
   if (!enabled || ((saraSilenciada || saraModoChamada) && !opts.bypassSilence)) {
+    pushTtsDiagnostic(
+      'warn',
+      `Fala ignorada: enabled=${enabled}, silenciada=${saraSilenciada}, modoChamada=${saraModoChamada}`
+    );
     opts.onFinished?.();
     return;
   }
 
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    pushTtsDiagnostic('error', 'speechSynthesis indisponível para falar.');
     opts.onFinished?.();
     return;
   }
@@ -4831,12 +5217,21 @@ export function speakAsSara(
     speakingStateListener?.(false);
     startSpeechKeepAlive();
 
-    window.speechSynthesis.cancel();
+    const wasSynthBusy = Boolean(window.speechSynthesis.speaking || window.speechSynthesis.pending);
+    if (wasSynthBusy) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
 
     const period = getTimePeriod();
     const voice = pickBestFemalePortugueseVoice();
+    const isMobile = isMobileSpeechClient();
     let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
     let activeChunkTimer: ReturnType<typeof setTimeout> | null = null;
+    let startDelayTimer: ReturnType<typeof setTimeout> | null = null;
     let finishedAll = false;
     let currentChunkIdx = 0;
     let recoveredSpeechFaultOnce = false;
@@ -4858,6 +5253,7 @@ export function speakAsSara(
       if (finishedAll) return;
       finishedAll = true;
       activeSpeakPauseFn = null;
+      if (startDelayTimer) clearTimeout(startDelayTimer);
       if (activeChunkTimer) clearTimeout(activeChunkTimer);
       if (keepAliveTimer) clearInterval(keepAliveTimer);
       clearActiveVoiceBufferFn?.();
@@ -4882,7 +5278,9 @@ export function speakAsSara(
       currentUtteranceNormalized = '';
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         try {
-          window.speechSynthesis.cancel();
+          if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+            window.speechSynthesis.cancel();
+          }
         } catch {
           // ignore
         }
@@ -4911,7 +5309,7 @@ export function speakAsSara(
       } catch {
         // ignore
       }
-    }, 1000);
+    }, 700);
 
     // Encadeia frases curtas sequencialmente sem nunca cortar no limite de ~15s do Chrome
     const speakChunkAt = (chunkIdx: number) => {
@@ -4926,37 +5324,46 @@ export function speakAsSara(
       const hasExcitement = chunkText.includes('!');
       const hasQuestion = chunkText.includes('?');
       const utterance = new SpeechSynthesisUtterance(chunkText);
+      const safeBaseRate = isMobile
+        ? Math.min(1.12, Math.max(0.95, customBaseRate))
+        : customBaseRate;
       utterance.lang = 'pt-PT';
       utterance.rate =
         period === 'night'
-          ? Math.max(0.85, customBaseRate - 0.03)
+          ? Math.max(0.9, safeBaseRate - 0.03)
           : hasExcitement
-          ? Math.min(1.38, customBaseRate + 0.03)
-          : customBaseRate;
+          ? Math.min(1.22, safeBaseRate + 0.03)
+          : safeBaseRate;
       utterance.pitch =
         (period === 'night' ? 1.0 : period === 'morning' ? 1.06 : 1.04) +
         (hasExcitement ? 0.04 : hasQuestion ? 0.03 : 0);
-      utterance.volume = period === 'night' ? 0.88 : 1.0;
+      utterance.volume = 1;
 
       if (voice) {
         utterance.voice = voice;
-        utterance.lang = voice.lang;
+        utterance.lang = voice.lang || 'pt-PT';
       }
 
+      anchorUtterance(utterance);
+
       let chunkDone = false;
-      const onChunkFinished = () => {
+      const onChunkFinished = (reason = 'end') => {
         if (chunkDone) return;
         chunkDone = true;
+        releaseUtterance(utterance);
         if (activeChunkTimer) {
           clearTimeout(activeChunkTimer);
           activeChunkTimer = null;
+        }
+        if (reason === 'timeout') {
+          pushTtsDiagnostic('warn', `Timeout de segurança no trecho ${chunkIdx + 1}/${speechChunks.length}.`);
         }
         if (mySpeechSeq !== currentSpeechSeq || finishedAll) {
           finalizeAllSpeech();
           return;
         }
         if (chunkIdx + 1 < speechChunks.length) {
-          setTimeout(() => speakChunkAt(chunkIdx + 1), 15);
+          setTimeout(() => speakChunkAt(chunkIdx + 1), 30);
         } else {
           finalizeAllSpeech();
         }
@@ -4964,11 +5371,14 @@ export function speakAsSara(
 
       utterance.onstart = () => {
         if (mySpeechSeq !== currentSpeechSeq || finishedAll) return;
+        mobileTtsUnlocked = true;
+        mobileTtsUnlockState = 'unlocked';
         speakingStateListener?.(true);
+        notifyTtsDiagnosticListeners();
       };
       utterance.onpause = () => {
         if (mySpeechSeq !== currentSpeechSeq || finishedAll) return;
-        // No Chrome Android, se o motor pausar sozinho durante frase longa, retoma automaticamente
+        // No Chrome Android, se o motor pausar sozinho durante frase longa, retoma sem devolver o microfone!
         try {
           if (saraEstaAFalar && window.speechSynthesis.paused) {
             setTimeout(() => {
@@ -4979,30 +5389,33 @@ export function speakAsSara(
                   // ignore
                 }
               }
-            }, 150);
+            }, 120);
           }
         } catch {
           // ignore
         }
-        speakingStateListener?.(false);
       };
       utterance.onresume = () => {
         if (mySpeechSeq !== currentSpeechSeq || finishedAll) return;
         speakingStateListener?.(true);
       };
-      utterance.onend = onChunkFinished;
+      utterance.onend = () => onChunkFinished('end');
       utterance.onerror = (ev: any) => {
         if (chunkDone) return;
-        const errKind = String(ev?.error || '');
+        const errKind = String(ev?.error || 'desconhecido');
         const wasDeliberateStop =
           mySpeechSeq !== currentSpeechSeq ||
           finishedAll ||
           !saraEstaAFalar ||
           errKind === 'canceled' ||
           errKind === 'interrupted';
+        if (!wasDeliberateStop) {
+          pushTtsDiagnostic('error', `Erro TTS ao falar: ${errKind}`);
+        }
         if (!wasDeliberateStop && !recoveredSpeechFaultOnce && chunkText.length > 6) {
           recoveredSpeechFaultOnce = true;
           chunkDone = true;
+          releaseUtterance(utterance);
           if (activeChunkTimer) {
             clearTimeout(activeChunkTimer);
             activeChunkTimer = null;
@@ -5020,17 +5433,33 @@ export function speakAsSara(
           setTimeout(() => speakChunkAt(chunkIdx), 120);
           return;
         }
-        onChunkFinished();
+        onChunkFinished('error');
       };
 
-      const chunkSafetyMs = Math.min(26000, Math.max(4200, chunkText.length * 115));
-      activeChunkTimer = setTimeout(onChunkFinished, chunkSafetyMs);
+      const chunkSafetyMs = Math.min(20000, Math.max(4200, chunkText.length * 115));
+      activeChunkTimer = setTimeout(() => onChunkFinished('timeout'), chunkSafetyMs);
 
-      window.speechSynthesis.speak(utterance);
+      try {
+        window.speechSynthesis.speak(utterance);
+        if (window.speechSynthesis.paused) {
+          window.speechSynthesis.resume();
+        }
+      } catch (err: any) {
+        pushTtsDiagnostic('error', `Exceção em speechSynthesis.speak: ${err?.message || String(err)}`);
+        onChunkFinished('error');
+      }
     };
 
-    speakChunkAt(0);
-  } catch {
+    if (wasSynthBusy) {
+      startDelayTimer = setTimeout(() => {
+        startDelayTimer = null;
+        speakChunkAt(0);
+      }, 70);
+    } else {
+      speakChunkAt(0);
+    }
+  } catch (err: any) {
+    pushTtsDiagnostic('error', `Erro inesperado em speakAsSara: ${err?.message || String(err)}`);
     stopSpeechKeepAlive();
     lastSaraSpeechEndedAt = Date.now();
     saraEstaAFalar = false;
@@ -5210,6 +5639,12 @@ export function createStreamingSpeechSession(
     typeof window === 'undefined' ||
     !('speechSynthesis' in window)
   ) {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      pushTtsDiagnostic(
+        'warn',
+        `Streaming de voz ignorado: enabled=${enabled}, silenciada=${saraSilenciada}, modoChamada=${saraModoChamada}`
+      );
+    }
     return {
       pushSentence: () => {},
       finish: () => {
@@ -5246,6 +5681,9 @@ export function createStreamingSpeechSession(
   const abortThisSession = () => {
     if (aborted || finalized) return;
     aborted = true;
+    if (activeItem?.utterance) {
+      releaseUtterance(activeItem.utterance);
+    }
     activeItem = null;
     if (keepAliveTimer) {
       clearInterval(keepAliveTimer);
@@ -5271,6 +5709,8 @@ export function createStreamingSpeechSession(
     return remaining;
   };
 
+  let cancelDeferredUntil = 0;
+
   const ensureSpeechModeLocked = () => {
     if (!synthStarted) {
       synthStarted = true;
@@ -5280,9 +5720,11 @@ export function createStreamingSpeechSession(
       bargeInAckActive = false;
       bargeInAckNormalized = '';
       startSpeechKeepAlive();
+      speakingStateListener?.(true);
       try {
         if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
           window.speechSynthesis.cancel();
+          cancelDeferredUntil = Date.now() + 70;
         }
       } catch {
         // ignore
@@ -5302,7 +5744,7 @@ export function createStreamingSpeechSession(
         } catch {
           // ignore
         }
-      }, 1000);
+      }, 700);
     }
   };
 
@@ -5360,23 +5802,27 @@ export function createStreamingSpeechSession(
   const buildUtterance = (cleanText: string): SpeechSynthesisUtterance => {
     const period = getTimePeriod();
     const voice = pickBestFemalePortugueseVoice();
+    const isMobile = isMobileSpeechClient();
     const hasExcitement = cleanText.includes('!');
     const hasQuestion = cleanText.includes('?');
     const utterance = new SpeechSynthesisUtterance(cleanText);
+    const safeBaseRate = isMobile
+      ? Math.min(1.12, Math.max(0.95, customBaseRate))
+      : customBaseRate;
     utterance.lang = 'pt-PT';
     utterance.rate =
       period === 'night'
-        ? Math.max(0.85, customBaseRate - 0.03)
+        ? Math.max(0.9, safeBaseRate - 0.03)
         : hasExcitement
-        ? Math.min(1.38, customBaseRate + 0.03)
-        : customBaseRate;
+        ? Math.min(1.22, safeBaseRate + 0.03)
+        : safeBaseRate;
     utterance.pitch =
       (period === 'night' ? 1.0 : period === 'morning' ? 1.06 : 1.04) +
       (hasExcitement ? 0.04 : hasQuestion ? 0.03 : 0);
-    utterance.volume = period === 'night' ? 0.88 : 1.0;
+    utterance.volume = 1;
     if (voice) {
       utterance.voice = voice;
-      utterance.lang = voice.lang;
+      utterance.lang = voice.lang || 'pt-PT';
     }
     return utterance;
   };
@@ -5390,18 +5836,24 @@ export function createStreamingSpeechSession(
       ensureSpeechModeLocked();
       activeInSynth = 1;
       activeItem = item;
+      anchorUtterance(item.utterance);
       let itemDone = false;
 
-      const safetyMs = Math.min(26000, Math.max(4200, item.text.length * 115));
+      const safetyMs = Math.min(20000, Math.max(4200, item.text.length * 115));
       let safetyTimer: ReturnType<typeof setTimeout>;
 
-      const finishItem = () => {
+      const finishItem = (reason = 'end') => {
         if (itemDone) return;
         itemDone = true;
+        releaseUtterance(item.utterance);
         clearTimeout(safetyTimer);
         activeTimers.delete(safetyTimer);
         activeInSynth = 0;
         if (activeItem === item) activeItem = null;
+
+        if (reason === 'timeout') {
+          pushTtsDiagnostic('warn', 'Timeout de segurança no streaming de voz (retornando a ouvir).');
+        }
 
         if (aborted || finalized || mySeq !== currentSpeechSeq) return;
 
@@ -5412,20 +5864,41 @@ export function createStreamingSpeechSession(
         }
       };
 
-      safetyTimer = setTimeout(finishItem, safetyMs);
+      safetyTimer = setTimeout(() => finishItem('timeout'), safetyMs);
       activeTimers.add(safetyTimer);
 
       item.utterance.onstart = () => {
         if (aborted || finalized || mySeq !== currentSpeechSeq) return;
+        mobileTtsUnlocked = true;
+        mobileTtsUnlockState = 'unlocked';
         saraEstaAFalar = true;
         currentUtteranceNormalized = normalizeForRepeatCheck(item.text);
         recordSpokenEcho(item.text);
         speakingStateListener?.(true);
+        notifyTtsDiagnosticListeners();
       };
-      item.utterance.onend = finishItem;
+      item.utterance.onpause = () => {
+        if (aborted || finalized || mySeq !== currentSpeechSeq) return;
+        try {
+          if (saraEstaAFalar && window.speechSynthesis.paused) {
+            setTimeout(() => {
+              if (!aborted && !finalized && mySeq === currentSpeechSeq && saraEstaAFalar && window.speechSynthesis.paused) {
+                try {
+                  window.speechSynthesis.resume();
+                } catch {
+                  // ignore
+                }
+              }
+            }, 120);
+          }
+        } catch {
+          // ignore
+        }
+      };
+      item.utterance.onend = () => finishItem('end');
       item.utterance.onerror = (ev: any) => {
         if (itemDone) return;
-        const errKind = String(ev?.error || '');
+        const errKind = String(ev?.error || 'desconhecido');
         const deliberate =
           aborted ||
           finalized ||
@@ -5434,9 +5907,14 @@ export function createStreamingSpeechSession(
           errKind === 'canceled' ||
           errKind === 'interrupted';
 
+        if (!deliberate) {
+          pushTtsDiagnostic('error', `Erro TTS (stream): ${errKind}`);
+        }
+
         if (!deliberate && !recoveredStreamFaultOnce && item.text.length > 6) {
           recoveredStreamFaultOnce = true;
           itemDone = true;
+          releaseUtterance(item.utterance);
           clearTimeout(safetyTimer);
           activeTimers.delete(safetyTimer);
           activeInSynth = 0;
@@ -5458,13 +5936,31 @@ export function createStreamingSpeechSession(
           activeTimers.add(recTimer);
           return;
         }
-        finishItem();
+        finishItem('error');
       };
 
-      try {
-        window.speechSynthesis.speak(item.utterance);
-      } catch {
-        finishItem();
+      const dispatchSpeak = () => {
+        if (itemDone || aborted || finalized || mySeq !== currentSpeechSeq) return;
+        try {
+          window.speechSynthesis.speak(item.utterance);
+          if (window.speechSynthesis.paused) {
+            window.speechSynthesis.resume();
+          }
+        } catch (err: any) {
+          pushTtsDiagnostic('error', `Exceção TTS (stream): ${err?.message || String(err)}`);
+          finishItem('error');
+        }
+      };
+
+      const waitMs = Math.max(0, cancelDeferredUntil - Date.now());
+      if (waitMs > 0) {
+        const deferTimer = setTimeout(() => {
+          activeTimers.delete(deferTimer);
+          dispatchSpeak();
+        }, waitMs);
+        activeTimers.add(deferTimer);
+      } else {
+        dispatchSpeak();
       }
     }
   };

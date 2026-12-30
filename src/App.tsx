@@ -227,6 +227,7 @@ import {
   interruptSaraAndListen,
   isAssistantExplanationIntent,
   isMobileSpeechClient,
+  isMobileTtsUnlocked,
   isProbableSaraEcho,
   isSaraActivelySpeaking,
   isSaraCallMode as isSaraCallModeFlag,
@@ -2161,17 +2162,23 @@ export default function App() {
       setUnreadAlertsCount(0);
     }
 
-    const handleFirstGesture = () => {
+    const handleAnyGestureUnlock = () => {
+      if (isMobileTtsUnlocked()) {
+        window.removeEventListener('pointerdown', handleAnyGestureUnlock);
+        window.removeEventListener('touchend', handleAnyGestureUnlock);
+        window.removeEventListener('keydown', handleAnyGestureUnlock);
+        return;
+      }
       unlockMobileAudio();
     };
 
-    window.addEventListener('pointerdown', handleFirstGesture, { once: true, passive: true });
-    window.addEventListener('touchend', handleFirstGesture, { once: true, passive: true });
-    window.addEventListener('keydown', handleFirstGesture, { once: true, passive: true });
+    window.addEventListener('pointerdown', handleAnyGestureUnlock, { passive: true });
+    window.addEventListener('touchend', handleAnyGestureUnlock, { passive: true });
+    window.addEventListener('keydown', handleAnyGestureUnlock, { passive: true });
     return () => {
-      window.removeEventListener('pointerdown', handleFirstGesture);
-      window.removeEventListener('touchend', handleFirstGesture);
-      window.removeEventListener('keydown', handleFirstGesture);
+      window.removeEventListener('pointerdown', handleAnyGestureUnlock);
+      window.removeEventListener('touchend', handleAnyGestureUnlock);
+      window.removeEventListener('keydown', handleAnyGestureUnlock);
     };
   }, [session?.sessionId]);
 
@@ -10236,7 +10243,7 @@ Pedido do utilizador: ${activePrompt}`
 
   const handleToggleMic = useCallback(async () => {
     // Desbloquear sempre AudioContext + speechSynthesis dentro deste toque do utilizador
-    unlockMobileAudio();
+    unlockMobileAudio(true);
 
     // No celular: MODO CONVERSA CONTÍNUA (MediaRecorder + VAD + transcrição Gemini)
     if (isMobileSpeechClient()) {

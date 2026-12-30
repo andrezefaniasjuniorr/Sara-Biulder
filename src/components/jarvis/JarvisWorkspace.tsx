@@ -127,8 +127,11 @@ import type {
   SaraUserIdentityPayload,
 } from '../../types/auth';
 import {
+  clearTtsDiagnosticLogs,
   createStreamingSpeechSession,
   getBackgroundBuildAckSpeech,
+  getTtsDiagnosticLogs,
+  getTtsStatusSnapshot,
   getVoiceReadingStatus,
   hasPausedSaraSpeech,
   inferDomainFromText,
@@ -141,10 +144,14 @@ import {
   speakAsSara,
   startVoiceReading,
   stopVoiceReading,
+  subscribeTtsDiagnostics,
   subscribeVoiceReadingStatus,
+  testSaraVoice,
   isSaraCallMode,
   isSecureContextForMic,
   unlockMobileAudio,
+  type TtsDiagnosticEntry,
+  type TtsStatusSnapshot,
   type VoiceCommandAction,
   type VoiceReadingStatus,
 } from '../../utils/voiceService';
@@ -898,6 +905,16 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   const [readingStatus, setReadingStatus] = useState<VoiceReadingStatus>(() =>
     getVoiceReadingStatus()
   );
+  const [ttsStatus, setTtsStatus] = useState<TtsStatusSnapshot>(() => getTtsStatusSnapshot());
+  const [ttsLogs, setTtsLogs] = useState<TtsDiagnosticEntry[]>(() => getTtsDiagnosticLogs());
+  useEffect(() => {
+    const refreshTts = () => {
+      setTtsStatus(getTtsStatusSnapshot());
+      setTtsLogs(getTtsDiagnosticLogs());
+    };
+    refreshTts();
+    return subscribeTtsDiagnostics(refreshTts);
+  }, []);
   const [musicElapsedSec, setMusicElapsedSec] = useState(0);
   const [isPanelOpen, setIsPanelOpen] = useState(false);
   const [mobileSection, setMobileSection] = useState<'stage' | 'hud' | 'log'>(() => {
@@ -7172,6 +7189,85 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
 
             {/* Log Tempo Real de Comunicação */}
             <div className="flex-1 min-h-0 overflow-y-auto sara-scroll p-2.5 space-y-2">
+              <div className="p-2.5 rounded-2xl bg-[#071022] border border-cyan-400/35 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
+                  <span className="text-cyan-300 font-bold tracking-wider uppercase flex items-center gap-1.5">
+                    <Volume2 className="w-3.5 h-3.5" />
+                    Áudio / TTS
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        testSaraVoice('Olá, eu sou a Sara');
+                        setTtsStatus(getTtsStatusSnapshot());
+                        setTtsLogs(getTtsDiagnosticLogs());
+                      }}
+                      className="px-2 py-0.5 rounded-lg bg-cyan-500/20 border border-cyan-400/50 text-cyan-100 hover:bg-cyan-500/30 font-bold cursor-pointer"
+                    >
+                      Testar voz
+                    </button>
+                    {ttsLogs.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          clearTtsDiagnosticLogs();
+                          setTtsStatus(getTtsStatusSnapshot());
+                          setTtsLogs([]);
+                        }}
+                        className="text-slate-400 hover:text-rose-300 cursor-pointer"
+                      >
+                        Limpar
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-1 text-[10px] font-mono leading-tight">
+                  <div className="px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-200">
+                    Desbloqueada:{' '}
+                    <span className={ttsStatus.unlocked ? 'text-emerald-300 font-bold' : 'text-amber-300 font-bold'}>
+                      {ttsStatus.unlocked ? 'Sim' : ttsStatus.unlockState === 'attempting' ? 'A tentar' : 'Não'}
+                    </span>
+                  </div>
+                  <div className="px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-200">
+                    Som SARA:{' '}
+                    <span className={voiceEnabled && !ttsStatus.silenced && !ttsStatus.callMode ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
+                      {!voiceEnabled ? 'Off' : ttsStatus.silenced ? 'Mutado' : ttsStatus.callMode ? 'Chamada' : 'On'}
+                    </span>
+                  </div>
+                  <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-300 break-words">
+                    Vozes: <span className="text-cyan-200 font-bold">{ttsStatus.voicesCount}</span> •{' '}
+                    <span className="text-slate-100">{ttsStatus.selectedVoice}</span>
+                  </div>
+                  <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-300 tabular-nums">
+                    speaking: <span className="text-cyan-200">{String(ttsStatus.speaking)}</span> • pending:{' '}
+                    <span className="text-cyan-200">{String(ttsStatus.pending)}</span> • paused:{' '}
+                    <span className="text-amber-200">{String(ttsStatus.paused)}</span>
+                  </div>
+                </div>
+                {ttsLogs.length > 0 && (
+                  <div className="space-y-1 max-h-36 overflow-y-auto sara-scroll pr-0.5">
+                    {ttsLogs.map((l) => (
+                      <div
+                        key={l.id}
+                        className={`px-2 py-1 rounded-lg border text-[10px] font-mono leading-snug break-words ${
+                          l.level === 'error'
+                            ? 'bg-rose-500/10 border-rose-400/40 text-rose-100'
+                            : l.level === 'warn'
+                            ? 'bg-amber-500/10 border-amber-400/35 text-amber-100'
+                            : 'bg-emerald-500/10 border-emerald-400/25 text-emerald-100'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[9px] text-slate-300">
+                          <span className="uppercase font-bold">{l.level}</span>
+                          <span className="tabular-nums">{l.timestamp}</span>
+                        </div>
+                        <div>{l.message}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
               {voiceDiagnostics.length > 0 && (
                 <div className="p-2.5 rounded-2xl bg-[#071022] border border-amber-400/35 space-y-1.5">
                   <div className="flex items-center justify-between text-[10px] font-mono">
