@@ -398,12 +398,44 @@ async function startServer() {
         const feed = await fetchHudLiveFeedNode();
         return res.json(feed);
       }
+      if (req.body?.action === 'transcribe_audio') {
+        const headerKey = req.headers['x-gemini-api-key'];
+        const customKey = typeof headerKey === 'string' ? headerKey : undefined;
+        const result = await transcribeAudioNode(req.body || {}, customKey);
+        return res.json(result);
+      }
       const headerKey = req.headers['x-gemini-api-key'];
       const customKey = typeof headerKey === 'string' ? headerKey : undefined;
       const ai = getGeminiClient(customKey);
       const result = await runJarvisAssistant(ai, req.body);
       res.json(result);
     } catch (err: any) {
+      if (req.body?.action === 'transcribe_audio') {
+        const authFail = isAuthCredentialError(err);
+        const status = authFail
+          ? 401
+          : Number(err?.status) >= 400 && Number(err?.status) < 600
+          ? Number(err.status)
+          : 500;
+        const apiError = String(
+          err?.rawApiError || err?.message || 'Erro desconhecido ao transcrever.'
+        );
+        const diagnostics = err?.diagnostics || {};
+        return res.status(status).json({
+          ok: false,
+          error: apiError,
+          apiError,
+          httpStatus: status,
+          modelTried: err?.modelTried || diagnostics?.modelTried || null,
+          receivedMimeType: diagnostics?.receivedMimeType || req.body?.mimeType || null,
+          recordedMimeType: diagnostics?.recordedMimeType || req.body?.recordedMimeType || null,
+          sizeKb: diagnostics?.sizeKb ?? null,
+          durationMs: diagnostics?.durationMs ?? req.body?.durationMs ?? null,
+          attempts: diagnostics?.attempts || [],
+          retryable: !authFail && status >= 500,
+          code: authFail ? 'AUTH_INVALID' : undefined,
+        });
+      }
       console.error('Erro /api/jarvis:', err);
       const isOwner = Boolean(req.body?.userIdentity?.isOwner);
       const authFail = isAuthCredentialError(err);

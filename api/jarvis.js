@@ -5,10 +5,16 @@ import {
   isAuthCredentialError,
   runJarvisAssistant,
   searchYouTubeTrackNode,
+  transcribeAudioNode,
 } from './_saraCore.js';
 
 export const config = {
   maxDuration: 60,
+  api: {
+    bodyParser: {
+      sizeLimit: '15mb',
+    },
+  },
 };
 
 export default async function handler(req, res) {
@@ -32,6 +38,12 @@ export default async function handler(req, res) {
       const feed = await fetchHudLiveFeedNode();
       return res.status(200).json(feed);
     }
+    if (req.body?.action === 'transcribe_audio') {
+      const headerKey = req.headers['x-gemini-api-key'];
+      const customKey = typeof headerKey === 'string' ? headerKey : undefined;
+      const result = await transcribeAudioNode(req.body || {}, customKey);
+      return res.status(200).json(result);
+    }
 
     const headerKey = req.headers['x-gemini-api-key'];
     const customKey = typeof headerKey === 'string' ? headerKey : undefined;
@@ -39,6 +51,30 @@ export default async function handler(req, res) {
     const result = await runJarvisAssistant(ai, req.body);
     return res.status(200).json(result);
   } catch (err) {
+    if (req.body?.action === 'transcribe_audio') {
+      const authFail = isAuthCredentialError(err);
+      const status = authFail
+        ? 401
+        : Number(err?.status) >= 400 && Number(err?.status) < 600
+        ? Number(err.status)
+        : 500;
+      const apiError = String(err?.rawApiError || err?.message || 'Erro desconhecido ao transcrever.');
+      const diagnostics = err?.diagnostics || {};
+      return res.status(status).json({
+        ok: false,
+        error: apiError,
+        apiError,
+        httpStatus: status,
+        modelTried: err?.modelTried || diagnostics?.modelTried || null,
+        receivedMimeType: diagnostics?.receivedMimeType || req.body?.mimeType || null,
+        recordedMimeType: diagnostics?.recordedMimeType || req.body?.recordedMimeType || null,
+        sizeKb: diagnostics?.sizeKb ?? null,
+        durationMs: diagnostics?.durationMs ?? req.body?.durationMs ?? null,
+        attempts: diagnostics?.attempts || [],
+        retryable: !authFail && status >= 500,
+        code: authFail ? 'AUTH_INVALID' : undefined,
+      });
+    }
     console.error('Erro /api/jarvis:', err);
     const isOwner = Boolean(req.body?.userIdentity?.isOwner);
     const authFail = isAuthCredentialError(err);

@@ -10288,13 +10288,19 @@ Pedido do utilizador: ${activePrompt}`
         },
         onDiagnostic: (entry) => {
           setVoiceDiagnostics((prev) => [entry, ...prev].slice(0, 15));
-          const summary = `[Voz/Transcrição] ${entry.ok ? 'OK' : 'ERRO'} | HTTP ${
-            entry.httpStatus ?? 'ERR'
-          } | gravado=${entry.recordedMimeType} | enviado=${entry.sentMimeType}${
-            entry.convertedToWav ? ' (WAV 16kHz)' : ''
-          } | ${entry.sizeKb}KB | ${entry.durationSec}s | ${entry.model}${
-            entry.error ? ` | ${entry.error}` : entry.transcript ? ` | "${entry.transcript}"` : ''
-          }`;
+          const summary = `[Voz/Transcrição] ${entry.ok ? 'OK' : 'ERRO'} | ${entry.method} ${
+            entry.url
+          } | HTTP ${entry.httpStatus ?? 'ERR'} | gravado=${entry.recordedMimeType} | enviado=${
+            entry.sentMimeType
+          }${entry.convertedToWav ? ' (WAV 16kHz)' : ''} | ${entry.sizeKb}KB | ${
+            entry.durationSec
+          }s | ${entry.model}${
+            entry.error
+              ? ` | erro=${entry.error}`
+              : entry.transcript
+              ? ` | "${entry.transcript}"`
+              : ''
+          }${entry.responseBody ? ` | resp=${entry.responseBody}` : ''}`;
           addConsoleLog(entry.ok ? 'info' : 'error', summary);
         },
         onBargeIn: () => {

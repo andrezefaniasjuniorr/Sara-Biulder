@@ -264,6 +264,8 @@ interface JarvisWorkspaceProps {
     id: string;
     timestamp: string;
     ok: boolean;
+    url: string;
+    method: string;
     httpStatus: number | null;
     recordedMimeType: string;
     sentMimeType: string;
@@ -272,6 +274,7 @@ interface JarvisWorkspaceProps {
     durationSec: number;
     model: string;
     attempt: number;
+    responseBody?: string;
     error?: string;
     transcript?: string;
   }>;
@@ -7197,9 +7200,12 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                       >
                         <div className="flex items-center justify-between gap-2 font-bold mb-0.5">
                           <span>
-                            {d.ok ? 'OK' : 'ERRO'} • HTTP {d.httpStatus ?? 'ERR'} • {d.model}
+                            {d.ok ? 'OK' : 'ERRO'} • {d.method} • HTTP {d.httpStatus ?? 'ERR'} • {d.model}
                           </span>
                           <span className="text-slate-300 tabular-nums shrink-0">{d.timestamp}</span>
+                        </div>
+                        <div className="text-cyan-200/90 break-all">
+                          URL: {d.url}
                         </div>
                         <div className="text-slate-200/90">
                           Gravado: {d.recordedMimeType} → Enviado: {d.sentMimeType}
@@ -7209,7 +7215,12 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                           Tamanho: {d.sizeKb} KB • Duração: {d.durationSec}s • Tentativa: {d.attempt}
                         </div>
                         {d.error && (
-                          <div className="mt-0.5 text-rose-200 break-words">{d.error}</div>
+                          <div className="mt-0.5 text-rose-200 break-words">Erro: {d.error}</div>
+                        )}
+                        {d.responseBody && !d.ok && d.responseBody !== d.error && (
+                          <div className="mt-0.5 text-amber-200/90 break-all">
+                            Resposta: {d.responseBody}
+                          </div>
                         )}
                         {d.transcript && (
                           <div className="mt-0.5 text-emerald-200 break-words">“{d.transcript}”</div>

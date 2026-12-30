@@ -1330,4 +1330,271 @@ REGRAS: PROIBIDO URLs/links; PROIBIDO template genérico de 4 caixas (Fonte/Meio
   };
 }
 
+const EDGE_ALLOWED_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/aac',
+  'audio/x-m4a',
+  'audio/m4a',
+  'audio/flac',
+]);
+
+const EDGE_MAX_AUDIO_BASE64_CHARS = 14_000_000;
+const EDGE_TRANSCRIBE_PROMPT =
+  'Transcreve exatamente em português o que foi dito. Devolve só a transcrição.';
+const EDGE_TRANSCRIBE_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-flash-latest',
+  'gemini-3.5-flash',
+  'gemini-3.1-flash-lite',
+  'gemini-4-hydrogen',
+];
+
+function normalizeEdgeAudioMime(rawMime) {
+  const base = String(rawMime || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  if (!EDGE_ALLOWED_AUDIO_MIMES.has(base)) return null;
+  if (base === 'audio/m4a' || base === 'audio/x-m4a') return 'audio/mp4';
+  if (base === 'audio/x-wav') return 'audio/wav';
+  return base;
+}
+
+function cleanEdgeTranscript(rawText) {
+  let clean = String(rawText || '').trim();
+  if (!clean) return '';
+  clean = clean.replace(/^["'“”‘’]+|["'“”‘’]+$/g, '').trim();
+  if (
+    /^[\[\(]?\s*(sil[eê]ncio|ru[ií]do|m[uú]sica|inaud[ií]vel|blank_audio|sem fala|nada|vazio|\.{2,}|…+)\s*[\]\)]?[.!?]*$/i.test(
+      clean
+    )
+  ) {
+    return '';
+  }
+  const alnum = clean.replace(/[^\p{L}\p{N}]/gu, '');
+  if (alnum.length < 2) return '';
+  return clean;
+}
+
+export async function transcribeAudioEdge(apiKeysInput, body = {}) {
+  const apiKeys = (Array.isArray(apiKeysInput) ? apiKeysInput : [apiKeysInput])
+    .map((k) => String(k || '').trim())
+    .filter(Boolean);
+  if (apiKeys.length === 0) {
+    const err = new Error('CHAVE_NUCLEO_MISSING');
+    err.status = 401;
+    err.rawApiError = 'Chave da API Gemini não configurada no servidor.';
+    throw err;
+  }
+
+  const rawAudio = String(body?.audioBase64 || '').trim();
+  const dataUrlMatch = rawAudio.match(/^data:([^;]+);base64,(.+)$/s);
+  const base64Data = (dataUrlMatch ? dataUrlMatch[2] : rawAudio).replace(/\s+/g, '');
+  const sizeKb = Number(((Math.floor((base64Data.length * 3) / 4)) / 1024).toFixed(1));
+  const durationMs = Number.isFinite(Number(body?.durationMs))
+    ? Math.max(0, Math.round(Number(body.durationMs)))
+    : null;
+  const rawMimeInput = String(
+    body?.mimeType || (dataUrlMatch ? dataUrlMatch[1] : '') || ''
+  ).trim();
+  const recordedMimeType = String(body?.recordedMimeType || rawMimeInput || 'desconhecido').trim();
+
+  if (!base64Data || base64Data.length < 200) {
+    return {
+      ok: true,
+      transcript: '',
+      empty: true,
+      sizeKb,
+      durationMs,
+      receivedMimeType: rawMimeInput || 'vazio',
+      recordedMimeType,
+      attempts: [],
+    };
+  }
+
+  if (base64Data.length > EDGE_MAX_AUDIO_BASE64_CHARS) {
+    const err = new Error(`Áudio demasiado grande (${sizeKb} KB). Limite máximo: 10 MB.`);
+    err.status = 413;
+    err.rawApiError = err.message;
+    err.diagnostics = { sizeKb, durationMs, receivedMimeType: rawMimeInput, recordedMimeType };
+    throw err;
+  }
+
+  if (!/^[A-Za-z0-9+/=]+$/.test(base64Data)) {
+    const err = new Error('Base64 de áudio inválido (caracteres inesperados ou prefixo não removido).');
+    err.status = 400;
+    err.rawApiError = err.message;
+    err.diagnostics = { sizeKb, durationMs, receivedMimeType: rawMimeInput, recordedMimeType };
+    throw err;
+  }
+
+  const mimeType = normalizeEdgeAudioMime(rawMimeInput);
+  if (!mimeType) {
+    const err = new Error(
+      `Tipo MIME não suportado pelo Gemini: "${rawMimeInput || 'vazio'}" (gravado: "${recordedMimeType}").`
+    );
+    err.status = 400;
+    err.rawApiError = err.message;
+    err.diagnostics = { sizeKb, durationMs, receivedMimeType: rawMimeInput, recordedMimeType };
+    throw err;
+  }
+
+  const attempts = [];
+  let lastErrorText = '';
+  let lastStatus = 502;
+  let lastModel = '';
+  let isAuthFailure = false;
+
+  const callModelOnce = async (apiKey, model) => {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:generateContent`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 18000);
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { inlineData: { mimeType, data: base64Data } },
+                { text: EDGE_TRANSCRIBE_PROMPT },
+              ],
+            },
+          ],
+        }),
+        signal: controller.signal,
+      });
+      const rawText = await resp.text();
+      if (!resp.ok) {
+        const lower = rawText.toLowerCase();
+        const authErr =
+          resp.status === 401 ||
+          lower.includes('unauthenticated') ||
+          lower.includes('api_key_invalid') ||
+          lower.includes('bound service account is deleted');
+        return {
+          ok: false,
+          status: resp.status,
+          error: rawText.replace(/\s+/g, ' ').trim().slice(0, 600) || `HTTP ${resp.status}`,
+          authErr,
+        };
+      }
+      const parsed = safeParseJson(rawText);
+      const parts = parsed?.candidates?.[0]?.content?.parts || [];
+      const textOut = parts
+        .map((p) => (typeof p?.text === 'string' ? p.text : ''))
+        .join('')
+        .trim();
+      return {
+        ok: true,
+        status: resp.status,
+        transcript: cleanEdgeTranscript(textOut),
+      };
+    } catch (fetchErr) {
+      return {
+        ok: false,
+        status: fetchErr?.name === 'AbortError' ? 504 : 502,
+        error: String(fetchErr?.message || fetchErr || 'Erro de rede'),
+        authErr: false,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  for (const model of EDGE_TRANSCRIBE_MODELS) {
+    lastModel = model;
+    for (let k = 0; k < apiKeys.length; k++) {
+      const apiKey = apiKeys[k];
+      const res1 = await callModelOnce(apiKey, model);
+      if (res1.ok) {
+        attempts.push({ model, ok: true, empty: !res1.transcript });
+        if (res1.transcript) {
+          return {
+            ok: true,
+            transcript: res1.transcript,
+            empty: false,
+            model,
+            receivedMimeType: mimeType,
+            recordedMimeType,
+            sizeKb,
+            durationMs,
+            attempts,
+          };
+        }
+        // Resposta vazia: tenta mais 1 vez no mesmo modelo
+        const res2 = await callModelOnce(apiKey, model);
+        if (res2.ok) {
+          attempts.push({ model: `${model} (retry)`, ok: true, empty: !res2.transcript });
+          if (res2.transcript) {
+            return {
+              ok: true,
+              transcript: res2.transcript,
+              empty: false,
+              model,
+              receivedMimeType: mimeType,
+              recordedMimeType,
+              sizeKb,
+              durationMs,
+              attempts,
+            };
+          }
+        }
+        break;
+      }
+
+      lastStatus = res1.status || 502;
+      lastErrorText = res1.error || `HTTP ${lastStatus}`;
+      isAuthFailure = Boolean(res1.authErr);
+      attempts.push({ model, ok: false, status: lastStatus, error: lastErrorText });
+      if (!isAuthFailure) {
+        break;
+      }
+    }
+    if (isAuthFailure) break;
+  }
+
+  if (lastErrorText) {
+    const err = new Error(lastErrorText);
+    err.status = isAuthFailure ? 401 : lastStatus || 502;
+    err.isAuthError = isAuthFailure;
+    err.rawApiError = lastErrorText;
+    err.modelTried = lastModel;
+    err.diagnostics = {
+      modelTried: lastModel,
+      receivedMimeType: mimeType,
+      recordedMimeType,
+      sizeKb,
+      durationMs,
+      attempts,
+    };
+    throw err;
+  }
+
+  return {
+    ok: true,
+    transcript: '',
+    empty: true,
+    model: lastModel,
+    receivedMimeType: mimeType,
+    recordedMimeType,
+    sizeKb,
+    durationMs,
+    attempts,
+  };
+}
+
 

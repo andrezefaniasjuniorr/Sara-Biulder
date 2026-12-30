@@ -6,6 +6,8 @@ export interface TranscriptionDiagnosticEntry {
   id: string;
   timestamp: string;
   ok: boolean;
+  url: string;
+  method: string;
   httpStatus: number | null;
   recordedMimeType: string;
   sentMimeType: string;
@@ -14,6 +16,7 @@ export interface TranscriptionDiagnosticEntry {
   durationSec: number;
   model: string;
   attempt: number;
+  responseBody?: string;
   error?: string;
   transcript?: string;
 }
@@ -375,114 +378,178 @@ export function createMobileConversationController(
       if (!active || controller.signal.aborted) return;
 
       const maxAttempts = 2;
+      const endpointCandidates = ['/api/jarvis', '/api/transcribe'];
       let lastErrorText = '';
       let lastHttpStatus: number | null = null;
       let lastModel = '';
+      let lastFullUrl = '';
+      let lastRawBody = '';
       let gotTranscript = '';
 
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        console.info(
-          `[SARA Transcribe] Enviando tentativa ${attempt}/${maxAttempts} | gravado=${recordedMimeType} | enviado=${sentMimeType} (wav=${convertedToWav}) | ${sizeKb}KB | ${durationSec}s`
-        );
+        let shouldRetryEmpty = false;
 
-        const resp = await fetch('/api/transcribe', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            audioBase64,
-            mimeType: sentMimeType,
-            recordedMimeType,
-            durationMs,
-            lang,
-            userIdentity: options.userIdentity,
-          }),
-          signal: controller.signal,
-        });
+        for (let epIdx = 0; epIdx < endpointCandidates.length; epIdx++) {
+          const endpoint = endpointCandidates[epIdx];
+          const fullUrl =
+            typeof window !== 'undefined'
+              ? new URL(endpoint, window.location.origin).href
+              : endpoint;
+          lastFullUrl = fullUrl;
 
-        lastHttpStatus = resp.status;
-        const data = (await resp.json().catch(() => ({}))) as {
-          ok?: boolean;
-          transcript?: string;
-          empty?: boolean;
-          error?: string;
-          apiError?: string;
-          httpStatus?: number;
-          model?: string;
-          modelTried?: string;
-          receivedMimeType?: string;
-          sizeKb?: number;
-          durationMs?: number;
-          attempts?: Array<{ model: string; ok: boolean; status?: number; error?: string; empty?: boolean }>;
-          code?: string;
-        };
+          const payload =
+            endpoint === '/api/jarvis'
+              ? {
+                  action: 'transcribe_audio',
+                  audioBase64,
+                  mimeType: sentMimeType,
+                  recordedMimeType,
+                  durationMs,
+                  lang,
+                  userIdentity: options.userIdentity,
+                }
+              : {
+                  audioBase64,
+                  mimeType: sentMimeType,
+                  recordedMimeType,
+                  durationMs,
+                  lang,
+                  userIdentity: options.userIdentity,
+                };
 
-        if (!active || controller.signal.aborted) return;
-
-        lastModel = data?.model || data?.modelTried || 'gemini';
-
-        if (!resp.ok) {
-          lastErrorText = String(data?.apiError || data?.error || `HTTP ${resp.status}`);
-          const diagSummary = `HTTP ${resp.status} | ${lastModel} | ${sentMimeType} | ${sizeKb}KB | ${durationSec}s | ${lastErrorText}`;
-          console.error('[SARA Transcribe] ERRO REAL DA API:', {
-            httpStatus: resp.status,
-            apiError: lastErrorText,
-            model: lastModel,
-            recordedMimeType,
-            sentMimeType,
-            convertedToWav,
-            sizeKb,
-            durationSec,
-            attempts: data?.attempts,
-          });
-          options.onDiagnostic?.({
-            id: `tr_${Date.now()}_${attempt}`,
-            timestamp: nowTimeLabel(),
-            ok: false,
-            httpStatus: resp.status,
-            recordedMimeType,
-            sentMimeType,
-            convertedToWav,
-            sizeKb,
-            durationSec,
-            model: lastModel,
-            attempt,
-            error: lastErrorText,
-          });
-          // Mostra o erro real pequeno na tela e VOLTA a A OUVIR sem desligar o Modo Conversa!
-          options.onError(diagSummary, false);
-          isTranscribing = false;
-          emitPhase(computeEffectivePhase());
-          scheduleResumeListening(resp.status === 401 ? 3800 : 1500);
-          return;
-        }
-
-        gotTranscript = String(data?.transcript || '').trim();
-        if (gotTranscript) {
           console.info(
-            `[SARA Transcribe] OK | HTTP ${resp.status} | ${lastModel} | ${sentMimeType} | ${sizeKb}KB | ${durationSec}s | "${gotTranscript}"`
+            `[SARA Transcribe] POST ${fullUrl} | tentativa ${attempt}/${maxAttempts} | gravado=${recordedMimeType} | enviado=${sentMimeType} (wav=${convertedToWav}) | ${sizeKb}KB | ${durationSec}s`
           );
-          options.onDiagnostic?.({
-            id: `tr_${Date.now()}_${attempt}`,
-            timestamp: nowTimeLabel(),
-            ok: true,
-            httpStatus: resp.status,
-            recordedMimeType,
-            sentMimeType,
-            convertedToWav,
-            sizeKb,
-            durationSec,
-            model: lastModel,
-            attempt,
-            transcript: gotTranscript,
+
+          const resp = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+            signal: controller.signal,
           });
+
+          lastHttpStatus = resp.status;
+          const rawBodyText = await resp.text();
+          lastRawBody = rawBodyText.replace(/\s+/g, ' ').trim().slice(0, 600);
+
+          let data: {
+            ok?: boolean;
+            transcript?: string;
+            empty?: boolean;
+            error?: string;
+            apiError?: string;
+            httpStatus?: number;
+            model?: string;
+            modelTried?: string;
+            receivedMimeType?: string;
+            sizeKb?: number;
+            durationMs?: number;
+            attempts?: Array<{
+              model: string;
+              ok: boolean;
+              status?: number;
+              error?: string;
+              empty?: boolean;
+            }>;
+            code?: string;
+          } = {};
+          try {
+            data = JSON.parse(rawBodyText);
+          } catch {
+            data = {};
+          }
+
+          if (!active || controller.signal.aborted) return;
+
+          lastModel = data?.model || data?.modelTried || 'gemini';
+
+          // Se esta rota der 404/405 e existir rota alternativa, tenta a alternativa antes de falhar
+          if ((resp.status === 404 || resp.status === 405) && epIdx < endpointCandidates.length - 1) {
+            console.warn(
+              `[SARA Transcribe] HTTP ${resp.status} em ${fullUrl} — a tentar rota alternativa...`,
+              lastRawBody
+            );
+            continue;
+          }
+
+          if (!resp.ok) {
+            lastErrorText = String(
+              data?.apiError || data?.error || lastRawBody || `HTTP ${resp.status}`
+            );
+            const diagSummary = `POST ${fullUrl} | HTTP ${resp.status} | ${lastModel} | ${sentMimeType} | ${sizeKb}KB | ${durationSec}s | ${lastErrorText}`;
+            console.error('[SARA Transcribe] ERRO REAL DO SERVIDOR:', {
+              url: fullUrl,
+              method: 'POST',
+              httpStatus: resp.status,
+              responseBody: lastRawBody,
+              apiError: lastErrorText,
+              model: lastModel,
+              recordedMimeType,
+              sentMimeType,
+              convertedToWav,
+              sizeKb,
+              durationSec,
+              attempts: data?.attempts,
+            });
+            options.onDiagnostic?.({
+              id: `tr_${Date.now()}_${attempt}`,
+              timestamp: nowTimeLabel(),
+              ok: false,
+              url: fullUrl,
+              method: 'POST',
+              httpStatus: resp.status,
+              recordedMimeType,
+              sentMimeType,
+              convertedToWav,
+              sizeKb,
+              durationSec,
+              model: lastModel,
+              attempt,
+              responseBody: lastRawBody || undefined,
+              error: lastErrorText,
+            });
+            options.onError(diagSummary, false);
+            isTranscribing = false;
+            emitPhase(computeEffectivePhase());
+            scheduleResumeListening(resp.status === 401 ? 3800 : 1500);
+            return;
+          }
+
+          gotTranscript = String(data?.transcript || '').trim();
+          if (gotTranscript) {
+            console.info(
+              `[SARA Transcribe] OK | POST ${fullUrl} | HTTP ${resp.status} | ${lastModel} | ${sentMimeType} | ${sizeKb}KB | ${durationSec}s | "${gotTranscript}"`
+            );
+            options.onDiagnostic?.({
+              id: `tr_${Date.now()}_${attempt}`,
+              timestamp: nowTimeLabel(),
+              ok: true,
+              url: fullUrl,
+              method: 'POST',
+              httpStatus: resp.status,
+              recordedMimeType,
+              sentMimeType,
+              convertedToWav,
+              sizeKb,
+              durationSec,
+              model: lastModel,
+              attempt,
+              responseBody: lastRawBody || undefined,
+              transcript: gotTranscript,
+            });
+            break;
+          }
+
+          console.warn(
+            `[SARA Transcribe] Resposta vazia na tentativa ${attempt}/${maxAttempts} | POST ${fullUrl} | HTTP ${resp.status} | ${sentMimeType} | ${sizeKb}KB | ${durationSec}s`,
+            lastRawBody
+          );
+          shouldRetryEmpty = true;
           break;
         }
 
-        // Resposta veio vazia: tenta 1 vez de novo antes de mostrar erro
-        console.warn(
-          `[SARA Transcribe] Resposta vazia na tentativa ${attempt}/${maxAttempts} | ${lastModel} | ${sentMimeType} | ${sizeKb}KB | ${durationSec}s`
-        );
-        if (attempt < maxAttempts) {
+        if (gotTranscript) break;
+        if (shouldRetryEmpty && attempt < maxAttempts) {
           await new Promise((r) => setTimeout(r, 350));
           continue;
         }
@@ -491,11 +558,13 @@ export function createMobileConversationController(
       isTranscribing = false;
 
       if (!gotTranscript) {
-        const emptyMsg = `Transcrição vazia após ${maxAttempts} tentativas | HTTP ${lastHttpStatus ?? '?'} | ${sentMimeType} | ${sizeKb}KB | ${durationSec}s`;
+        const emptyMsg = `Transcrição vazia após ${maxAttempts} tentativas | POST ${lastFullUrl} | HTTP ${lastHttpStatus ?? '?'} | ${sentMimeType} | ${sizeKb}KB | ${durationSec}s`;
         options.onDiagnostic?.({
           id: `tr_${Date.now()}_empty`,
           timestamp: nowTimeLabel(),
           ok: false,
+          url: lastFullUrl || '/api/jarvis',
+          method: 'POST',
           httpStatus: lastHttpStatus,
           recordedMimeType,
           sentMimeType,
@@ -504,6 +573,7 @@ export function createMobileConversationController(
           durationSec,
           model: lastModel,
           attempt: maxAttempts,
+          responseBody: lastRawBody || undefined,
           error: emptyMsg,
         });
         options.onError(emptyMsg, false);
@@ -516,7 +586,6 @@ export function createMobileConversationController(
       emitPhase('thinking');
       options.onTranscript(gotTranscript);
 
-      // Segurança caso o caller ignore a transcrição
       clearResumeTimer();
       resumeTimer = setTimeout(() => {
         resumeTimer = null;
@@ -529,8 +598,14 @@ export function createMobileConversationController(
       isTranscribing = false;
       const errDetail = String(err?.message || err || 'Erro desconhecido de rede/conversão.');
       const durationSec = Number((durationMs / 1000).toFixed(2));
-      const diagSummary = `Erro de rede/envio | ${sentMimeType} | ${sizeKb}KB | ${durationSec}s | ${errDetail}`;
+      const fallbackUrl =
+        typeof window !== 'undefined'
+          ? new URL('/api/jarvis', window.location.origin).href
+          : '/api/jarvis';
+      const diagSummary = `Erro de rede/envio | POST ${fallbackUrl} | ${sentMimeType} | ${sizeKb}KB | ${durationSec}s | ${errDetail}`;
       console.error('[SARA Transcribe] EXCEÇÃO NO ENVIO:', {
+        url: fallbackUrl,
+        method: 'POST',
         errDetail,
         recordedMimeType,
         sentMimeType,
@@ -542,6 +617,8 @@ export function createMobileConversationController(
         id: `tr_${Date.now()}_exc`,
         timestamp: nowTimeLabel(),
         ok: false,
+        url: fallbackUrl,
+        method: 'POST',
         httpStatus: null,
         recordedMimeType,
         sentMimeType,
@@ -552,7 +629,6 @@ export function createMobileConversationController(
         attempt: 1,
         error: errDetail,
       });
-      // Não desliga o Modo Conversa: mostra erro e volta automaticamente a A OUVIR
       options.onError(diagSummary, false);
       emitPhase(computeEffectivePhase());
       scheduleResumeListening(1500);

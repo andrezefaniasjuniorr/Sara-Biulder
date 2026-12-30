@@ -6,6 +6,7 @@ import {
   resolveEdgeApiKeys,
   runJarvisAssistantEdge,
   searchYouTubeTrackEdge,
+  transcribeAudioEdge,
 } from './_saraEdge.js';
 
 export async function onRequestOptions() {
@@ -13,8 +14,9 @@ export async function onRequestOptions() {
 }
 
 export async function onRequestPost(context) {
+  let body = {};
   try {
-    const body = await context.request.json();
+    body = await context.request.json();
     if (body?.action === 'youtube_search') {
       const track = await searchYouTubeTrackEdge(body?.query || '', body?.kind || 'music');
       return jsonResponse({ track }, 200);
@@ -23,12 +25,43 @@ export async function onRequestPost(context) {
       const feed = await fetchHudLiveFeedEdge();
       return jsonResponse(feed, 200);
     }
+    if (body?.action === 'transcribe_audio') {
+      const apiKeys = resolveEdgeApiKeys(context.request, context.env);
+      const result = await transcribeAudioEdge(apiKeys, body);
+      return jsonResponse(result, 200);
+    }
 
     const apiKeys = resolveEdgeApiKeys(context.request, context.env);
-    const isOwner = Boolean(body?.userIdentity?.isOwner);
     const result = await runJarvisAssistantEdge(apiKeys, body);
     return jsonResponse(result, 200);
   } catch (err) {
+    if (body?.action === 'transcribe_audio') {
+      const status =
+        err?.isAuthError || err?.status === 401
+          ? 401
+          : Number(err?.status) >= 400 && Number(err?.status) < 600
+          ? Number(err.status)
+          : 500;
+      const apiError = String(err?.rawApiError || err?.message || 'Erro desconhecido ao transcrever.');
+      const diagnostics = err?.diagnostics || {};
+      return jsonResponse(
+        {
+          ok: false,
+          error: apiError,
+          apiError,
+          httpStatus: status,
+          modelTried: err?.modelTried || diagnostics?.modelTried || null,
+          receivedMimeType: diagnostics?.receivedMimeType || body?.mimeType || null,
+          recordedMimeType: diagnostics?.recordedMimeType || body?.recordedMimeType || null,
+          sizeKb: diagnostics?.sizeKb ?? null,
+          durationMs: diagnostics?.durationMs ?? body?.durationMs ?? null,
+          attempts: diagnostics?.attempts || [],
+          retryable: !err?.isAuthError && status >= 500,
+          code: err?.isAuthError || status === 401 ? 'AUTH_INVALID' : undefined,
+        },
+        status
+      );
+    }
     return jsonResponse({ error: formatFriendlyEdgeError(err, false) }, err?.status === 503 ? 503 : 500);
   }
 }
