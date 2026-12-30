@@ -2925,6 +2925,10 @@ export interface TtsStatusSnapshot {
   supported: boolean;
   unlocked: boolean;
   unlockState: TtsUnlockState;
+  engine: 'server' | 'native';
+  lastServerStatus: string;
+  lastServerSizeKb: number | null;
+  lastPlayStatus: string;
   voicesCount: number;
   selectedVoice: string;
   speaking: boolean;
@@ -2935,7 +2939,7 @@ export interface TtsStatusSnapshot {
   lastError: string | null;
 }
 
-// Mantém referência global para o GC do Chrome Android não apagar utterances em andamento
+// Mantém referência global para o GC do Chrome Android não apagar utterances em andamento (fallback)
 const globalActiveUtterances = new Set<SpeechSynthesisUtterance>();
 
 function anchorUtterance(u: SpeechSynthesisUtterance): void {
@@ -2957,11 +2961,108 @@ function releaseUtterance(u: SpeechSynthesisUtterance): void {
   }
 }
 
+// Gera um WAV silencioso válido (RIFF PCM 8kHz mono 16-bit, ~60ms) para desbloquear o <audio> no Chrome Android
+let cachedSilentWavUri: string | null = null;
+function getValidSilentWavDataUri(): string {
+  if (cachedSilentWavUri) return cachedSilentWavUri;
+  const sampleRate = 8000;
+  const numSamples = 480; // 60ms
+  const dataBytes = numSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buffer);
+  const writeStr = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataBytes, true);
+  // amostras permanecem 0 (silêncio válido)
+  const bytes = new Uint8Array(buffer);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  cachedSilentWavUri = `data:audio/wav;base64,${btoa(bin)}`;
+  return cachedSilentWavUri;
+}
+
+// Elemento <audio> único e reutilizável para toda a reprodução TTS no celular (desbloqueado no 1.º toque)
+let sharedTtsAudioEl: HTMLAudioElement | null = null;
+let sharedTtsCurrentBlobUrl: string | null = null;
+let sharedTtsAudioBusy = false;
+let sharedTtsTestAbort: (() => void) | null = null;
+
+function ensureSharedTtsAudioElement(): HTMLAudioElement | null {
+  if (typeof window === 'undefined' || typeof Audio === 'undefined') return null;
+  if (!sharedTtsAudioEl) {
+    const el = new Audio();
+    el.preload = 'auto';
+    (el as any).playsInline = true;
+    el.setAttribute('playsinline', '');
+    el.setAttribute('webkit-playsinline', '');
+    el.volume = 1;
+    sharedTtsAudioEl = el;
+    (window as any).__saraTtsAudioEl = el;
+  }
+  return sharedTtsAudioEl;
+}
+
+function revokeSharedBlobUrl(): void {
+  if (sharedTtsCurrentBlobUrl) {
+    try {
+      URL.revokeObjectURL(sharedTtsCurrentBlobUrl);
+    } catch {
+      // ignore
+    }
+    sharedTtsCurrentBlobUrl = null;
+  }
+}
+
+function stopSharedTtsAudioElement(): void {
+  if (sharedTtsTestAbort) {
+    const fn = sharedTtsTestAbort;
+    sharedTtsTestAbort = null;
+    try {
+      fn();
+    } catch {
+      // ignore
+    }
+  }
+  if (!sharedTtsAudioEl) return;
+  try {
+    sharedTtsAudioEl.onended = null;
+    sharedTtsAudioEl.onerror = null;
+    sharedTtsAudioEl.pause();
+    sharedTtsAudioEl.currentTime = 0;
+  } catch {
+    // ignore
+  }
+  sharedTtsAudioBusy = false;
+  revokeSharedBlobUrl();
+}
+
+let ttsApiKeyProvider: (() => string) | null = null;
+export function setTtsApiKeyProvider(fn: (() => string) | null): void {
+  ttsApiKeyProvider = fn;
+}
+
 let mobileAudioUnlocked = false;
 let mobileTtsUnlocked = false;
 let mobileTtsUnlockState: TtsUnlockState = 'locked';
 let ttsUnlockInFlight = false;
 let ttsLastError: string | null = null;
+let ttsLastEngine: 'server' | 'native' = 'server';
+let ttsLastServerStatus = '—';
+let ttsLastServerSizeKb: number | null = null;
+let ttsLastPlayStatus = '—';
 const ttsDiagnosticLogs: TtsDiagnosticEntry[] = [];
 const ttsDiagnosticListeners = new Set<() => void>();
 
@@ -2991,7 +3092,7 @@ function readRawTtsFlags(): {
   pending: boolean;
   paused: boolean;
 } {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+  if (typeof window === 'undefined') {
     return {
       supported: false,
       voicesCount: 0,
@@ -3001,27 +3102,26 @@ function readRawTtsFlags(): {
       paused: false,
     };
   }
+  const hasSpeech = 'speechSynthesis' in window;
   let voicesCount = 0;
-  try {
-    voicesCount = window.speechSynthesis.getVoices()?.length || 0;
-  } catch {
-    voicesCount = 0;
-  }
-  let speaking = false;
+  let speaking = sharedTtsAudioBusy;
   let pending = false;
   let paused = false;
-  try {
-    speaking = Boolean(window.speechSynthesis.speaking);
-    pending = Boolean(window.speechSynthesis.pending);
-    paused = Boolean(window.speechSynthesis.paused);
-  } catch {
-    // ignore
+  if (hasSpeech) {
+    try {
+      voicesCount = window.speechSynthesis.getVoices()?.length || 0;
+      speaking = speaking || Boolean(window.speechSynthesis.speaking);
+      pending = Boolean(window.speechSynthesis.pending);
+      paused = Boolean(window.speechSynthesis.paused);
+    } catch {
+      // ignore
+    }
   }
   const selected = cachedFemaleVoice
     ? `${cachedFemaleVoice.name} (${cachedFemaleVoice.lang})`
     : 'padrão (sistema)';
   return {
-    supported: true,
+    supported: hasSpeech || typeof Audio !== 'undefined',
     voicesCount,
     selectedVoice: selected,
     speaking,
@@ -3048,11 +3148,11 @@ function pushTtsDiagnostic(level: 'info' | 'warn' | 'error', message: string): v
     paused: flags.paused,
   };
   ttsDiagnosticLogs.unshift(entry);
-  if (ttsDiagnosticLogs.length > 25) {
-    ttsDiagnosticLogs.length = 25;
+  if (ttsDiagnosticLogs.length > 30) {
+    ttsDiagnosticLogs.length = 30;
   }
   if (typeof console !== 'undefined') {
-    const line = `[SARA TTS] ${message} | unlocked=${entry.unlocked} | voices=${entry.voicesCount} | voice=${entry.selectedVoice} | s=${entry.speaking} p=${entry.pending} pa=${entry.paused}`;
+    const line = `[SARA TTS] ${message} | unlocked=${entry.unlocked} | engine=${ttsLastEngine} | server=${ttsLastServerStatus} | play=${ttsLastPlayStatus}`;
     if (level === 'error') console.error(line);
     else if (level === 'warn') console.warn(line);
     else console.info(line);
@@ -3070,6 +3170,10 @@ export function getTtsStatusSnapshot(): TtsStatusSnapshot {
     supported: flags.supported,
     unlocked: mobileTtsUnlocked,
     unlockState: mobileTtsUnlockState,
+    engine: isMobileSpeechClient() ? ttsLastEngine : 'native',
+    lastServerStatus: ttsLastServerStatus,
+    lastServerSizeKb: ttsLastServerSizeKb,
+    lastPlayStatus: ttsLastPlayStatus,
     voicesCount: flags.voicesCount,
     selectedVoice: flags.selectedVoice,
     speaking: flags.speaking,
@@ -3098,8 +3202,13 @@ export function subscribeTtsDiagnostics(cb: () => void): () => void {
   };
 }
 
+/**
+ * Desbloqueia AudioContext e o elemento <audio> reutilizável com um WAV silencioso válido.
+ * NÃO usa speechSynthesis com texto vazio (isso causava synthesis-failed em Androids).
+ */
 export function unlockMobileAudio(forceRetry = false): void {
   if (typeof window === 'undefined') return;
+
   // 1. Criar ou retomar AudioContext dentro do gesto do utilizador
   try {
     const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
@@ -3125,216 +3234,697 @@ export function unlockMobileAudio(forceRetry = false): void {
     // ignore WebAudio errors
   }
 
-  // 2. Desbloquear speechSynthesis no Chrome Android com utterance silenciosa curta
+  // 2. Pré-carregar lista de vozes passivamente (para fallback, sem nunca falar primer vazio!)
   try {
-    if (!('speechSynthesis' in window)) {
-      mobileTtsUnlockState = 'error';
-      pushTtsDiagnostic('error', 'speechSynthesis não suportado neste navegador.');
-      return;
-    }
-
-    // Pré-carrega vozes logo no toque (sem bloquear se vier vazio)
-    pickBestFemalePortugueseVoice();
-
-    if (window.speechSynthesis.paused) {
-      try {
-        window.speechSynthesis.resume();
-      } catch {
-        // ignore
-      }
-    }
-
-    const shouldPrime =
-      (!mobileTtsUnlocked && !ttsUnlockInFlight) || (forceRetry && !window.speechSynthesis.speaking);
-
-    if (shouldPrime && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
-      ttsUnlockInFlight = true;
-      mobileTtsUnlockState = mobileTtsUnlocked ? 'unlocked' : 'attempting';
-      const primer = new SpeechSynthesisUtterance(' ');
-      primer.lang = 'pt-PT';
-      primer.volume = 0;
-      primer.rate = 1;
-      primer.pitch = 1;
-      anchorUtterance(primer);
-
-      let primerDone = false;
-      const finishPrimer = (ok: boolean, reason: string) => {
-        if (primerDone) return;
-        primerDone = true;
-        clearTimeout(primerTimer);
-        ttsUnlockInFlight = false;
-        releaseUtterance(primer);
-        if (ok) {
-          const wasUnlocked = mobileTtsUnlocked;
-          mobileTtsUnlocked = true;
-          mobileTtsUnlockState = 'unlocked';
-          if (!wasUnlocked) {
-            pushTtsDiagnostic('info', `Voz desbloqueada (${reason}).`);
-          } else {
-            notifyTtsDiagnosticListeners();
-          }
-        } else {
-          if (!mobileTtsUnlocked) {
-            mobileTtsUnlockState = 'error';
-          }
-          pushTtsDiagnostic('warn', `Desbloqueio de voz sem confirmação: ${reason}`);
-        }
-      };
-
-      const primerTimer = setTimeout(() => {
-        finishPrimer(false, 'timeout do primer silencioso (vai tentar no próximo toque)');
-      }, 2200);
-
-      primer.onstart = () => {
-        mobileTtsUnlocked = true;
-        mobileTtsUnlockState = 'unlocked';
-        notifyTtsDiagnosticListeners();
-      };
-      primer.onend = () => {
-        finishPrimer(true, 'primer onend');
-      };
-      primer.onerror = (ev: any) => {
-        const errKind = String(ev?.error || 'desconhecido');
-        if (errKind === 'canceled' || errKind === 'interrupted') {
-          finishPrimer(false, `primer ${errKind}`);
-        } else {
-          finishPrimer(false, `primer error=${errKind}`);
-        }
-      };
-
-      window.speechSynthesis.speak(primer);
-      notifyTtsDiagnosticListeners();
-    }
-  } catch (err: any) {
-    ttsUnlockInFlight = false;
-    mobileTtsUnlockState = 'error';
-    pushTtsDiagnostic('error', `Exceção ao desbloquear TTS: ${err?.message || String(err)}`);
-  }
-}
-
-export function testSaraVoice(phrase = 'Olá, eu sou a Sara'): void {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-    pushTtsDiagnostic('error', 'Teste falhou: speechSynthesis indisponível neste navegador.');
-    return;
-  }
-
-  // Reaproveita o gesto do clique no botão "Testar voz" para garantir desbloqueio
-  try {
-    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-    if (AudioCtx) {
-      if (!speechKeepAliveAudioCtx) {
-        speechKeepAliveAudioCtx = new AudioCtx();
-      }
-      if (speechKeepAliveAudioCtx.state === 'suspended') {
-        void speechKeepAliveAudioCtx.resume().catch(() => {});
-      }
+    if ('speechSynthesis' in window) {
+      pickBestFemalePortugueseVoice();
     }
   } catch {
     // ignore
   }
 
+  // 3. Desbloquear o único elemento <audio> reutilizável com WAV silencioso válido
+  try {
+    const audioEl = ensureSharedTtsAudioElement();
+    if (!audioEl) return;
+
+    const shouldUnlockEl =
+      !sharedTtsAudioBusy && (!mobileTtsUnlocked || forceRetry) && !ttsUnlockInFlight;
+    if (!shouldUnlockEl) return;
+
+    ttsUnlockInFlight = true;
+    mobileTtsUnlockState = mobileTtsUnlocked ? 'unlocked' : 'attempting';
+    audioEl.src = getValidSilentWavDataUri();
+    audioEl.volume = 1;
+    audioEl.muted = false;
+
+    const playPromise = audioEl.play();
+    if (playPromise && typeof playPromise.then === 'function') {
+      playPromise
+        .then(() => {
+          ttsUnlockInFlight = false;
+          // Se nenhuma reprodução real assumiu entretanto, pausa e repõe o tempo
+          if (!sharedTtsAudioBusy) {
+            try {
+              audioEl.pause();
+              audioEl.currentTime = 0;
+            } catch {
+              // ignore
+            }
+          }
+          const wasUnlocked = mobileTtsUnlocked;
+          mobileTtsUnlocked = true;
+          mobileTtsUnlockState = 'unlocked';
+          if (!wasUnlocked) {
+            pushTtsDiagnostic('info', 'Áudio HTML desbloqueado no toque (WAV silencioso válido aceite).');
+          } else {
+            notifyTtsDiagnosticListeners();
+          }
+        })
+        .catch((err: any) => {
+          ttsUnlockInFlight = false;
+          if (!mobileTtsUnlocked) {
+            mobileTtsUnlockState = 'error';
+          }
+          const reason = `${err?.name || 'Erro'}: ${err?.message || String(err)}`;
+          pushTtsDiagnostic('warn', `play() de desbloqueio rejeitado (${reason}).`);
+        });
+    } else {
+      ttsUnlockInFlight = false;
+      mobileTtsUnlocked = true;
+      mobileTtsUnlockState = 'unlocked';
+      notifyTtsDiagnosticListeners();
+    }
+  } catch (err: any) {
+    ttsUnlockInFlight = false;
+    if (!mobileTtsUnlocked) {
+      mobileTtsUnlockState = 'error';
+    }
+    pushTtsDiagnostic('warn', `Exceção ao desbloquear elemento <audio>: ${err?.message || String(err)}`);
+  }
+}
+
+interface ServerTtsResult {
+  ok: boolean;
+  blobUrl?: string;
+  sizeKb?: number;
+  mimeType?: string;
+  model?: string;
+  httpStatus?: number;
+  error?: string;
+}
+
+function base64ToAudioBlobUrl(base64: string, mimeType: string): { url: string; sizeKb: number } {
+  const clean = base64.replace(/^data:audio\/[^;]+;base64,/i, '').replace(/\s+/g, '');
+  const binary = atob(clean);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: mimeType || 'audio/wav' });
+  const url = URL.createObjectURL(blob);
+  return { url, sizeKb: Number((blob.size / 1024).toFixed(1)) };
+}
+
+async function requestServerTtsAudio(
+  text: string,
+  signal?: AbortSignal
+): Promise<ServerTtsResult> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const customKey = ttsApiKeyProvider?.();
+  if (customKey) {
+    headers['x-gemini-api-key'] = customKey;
+  }
+  try {
+    const resp = await fetch('/api/jarvis', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        action: 'tts_speak',
+        text,
+        voice: 'Kore',
+        lang: 'pt-PT',
+      }),
+      signal,
+    });
+    const raw = await resp.text();
+    let data: any = {};
+    try {
+      data = raw ? JSON.parse(raw) : {};
+    } catch {
+      data = {};
+    }
+    if (!resp.ok || !data?.ok || !data?.audioBase64) {
+      const errMsg = String(
+        data?.apiError || data?.error || raw.replace(/\s+/g, ' ').trim().slice(0, 220) || `HTTP ${resp.status}`
+      );
+      ttsLastServerStatus = `ERRO ${resp.status}`;
+      ttsLastServerSizeKb = null;
+      pushTtsDiagnostic('error', `TTS servidor ERRO | HTTP ${resp.status} | ${errMsg}`);
+      return { ok: false, httpStatus: resp.status, error: errMsg, model: data?.modelTried };
+    }
+    const { url, sizeKb } = base64ToAudioBlobUrl(
+      String(data.audioBase64),
+      String(data.mimeType || 'audio/wav')
+    );
+    const modelName = String(data.model || 'gemini-tts');
+    const finalSizeKb = Number(data.sizeKb || sizeKb || 0);
+    ttsLastEngine = 'server';
+    ttsLastServerStatus = `OK (${modelName})`;
+    ttsLastServerSizeKb = finalSizeKb;
+    pushTtsDiagnostic(
+      'info',
+      `TTS servidor OK | ${modelName} | ${finalSizeKb} KB | ${data.mimeType || 'audio/wav'}`
+    );
+    return {
+      ok: true,
+      blobUrl: url,
+      sizeKb: finalSizeKb,
+      mimeType: String(data.mimeType || 'audio/wav'),
+      model: modelName,
+      httpStatus: resp.status,
+    };
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      return { ok: false, error: 'aborted' };
+    }
+    const msg = String(err?.message || err || 'Erro de rede');
+    ttsLastServerStatus = 'ERRO rede';
+    ttsLastServerSizeKb = null;
+    pushTtsDiagnostic('error', `TTS servidor ERRO rede: ${msg}`);
+    return { ok: false, error: msg };
+  }
+}
+
+function playBlobOnSharedAudioElement(
+  blobUrl: string,
+  sizeKb: number,
+  textForTimeout: string,
+  isStillActive: () => boolean
+): Promise<{ played: boolean; reason: string }> {
+  return new Promise((resolve) => {
+    const audioEl = ensureSharedTtsAudioElement();
+    if (!audioEl || !isStillActive()) {
+      try {
+        URL.revokeObjectURL(blobUrl);
+      } catch {
+        // ignore
+      }
+      resolve({ played: false, reason: audioEl ? 'cancelled' : 'no-audio-element' });
+      return;
+    }
+
+    // Cancela qualquer blob anterior ainda preso no elemento único
+    revokeSharedBlobUrl();
+    sharedTtsCurrentBlobUrl = blobUrl;
+    sharedTtsAudioBusy = true;
+
+    let done = false;
+    let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (played: boolean, reason: string) => {
+      if (done) return;
+      done = true;
+      if (safetyTimer) {
+        clearTimeout(safetyTimer);
+        safetyTimer = null;
+      }
+      if (sharedTtsAudioEl === audioEl) {
+        audioEl.onended = null;
+        audioEl.onerror = null;
+        audioEl.onloadedmetadata = null;
+      }
+      sharedTtsAudioBusy = false;
+      if (sharedTtsCurrentBlobUrl === blobUrl) {
+        revokeSharedBlobUrl();
+      } else {
+        try {
+          URL.revokeObjectURL(blobUrl);
+        } catch {
+          // ignore
+        }
+      }
+      notifyTtsDiagnosticListeners();
+      resolve({ played, reason });
+    };
+
+    const baseTimeoutMs = Math.min(35000, Math.max(9000, textForTimeout.length * 145));
+    safetyTimer = setTimeout(() => {
+      pushTtsDiagnostic('warn', 'Áudio servidor: timeout de segurança (ended não disparou).');
+      try {
+        audioEl.pause();
+      } catch {
+        // ignore
+      }
+      finish(true, 'timeout');
+    }, baseTimeoutMs);
+
+    audioEl.onloadedmetadata = () => {
+      if (done) return;
+      if (Number.isFinite(audioEl.duration) && audioEl.duration > 0.2) {
+        if (safetyTimer) clearTimeout(safetyTimer);
+        const exactMs = Math.min(45000, Math.max(4000, Math.round(audioEl.duration * 1000) + 2500));
+        safetyTimer = setTimeout(() => {
+          pushTtsDiagnostic('warn', 'Áudio servidor: timeout pós-duração.');
+          try {
+            audioEl.pause();
+          } catch {
+            // ignore
+          }
+          finish(true, 'timeout');
+        }, exactMs);
+      }
+    };
+
+    audioEl.onended = () => {
+      pushTtsDiagnostic('info', `Áudio servidor concluído (${sizeKb} KB).`);
+      finish(true, 'ended');
+    };
+    audioEl.onerror = () => {
+      const code = audioEl.error?.code;
+      const errMsg = audioEl.error?.message || `code=${code ?? 'desconhecido'}`;
+      ttsLastPlayStatus = `rejeitado (${errMsg})`;
+      pushTtsDiagnostic('error', `Erro ao reproduzir áudio servidor: ${errMsg}`);
+      finish(false, errMsg);
+    };
+
+    try {
+      audioEl.src = blobUrl;
+      audioEl.volume = 1;
+      audioEl.muted = false;
+      audioEl.currentTime = 0;
+      const p = audioEl.play();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          if (done) return;
+          mobileTtsUnlocked = true;
+          mobileTtsUnlockState = 'unlocked';
+          ttsLastPlayStatus = 'aceite';
+          pushTtsDiagnostic('info', `play() aceite (${sizeKb} KB).`);
+        }).catch((err: any) => {
+          if (done) return;
+          const reason = `${err?.name || 'Erro'}: ${err?.message || String(err)}`;
+          ttsLastPlayStatus = `rejeitado (${err?.name || 'Erro'})`;
+          pushTtsDiagnostic('error', `play() rejeitado: ${reason}`);
+          finish(false, reason);
+        });
+      } else {
+        mobileTtsUnlocked = true;
+        mobileTtsUnlockState = 'unlocked';
+        ttsLastPlayStatus = 'aceite';
+        pushTtsDiagnostic('info', `play() aceite (${sizeKb} KB).`);
+      }
+    } catch (err: any) {
+      const reason = `${err?.name || 'Erro'}: ${err?.message || String(err)}`;
+      ttsLastPlayStatus = `rejeitado (${err?.name || 'Erro'})`;
+      pushTtsDiagnostic('error', `Exceção em audio.play(): ${reason}`);
+      finish(false, reason);
+    }
+  });
+}
+
+/**
+ * Fallback nativo (speechSynthesis) usando apenas frase REAL curta e voz padrão do sistema.
+ * Nunca bloqueia esperando voz portuguesa perfeita e sempre termina com timeout de segurança.
+ */
+function speakRealSentenceNativeFallback(
+  phrase: string,
+  isStillActive: () => boolean
+): Promise<{ played: boolean; reason: string }> {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window) || !isStillActive()) {
+      resolve({ played: false, reason: 'speechSynthesis-unavailable' });
+      return;
+    }
+
+    ttsLastEngine = 'native';
+    const cleanText = String(phrase || '').trim();
+    if (!cleanText) {
+      resolve({ played: false, reason: 'empty-text' });
+      return;
+    }
+
+    pushTtsDiagnostic('warn', `Fallback speechSynthesis iniciado: "${cleanText.slice(0, 60)}"`);
+
+    let done = false;
+    let keepAlive: ReturnType<typeof setInterval> | null = null;
+    let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+
+    // Usa voz padrão do sistema (sem esperar voiceschanged nem forçar voz pt se não existir)
+    const utterance = new SpeechSynthesisUtterance(cleanText);
+    utterance.lang = 'pt-PT';
+    utterance.volume = 1;
+    utterance.rate = 1;
+    utterance.pitch = 1.02;
+    anchorUtterance(utterance);
+
+    const finish = (played: boolean, reason: string) => {
+      if (done) return;
+      done = true;
+      if (keepAlive) clearInterval(keepAlive);
+      if (safetyTimer) clearTimeout(safetyTimer);
+      releaseUtterance(utterance);
+      notifyTtsDiagnosticListeners();
+      resolve({ played, reason });
+    };
+
+    utterance.onstart = () => {
+      pushTtsDiagnostic('info', 'Fallback speechSynthesis iniciou (onstart).');
+    };
+    utterance.onpause = () => {
+      try {
+        if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+      } catch {
+        // ignore
+      }
+    };
+    utterance.onend = () => {
+      pushTtsDiagnostic('info', 'Fallback speechSynthesis concluído (onend).');
+      finish(true, 'ended');
+    };
+    utterance.onerror = (ev: any) => {
+      const errKind = String(ev?.error || 'desconhecido');
+      if (errKind !== 'canceled' && errKind !== 'interrupted') {
+        pushTtsDiagnostic('error', `Fallback speechSynthesis erro: ${errKind}`);
+      }
+      finish(false, errKind);
+    };
+
+    const safetyMs = Math.min(20000, Math.max(5000, cleanText.length * 125));
+    safetyTimer = setTimeout(() => {
+      pushTtsDiagnostic('warn', 'Fallback speechSynthesis: timeout de segurança.');
+      finish(false, 'timeout');
+    }, safetyMs);
+
+    keepAlive = setInterval(() => {
+      if (done || !isStillActive()) {
+        if (keepAlive) clearInterval(keepAlive);
+        return;
+      }
+      try {
+        if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+      } catch {
+        // ignore
+      }
+    }, 700);
+
+    const wasBusy = Boolean(window.speechSynthesis.speaking || window.speechSynthesis.pending);
+    const runSpeak = () => {
+      if (done || !isStillActive()) {
+        finish(false, 'cancelled');
+        return;
+      }
+      try {
+        window.speechSynthesis.speak(utterance);
+        if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+      } catch (err: any) {
+        pushTtsDiagnostic('error', `Exceção no fallback speechSynthesis: ${err?.message || String(err)}`);
+        finish(false, err?.message || 'exception');
+      }
+    };
+
+    if (wasBusy) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+      setTimeout(runSpeak, 70);
+    } else {
+      runSpeak();
+    }
+  });
+}
+
+function createServerAudioStreamingSession(
+  opts: StreamingSpeechOptions
+): StreamingSpeechSession {
+  if (restartAfterSpeechTimer) {
+    clearTimeout(restartAfterSpeechTimer);
+    restartAfterSpeechTimer = null;
+  }
+
+  pausedSpeechState = null;
+  const mySeq = ++currentSpeechSeq;
+  queuedSpeeches.length = 0;
+
+  let aborted = false;
+  let streamEnded = false;
+  let finalized = false;
+  let realSentenceCount = 0;
+  let synthStarted = false;
+  let lastSentenceNorm = '';
+  let pumpRunning = false;
+
+  interface ServerQueueItem {
+    text: string;
+    fetchPromise: Promise<ServerTtsResult>;
+  }
+
+  const queue: ServerQueueItem[] = [];
+  const abortControllers = new Set<AbortController>();
+
+  const abortThisSession = () => {
+    if (aborted || finalized) return;
+    aborted = true;
+    abortControllers.forEach((c) => {
+      try {
+        c.abort();
+      } catch {
+        // ignore
+      }
+    });
+    abortControllers.clear();
+    queue.length = 0;
+    stopSharedTtsAudioElement();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+          window.speechSynthesis.cancel();
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (activeStreamingAbortFn === abortThisSession) {
+      activeStreamingAbortFn = null;
+    }
+    activeStreamingPauseFn = null;
+  };
+  activeStreamingAbortFn = abortThisSession;
+
+  activeStreamingPauseFn = () => {
+    const remaining = queue.map((q) => q.text).filter(Boolean);
+    abortThisSession();
+    return remaining;
+  };
+
+  const lockSpeechMode = () => {
+    if (synthStarted) return;
+    synthStarted = true;
+    pauseRecognitionForTtsFn?.();
+    clearActiveVoiceBufferFn?.();
+    saraEstaAFalar = true;
+    bargeInAckActive = false;
+    bargeInAckNormalized = '';
+    startSpeechKeepAlive();
+    speakingStateListener?.(true);
+  };
+
+  const finalizeSession = () => {
+    if (finalized) return;
+    finalized = true;
+    abortControllers.forEach((c) => {
+      try {
+        c.abort();
+      } catch {
+        // ignore
+      }
+    });
+    abortControllers.clear();
+    queue.length = 0;
+    if (activeStreamingAbortFn === abortThisSession) {
+      activeStreamingAbortFn = null;
+    }
+    activeStreamingPauseFn = null;
+    clearActiveVoiceBufferFn?.();
+
+    if (mySeq === currentSpeechSeq && !aborted) {
+      speakingStateListener?.(false);
+      lastSaraSpeechEndedAt = Date.now();
+      saraEstaAFalar = false;
+      currentUtteranceNormalized = '';
+
+      const nextQueued = queuedSpeeches.shift();
+      if (nextQueued && !saraSilenciada && !saraModoChamada) {
+        speakAsSara(nextQueued.text, nextQueued.enabled, nextQueued.options);
+        opts.onFinished?.();
+        return;
+      }
+
+      stopSpeechKeepAlive();
+      if (micShouldBeActive && resumeMicFn) {
+        if (restartAfterSpeechTimer) clearTimeout(restartAfterSpeechTimer);
+        restartAfterSpeechTimer = setTimeout(() => {
+          restartAfterSpeechTimer = null;
+          if (micShouldBeActive && !saraEstaAFalar) {
+            resumeMicFn?.();
+          }
+        }, POST_TTS_SILENCE_COOLDOWN_MS);
+      }
+    }
+    opts.onFinished?.();
+  };
+
+  const isStillActive = () => !aborted && !finalized && mySeq === currentSpeechSeq;
+
+  const runPump = async () => {
+    if (pumpRunning) return;
+    pumpRunning = true;
+    try {
+      while (isStillActive() && queue.length > 0) {
+        const item = queue.shift()!;
+        lockSpeechMode();
+        currentUtteranceNormalized = normalizeForRepeatCheck(item.text);
+        recordSpokenEcho(item.text);
+        speakingStateListener?.(true);
+
+        const ttsRes = await item.fetchPromise;
+        if (!isStillActive()) {
+          if (ttsRes.blobUrl) {
+            try {
+              URL.revokeObjectURL(ttsRes.blobUrl);
+            } catch {
+              // ignore
+            }
+          }
+          break;
+        }
+
+        let spokenOk = false;
+        if (ttsRes.ok && ttsRes.blobUrl) {
+          const playRes = await playBlobOnSharedAudioElement(
+            ttsRes.blobUrl,
+            ttsRes.sizeKb || 0,
+            item.text,
+            isStillActive
+          );
+          spokenOk = playRes.played;
+        }
+
+        if (!spokenOk && isStillActive()) {
+          const fbRes = await speakRealSentenceNativeFallback(item.text, isStillActive);
+          if (!fbRes.played && isStillActive()) {
+            pushTtsDiagnostic('error', `Voz falhou (servidor + fallback): ${fbRes.reason}`);
+          }
+        }
+      }
+    } finally {
+      pumpRunning = false;
+      if (isStillActive() && streamEnded && queue.length === 0) {
+        finalizeSession();
+      }
+    }
+  };
+
+  const enqueueChunk = (rawChunk: string) => {
+    if (!isStillActive() || !rawChunk) return;
+    const shortChunks = splitTextForFluentSpeech(rawChunk, 180);
+    for (const sub of shortChunks) {
+      const controller = new AbortController();
+      abortControllers.add(controller);
+      // Dispara geração TTS no servidor EM PARALELO para frase 2 já estar pronta quando frase 1 acabar
+      const fetchPromise = requestServerTtsAudio(sub, controller.signal).finally(() => {
+        abortControllers.delete(controller);
+      });
+      queue.push({ text: sub, fetchPromise });
+    }
+    void runPump();
+  };
+
+  return {
+    pushSentence: (rawSentence: string) => {
+      if (!isStillActive()) return;
+      const clean = resumirParaVoz(rawSentence, 'full', {
+        allowInfraMention: opts.allowInfraMention,
+      });
+      if (!clean) return;
+      const norm = normalizeForRepeatCheck(clean);
+      if (norm && norm === lastSentenceNorm) return;
+      lastSentenceNorm = norm;
+      realSentenceCount += 1;
+      enqueueChunk(clean);
+    },
+    finish: (fallbackRemainingText?: string) => {
+      if (!isStillActive()) return;
+      if (realSentenceCount === 0 && fallbackRemainingText) {
+        const extracted = extractReadySentences(fallbackRemainingText, 0, true);
+        for (const s of extracted.sentences) {
+          const clean = resumirParaVoz(s, 'full', {
+            allowInfraMention: opts.allowInfraMention,
+          });
+          if (clean) {
+            realSentenceCount += 1;
+            enqueueChunk(clean);
+          }
+        }
+      }
+      streamEnded = true;
+      if (!pumpRunning && queue.length === 0) {
+        finalizeSession();
+      }
+    },
+    abort: () => {
+      const wasActive = synthStarted;
+      abortThisSession();
+      if (mySeq === currentSpeechSeq && wasActive) {
+        stopSaraSpeech();
+      }
+    },
+    hasStartedRealSpeech: () => realSentenceCount > 0,
+  };
+}
+
+/**
+ * Botão "Testar voz": testa PRIMEIRO o caminho novo (TTS do servidor + elemento <audio> reutilizável)
+ * e só recorre ao speechSynthesis nativo (frase real curta) se o servidor ou play() falhar.
+ */
+export function testSaraVoice(phrase = 'Olá, eu sou a Sara'): void {
+  if (typeof window === 'undefined') return;
   const cleanText = String(phrase || 'Olá, eu sou a Sara').trim();
-  const voice = pickBestFemalePortugueseVoice();
-  const wasBusy = Boolean(window.speechSynthesis.speaking || window.speechSynthesis.pending);
+
+  // Desbloqueia o elemento <audio> reutilizável SINCRONAMENTE dentro do clique antes do fetch assíncrono!
+  unlockMobileAudio(true);
+
+  if (sharedTtsTestAbort) {
+    stopSharedTtsAudioElement();
+  }
+
+  const controller = new AbortController();
+  let cancelled = false;
+  sharedTtsTestAbort = () => {
+    cancelled = true;
+    try {
+      controller.abort();
+    } catch {
+      // ignore
+    }
+  };
 
   pushTtsDiagnostic(
     'info',
-    `Teste de voz iniciado: "${cleanText}"${saraSilenciada ? ' (aviso: Sara estava silenciada)' : ''}`
+    `Teste de voz iniciado (servidor → <audio>): "${cleanText}"${saraSilenciada ? ' (aviso: Sara silenciada)' : ''}`
   );
 
-  let keepAlive: ReturnType<typeof setInterval> | null = null;
-  let safetyTimer: ReturnType<typeof setTimeout> | null = null;
-  let done = false;
-
-  const utterance = new SpeechSynthesisUtterance(cleanText);
-  utterance.lang = voice ? voice.lang || 'pt-PT' : 'pt-PT';
-  utterance.volume = 1;
-  utterance.rate = 1;
-  utterance.pitch = 1.03;
-  if (voice) {
-    utterance.voice = voice;
-  }
-  anchorUtterance(utterance);
-
-  const cleanup = () => {
-    if (done) return;
-    done = true;
-    if (keepAlive) {
-      clearInterval(keepAlive);
-      keepAlive = null;
-    }
-    if (safetyTimer) {
-      clearTimeout(safetyTimer);
-      safetyTimer = null;
-    }
-    releaseUtterance(utterance);
-    notifyTtsDiagnosticListeners();
-  };
-
-  utterance.onstart = () => {
-    mobileTtsUnlocked = true;
-    mobileTtsUnlockState = 'unlocked';
-    pushTtsDiagnostic('info', 'Teste de voz: reprodução iniciada (onstart).');
-  };
-  utterance.onpause = () => {
+  void (async () => {
     try {
-      if (window.speechSynthesis.paused) {
-        window.speechSynthesis.resume();
+      const res = await requestServerTtsAudio(cleanText, controller.signal);
+      if (cancelled) return;
+      if (res.ok && res.blobUrl) {
+        const playRes = await playBlobOnSharedAudioElement(
+          res.blobUrl,
+          res.sizeKb || 0,
+          cleanText,
+          () => !cancelled
+        );
+        if (playRes.played || cancelled) return;
+        pushTtsDiagnostic('warn', `Servidor gerou áudio mas play() falhou (${playRes.reason}); a tentar fallback.`);
+      } else if (res.error === 'aborted') {
+        return;
       }
-    } catch {
-      // ignore
-    }
-  };
-  utterance.onend = () => {
-    pushTtsDiagnostic('info', 'Teste de voz concluído (onend).');
-    cleanup();
-  };
-  utterance.onerror = (ev: any) => {
-    pushTtsDiagnostic('error', `Teste de voz erro: ${String(ev?.error || 'desconhecido')}`);
-    cleanup();
-  };
 
-  safetyTimer = setTimeout(() => {
-    pushTtsDiagnostic('warn', 'Teste de voz: timeout de segurança (onend não disparou).');
-    cleanup();
-  }, 9000);
-
-  keepAlive = setInterval(() => {
-    if (done) {
-      if (keepAlive) clearInterval(keepAlive);
-      return;
-    }
-    try {
-      if (window.speechSynthesis.paused) {
-        window.speechSynthesis.resume();
+      if (!cancelled) {
+        const fbRes = await speakRealSentenceNativeFallback(cleanText, () => !cancelled);
+        if (!fbRes.played && !cancelled) {
+          pushTtsDiagnostic('error', `Teste falhou em ambos os caminhos (servidor + nativo: ${fbRes.reason}).`);
+        }
       }
-    } catch {
-      // ignore
-    }
-  }, 700);
-
-  const startSpeaking = () => {
-    try {
-      window.speechSynthesis.speak(utterance);
-      if (window.speechSynthesis.paused) {
-        window.speechSynthesis.resume();
+    } finally {
+      if (!cancelled) {
+        sharedTtsTestAbort = null;
       }
-    } catch (err: any) {
-      pushTtsDiagnostic('error', `Exceção ao falar no teste: ${err?.message || String(err)}`);
-      cleanup();
     }
-  };
-
-  if (wasBusy) {
-    try {
-      window.speechSynthesis.cancel();
-    } catch {
-      // ignore
-    }
-    setTimeout(startSpeaking, 70);
-  } else {
-    startSpeaking();
-  }
+  })();
 }
 
 export async function acquireVoiceMicPermissionStream(): Promise<MediaStream> {
@@ -4940,6 +5530,7 @@ export function stopSaraSpeech(preservePaused = false): void {
     clearTimeout(restartAfterSpeechTimer);
     restartAfterSpeechTimer = null;
   }
+  stopSharedTtsAudioElement();
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try {
       window.speechSynthesis.cancel();
@@ -5147,8 +5738,7 @@ export function speakAsSara(
     return;
   }
 
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-    pushTtsDiagnostic('error', 'speechSynthesis indisponível para falar.');
+  if (typeof window === 'undefined') {
     opts.onFinished?.();
     return;
   }
@@ -5196,6 +5786,33 @@ export function speakAsSara(
 
     const speechChunks = splitTextForFluentSpeech(spoken, 145);
     if (speechChunks.length === 0) {
+      opts.onFinished?.();
+      return;
+    }
+
+    // No celular: usa voz gerada no servidor (WAV via <audio> reutilizável) como motor principal,
+    // com fallback automático para speechSynthesis nativo (frase real curta) se o servidor/play falhar.
+    if (isMobileSpeechClient()) {
+      pauseRecognitionForTtsFn?.();
+      clearActiveVoiceBufferFn?.();
+      activeStreamingAbortFn?.();
+      activeStreamingAbortFn = null;
+      activeStreamingPauseFn = null;
+
+      const serverSession = createServerAudioStreamingSession({
+        allowInfraMention: opts.allowInfraMention,
+        isQuestionReply: opts.isQuestionReply,
+        onFinished: opts.onFinished,
+      });
+      for (const ch of speechChunks) {
+        serverSession.pushSentence(ch);
+      }
+      serverSession.finish();
+      return;
+    }
+
+    if (!('speechSynthesis' in window)) {
+      pushTtsDiagnostic('error', 'speechSynthesis indisponível para falar.');
       opts.onFinished?.();
       return;
     }
@@ -5636,15 +6253,31 @@ export function createStreamingSpeechSession(
     !enabled ||
     saraSilenciada ||
     saraModoChamada ||
-    typeof window === 'undefined' ||
-    !('speechSynthesis' in window)
+    typeof window === 'undefined'
   ) {
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    if (typeof window !== 'undefined') {
       pushTtsDiagnostic(
         'warn',
         `Streaming de voz ignorado: enabled=${enabled}, silenciada=${saraSilenciada}, modoChamada=${saraModoChamada}`
       );
     }
+    return {
+      pushSentence: () => {},
+      finish: () => {
+        opts.onFinished?.();
+      },
+      abort: () => {},
+      hasStartedRealSpeech: () => false,
+    };
+  }
+
+  // No celular: voz gerada no servidor (WAV via <audio> reutilizável) como principal, com fallback nativo
+  if (isMobileSpeechClient()) {
+    return createServerAudioStreamingSession(opts);
+  }
+
+  if (!('speechSynthesis' in window)) {
+    pushTtsDiagnostic('error', 'speechSynthesis indisponível para falar.');
     return {
       pushSentence: () => {},
       finish: () => {

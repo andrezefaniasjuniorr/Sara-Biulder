@@ -93,6 +93,7 @@ import {
   runSaraFinalTest,
   runSaraStream,
   type ConvertedImage,
+  getSavedGeminiKey,
 } from './services/saraAiService';
 import {
   digestLongPromptInParts,
@@ -247,6 +248,7 @@ import {
   setSaraCallMode,
   setSaraSilenced,
   setSpeakingStateListener,
+  setTtsApiKeyProvider,
   setVoiceVigiaMode,
   speakAsSara,
   speakAsSaraAndWait,
@@ -2161,6 +2163,8 @@ export default function App() {
     } else {
       setUnreadAlertsCount(0);
     }
+
+    setTtsApiKeyProvider(getSavedGeminiKey);
 
     const handleAnyGestureUnlock = () => {
       if (isMobileTtsUnlocked()) {

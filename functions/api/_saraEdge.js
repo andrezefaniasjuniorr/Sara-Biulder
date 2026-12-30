@@ -1597,4 +1597,212 @@ export async function transcribeAudioEdge(apiKeysInput, body = {}) {
   };
 }
 
+const EDGE_TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
+const EDGE_MAX_TTS_CHARS = 900;
+
+function sanitizeEdgeTtsText(rawText) {
+  return String(rawText || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/`[^`]*`/g, ' ')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, EDGE_MAX_TTS_CHARS);
+}
+
+function extractEdgeInteractionAudio(parsed) {
+  if (parsed?.output_audio?.data) {
+    return {
+      data: String(parsed.output_audio.data).trim(),
+      mimeType: String(parsed.output_audio.mime_type || 'audio/wav').trim() || 'audio/wav',
+    };
+  }
+  const steps = Array.isArray(parsed?.steps) ? parsed.steps : [];
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (!step) continue;
+    const content = Array.isArray(step.content) ? step.content : [];
+    for (let j = content.length - 1; j >= 0; j--) {
+      const part = content[j];
+      if (part?.type === 'audio' && part?.data) {
+        return {
+          data: String(part.data).trim(),
+          mimeType: String(part.mime_type || 'audio/wav').trim() || 'audio/wav',
+        };
+      }
+    }
+    if (step?.type === 'audio' && step?.data) {
+      return {
+        data: String(step.data).trim(),
+        mimeType: String(step.mime_type || 'audio/wav').trim() || 'audio/wav',
+      };
+    }
+  }
+  return null;
+}
+
+export async function synthesizeSpeechEdge(apiKeys, body) {
+  const text = sanitizeEdgeTtsText(body?.text || '');
+  if (!text) {
+    const err = new Error('Texto vazio para síntese de voz.');
+    err.status = 400;
+    err.rawApiError = err.message;
+    throw err;
+  }
+
+  const requestedVoice = String(body?.voice || 'Kore').trim() || 'Kore';
+  const requestedLang = String(body?.lang || 'pt-PT').trim() || 'pt-PT';
+  const attempts = [];
+  let lastErrorText = '';
+  let lastStatus = 502;
+  let lastModel = '';
+  let isAuthFailure = false;
+
+  const callTtsOnce = async (apiKey, model, minimalConfig) => {
+    const url = 'https://generativelanguage.googleapis.com/v1beta/interactions';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    const payload = minimalConfig
+      ? {
+          model,
+          input: text,
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [{ voice: requestedVoice }],
+          },
+          store: false,
+        }
+      : {
+          model,
+          input: [
+            {
+              type: 'text',
+              text,
+              annotations: [
+                {
+                  type: 'speech_metadata',
+                  style: 'Clear, natural, warm European Portuguese female assistant voice',
+                },
+              ],
+            },
+          ],
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [
+              {
+                language: requestedLang,
+                voice: requestedVoice,
+              },
+            ],
+          },
+          store: false,
+        };
+
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+          'User-Agent': 'aistudio-build',
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      const rawText = await resp.text();
+      if (!resp.ok) {
+        const lower = rawText.toLowerCase();
+        const authErr =
+          resp.status === 401 ||
+          lower.includes('unauthenticated') ||
+          lower.includes('api_key_invalid') ||
+          lower.includes('bound service account is deleted');
+        return {
+          ok: false,
+          status: resp.status,
+          error: rawText.replace(/\s+/g, ' ').trim().slice(0, 600) || `HTTP ${resp.status}`,
+          authErr,
+        };
+      }
+      const parsed = safeParseJson(rawText);
+      const audio = extractEdgeInteractionAudio(parsed);
+      if (!audio || !audio.data) {
+        return {
+          ok: false,
+          status: 502,
+          error: `Modelo ${model} respondeu sem dados de áudio.`,
+          authErr: false,
+        };
+      }
+      const cleanBase64 = audio.data.replace(/^data:audio\/[^;]+;base64,/i, '').replace(/\s+/g, '');
+      const approxBytes = Math.floor((cleanBase64.length * 3) / 4);
+      const sizeKb = Number((approxBytes / 1024).toFixed(1));
+      return {
+        ok: true,
+        status: resp.status,
+        audioBase64: cleanBase64,
+        mimeType: audio.mimeType || 'audio/wav',
+        sizeKb,
+      };
+    } catch (fetchErr) {
+      return {
+        ok: false,
+        status: fetchErr?.name === 'AbortError' ? 504 : 502,
+        error: String(fetchErr?.message || fetchErr || 'Erro de rede'),
+        authErr: false,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  for (const model of EDGE_TTS_MODELS) {
+    lastModel = model;
+    for (let k = 0; k < apiKeys.length; k++) {
+      const apiKey = apiKeys[k];
+      for (const minimalConfig of [false, true]) {
+        const res = await callTtsOnce(apiKey, model, minimalConfig);
+        if (res.ok) {
+          attempts.push({ model, minimalConfig, ok: true, sizeKb: res.sizeKb, mimeType: res.mimeType });
+          return {
+            ok: true,
+            audioBase64: res.audioBase64,
+            mimeType: res.mimeType,
+            sizeKb: res.sizeKb,
+            model,
+            voice: requestedVoice,
+            attempts,
+          };
+        }
+        lastStatus = res.status || 502;
+        lastErrorText = res.error || `HTTP ${lastStatus}`;
+        isAuthFailure = Boolean(res.authErr);
+        attempts.push({ model, minimalConfig, ok: false, status: lastStatus, error: lastErrorText });
+        if (isAuthFailure) break;
+        const lower = lastErrorText.toLowerCase();
+        const isSchemaErr =
+          !minimalConfig &&
+          (lastStatus === 400 ||
+            lower.includes('language') ||
+            lower.includes('speech_metadata') ||
+            lower.includes('annotations') ||
+            lower.includes('invalid'));
+        if (!isSchemaErr) break;
+      }
+      if (!isAuthFailure) break;
+    }
+    if (isAuthFailure) break;
+  }
+
+  const err = new Error(lastErrorText || 'Falha ao gerar voz no servidor.');
+  err.status = isAuthFailure ? 401 : lastStatus || 502;
+  err.isAuthError = isAuthFailure;
+  err.rawApiError = err.message;
+  err.modelTried = lastModel;
+  err.diagnostics = { modelTried: lastModel, attempts };
+  throw err;
+}
+
+
 

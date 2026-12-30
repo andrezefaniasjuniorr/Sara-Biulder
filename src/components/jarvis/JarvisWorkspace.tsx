@@ -7224,9 +7224,9 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                 </div>
                 <div className="grid grid-cols-2 gap-1 text-[10px] font-mono leading-tight">
                   <div className="px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-200">
-                    Desbloqueada:{' '}
+                    Áudio HTML:{' '}
                     <span className={ttsStatus.unlocked ? 'text-emerald-300 font-bold' : 'text-amber-300 font-bold'}>
-                      {ttsStatus.unlocked ? 'Sim' : ttsStatus.unlockState === 'attempting' ? 'A tentar' : 'Não'}
+                      {ttsStatus.unlocked ? 'Pronto' : ttsStatus.unlockState === 'attempting' ? 'A abrir' : 'Pendente'}
                     </span>
                   </div>
                   <div className="px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-200">
@@ -7236,13 +7236,42 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     </span>
                   </div>
                   <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-300 break-words">
-                    Vozes: <span className="text-cyan-200 font-bold">{ttsStatus.voicesCount}</span> •{' '}
-                    <span className="text-slate-100">{ttsStatus.selectedVoice}</span>
+                    TTS servidor:{' '}
+                    <span
+                      className={
+                        ttsStatus.lastServerStatus.startsWith('OK')
+                          ? 'text-emerald-300 font-bold'
+                          : ttsStatus.lastServerStatus.startsWith('ERRO')
+                          ? 'text-rose-300 font-bold'
+                          : 'text-slate-200'
+                      }
+                    >
+                      {ttsStatus.lastServerStatus}
+                    </span>
+                    {ttsStatus.lastServerSizeKb !== null && (
+                      <span className="text-cyan-200 tabular-nums"> • {ttsStatus.lastServerSizeKb} KB</span>
+                    )}
                   </div>
-                  <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-300 tabular-nums">
-                    speaking: <span className="text-cyan-200">{String(ttsStatus.speaking)}</span> • pending:{' '}
-                    <span className="text-cyan-200">{String(ttsStatus.pending)}</span> • paused:{' '}
-                    <span className="text-amber-200">{String(ttsStatus.paused)}</span>
+                  <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-300 break-words">
+                    play():{' '}
+                    <span
+                      className={
+                        ttsStatus.lastPlayStatus === 'aceite'
+                          ? 'text-emerald-300 font-bold'
+                          : ttsStatus.lastPlayStatus.startsWith('rejeitado')
+                          ? 'text-rose-300 font-bold'
+                          : 'text-slate-200'
+                      }
+                    >
+                      {ttsStatus.lastPlayStatus}
+                    </span>{' '}
+                    • Motor:{' '}
+                    <span className="text-cyan-200 font-bold">
+                      {ttsStatus.engine === 'server' ? 'Servidor' : 'Nativo'}
+                    </span>
+                  </div>
+                  <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-400 tabular-nums">
+                    Fallback: {ttsStatus.voicesCount} vozes • s={String(ttsStatus.speaking)} p={String(ttsStatus.pending)} pa={String(ttsStatus.paused)}
                   </div>
                 </div>
                 {ttsLogs.length > 0 && (

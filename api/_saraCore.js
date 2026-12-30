@@ -2477,4 +2477,178 @@ export async function transcribeAudioNode(body = {}, overrideKey) {
   };
 }
 
+const TTS_MODEL_CHAIN = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
+const MAX_TTS_TEXT_CHARS = 900;
+
+function sanitizeTtsServerText(rawText) {
+  return String(rawText || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/`[^`]*`/g, ' ')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_TTS_TEXT_CHARS);
+}
+
+function extractInteractionAudioData(interaction) {
+  if (interaction?.output_audio?.data) {
+    return {
+      data: String(interaction.output_audio.data).trim(),
+      mimeType: String(interaction.output_audio.mime_type || 'audio/wav').trim() || 'audio/wav',
+    };
+  }
+  const steps = Array.isArray(interaction?.steps) ? interaction.steps : [];
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (!step) continue;
+    const content = Array.isArray(step.content) ? step.content : [];
+    for (let j = content.length - 1; j >= 0; j--) {
+      const part = content[j];
+      if (part?.type === 'audio' && part?.data) {
+        return {
+          data: String(part.data).trim(),
+          mimeType: String(part.mime_type || 'audio/wav').trim() || 'audio/wav',
+        };
+      }
+    }
+    if (step?.type === 'audio' && step?.data) {
+      return {
+        data: String(step.data).trim(),
+        mimeType: String(step.mime_type || 'audio/wav').trim() || 'audio/wav',
+      };
+    }
+  }
+  return null;
+}
+
+export async function synthesizeSpeechNode(body, overrideKey) {
+  const text = sanitizeTtsServerText(body?.text || '');
+  if (!text) {
+    const err = new Error('Texto vazio para síntese de voz.');
+    err.status = 400;
+    err.rawApiError = err.message;
+    throw err;
+  }
+
+  const requestedVoice = String(body?.voice || 'Kore').trim() || 'Kore';
+  const requestedLang = String(body?.lang || 'pt-PT').trim() || 'pt-PT';
+  const audioAi = getAudioGeminiClient(overrideKey);
+  const attempts = [];
+  let lastError = null;
+  let lastStatus = null;
+  let lastModel = '';
+
+  const invokeModel = async (model, minimalConfig) => {
+    const payload = minimalConfig
+      ? {
+          model,
+          input: text,
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [{ voice: requestedVoice }],
+          },
+          store: false,
+        }
+      : {
+          model,
+          input: [
+            {
+              type: 'text',
+              text,
+              annotations: [
+                {
+                  type: 'speech_metadata',
+                  style: 'Clear, natural, warm European Portuguese female assistant voice',
+                },
+              ],
+            },
+          ],
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [
+              {
+                language: requestedLang,
+                voice: requestedVoice,
+              },
+            ],
+          },
+          store: false,
+        };
+
+    return withTimeout(audioAi.interactions.create(payload), 20000, model);
+  };
+
+  for (const model of TTS_MODEL_CHAIN) {
+    lastModel = model;
+    for (const minimalConfig of [false, true]) {
+      try {
+        const interaction = await invokeModel(model, minimalConfig);
+        const extracted = extractInteractionAudioData(interaction);
+        if (!extracted || !extracted.data) {
+          const emptyErr = new Error(`Modelo ${model} respondeu sem dados de áudio.`);
+          emptyErr.status = 502;
+          throw emptyErr;
+        }
+        const cleanBase64 = extracted.data.replace(/^data:audio\/[^;]+;base64,/i, '').replace(/\s+/g, '');
+        const approxBytes = Math.floor((cleanBase64.length * 3) / 4);
+        const sizeKb = Number((approxBytes / 1024).toFixed(1));
+        attempts.push({ model, minimalConfig, ok: true, sizeKb, mimeType: extracted.mimeType });
+        return {
+          ok: true,
+          audioBase64: cleanBase64,
+          mimeType: extracted.mimeType || 'audio/wav',
+          sizeKb,
+          model,
+          voice: requestedVoice,
+          attempts,
+        };
+      } catch (err) {
+        const detail = extractApiErrorDetail(err);
+        lastError = err;
+        lastStatus = detail.status;
+        attempts.push({
+          model,
+          minimalConfig,
+          ok: false,
+          status: detail.status,
+          error: detail.message,
+        });
+        console.error(
+          `[/api/jarvis tts_speak] Falha em ${model} (minimal=${minimalConfig}) | HTTP ${detail.status || 'ERR'}:`,
+          detail.message
+        );
+        if (isAuthCredentialError(err)) {
+          break;
+        }
+        // Só repete no mesmo modelo em modo minimal se o erro parecer de schema/parâmetro
+        const lower = String(detail.message || '').toLowerCase();
+        const isSchemaErr =
+          !minimalConfig &&
+          (detail.status === 400 ||
+            lower.includes('language') ||
+            lower.includes('speech_metadata') ||
+            lower.includes('annotations') ||
+            lower.includes('invalid'));
+        if (!isSchemaErr) {
+          break;
+        }
+      }
+    }
+    if (lastError && isAuthCredentialError(lastError)) {
+      break;
+    }
+  }
+
+  const detail = extractApiErrorDetail(lastError);
+  const enriched = new Error(detail.message || 'Falha ao gerar voz no servidor.');
+  enriched.status = lastStatus === 401 || isAuthCredentialError(lastError) ? 401 : lastStatus || 502;
+  enriched.isAuthError = isAuthCredentialError(lastError);
+  enriched.rawApiError = enriched.message;
+  enriched.modelTried = lastModel;
+  enriched.diagnostics = { modelTried: lastModel, attempts };
+  throw enriched;
+}
+
+
 

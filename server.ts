@@ -29,6 +29,7 @@ import {
   searchYouTubeTrackNode,
   shouldEnableGoogleSearchForPrompt,
   streamSaraConversation,
+  synthesizeSpeechNode,
   transcribeAudioNode,
   withTimeout,
 } from './api/_saraCore.js';
@@ -404,6 +405,12 @@ async function startServer() {
         const result = await transcribeAudioNode(req.body || {}, customKey);
         return res.json(result);
       }
+      if (req.body?.action === 'tts_speak') {
+        const headerKey = req.headers['x-gemini-api-key'];
+        const customKey = typeof headerKey === 'string' ? headerKey : undefined;
+        const result = await synthesizeSpeechNode(req.body || {}, customKey);
+        return res.json(result);
+      }
       const headerKey = req.headers['x-gemini-api-key'];
       const customKey = typeof headerKey === 'string' ? headerKey : undefined;
       const ai = getGeminiClient(customKey);
@@ -431,6 +438,28 @@ async function startServer() {
           recordedMimeType: diagnostics?.recordedMimeType || req.body?.recordedMimeType || null,
           sizeKb: diagnostics?.sizeKb ?? null,
           durationMs: diagnostics?.durationMs ?? req.body?.durationMs ?? null,
+          attempts: diagnostics?.attempts || [],
+          retryable: !authFail && status >= 500,
+          code: authFail ? 'AUTH_INVALID' : undefined,
+        });
+      }
+      if (req.body?.action === 'tts_speak') {
+        const authFail = isAuthCredentialError(err);
+        const status = authFail
+          ? 401
+          : Number(err?.status) >= 400 && Number(err?.status) < 600
+          ? Number(err.status)
+          : 500;
+        const apiError = String(
+          err?.rawApiError || err?.message || 'Erro desconhecido ao gerar voz.'
+        );
+        const diagnostics = err?.diagnostics || {};
+        return res.status(status).json({
+          ok: false,
+          error: apiError,
+          apiError,
+          httpStatus: status,
+          modelTried: err?.modelTried || diagnostics?.modelTried || null,
           attempts: diagnostics?.attempts || [],
           retryable: !authFail && status >= 500,
           code: authFail ? 'AUTH_INVALID' : undefined,
