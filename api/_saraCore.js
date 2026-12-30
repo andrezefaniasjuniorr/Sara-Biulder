@@ -2153,4 +2153,133 @@ REGRAS OBRIGATÓRIAS:
   };
 }
 
+const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/aac',
+  'audio/x-m4a',
+  'audio/m4a',
+  'audio/flac',
+]);
+
+const MAX_AUDIO_BASE64_CHARS = 14_000_000; // ~10 MB decoded audio limit
+
+let defaultAudioAiClient = null;
+let defaultAudioAiKey = '';
+
+function getAudioGeminiClient(overrideKey) {
+  const apiKey = resolveApiKey(overrideKey);
+  if (!overrideKey && defaultAudioAiClient && defaultAudioAiKey === apiKey) {
+    return defaultAudioAiClient;
+  }
+  const client = new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+  if (!overrideKey) {
+    defaultAudioAiClient = client;
+    defaultAudioAiKey = apiKey;
+  }
+  return client;
+}
+
+function normalizeAudioMimeType(rawMime) {
+  const base = String(rawMime || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  if (ALLOWED_AUDIO_MIMES.has(base)) {
+    return base === 'audio/m4a' || base === 'audio/x-m4a'
+      ? 'audio/mp4'
+      : base === 'audio/x-wav'
+      ? 'audio/wav'
+      : base;
+  }
+  return null;
+}
+
+function cleanTranscriptionOutput(rawText) {
+  let clean = String(rawText || '').trim();
+  if (!clean) return '';
+  clean = clean.replace(/^["'“”‘’]+|["'“”‘’]+$/g, '').trim();
+  if (
+    /^[\[\(]?\s*(sil[eê]ncio|ru[ií]do|m[uú]sica|inaud[ií]vel|blank_audio|sem fala|nada|vazio|\.{2,}|…+)\s*[\]\)]?[.!?]*$/i.test(
+      clean
+    )
+  ) {
+    return '';
+  }
+  const alnum = clean.replace(/[^\p{L}\p{N}]/gu, '');
+  if (alnum.length < 2) return '';
+  return clean;
+}
+
+export async function transcribeAudioNode(body = {}, overrideKey) {
+  const rawAudio = String(body?.audioBase64 || '').trim();
+  const dataUrlMatch = rawAudio.match(/^data:([^;]+);base64,(.+)$/s);
+  const base64Data = (dataUrlMatch ? dataUrlMatch[2] : rawAudio).replace(/\s+/g, '');
+
+  if (!base64Data || base64Data.length < 200) {
+    return { ok: true, transcript: '', empty: true };
+  }
+  if (base64Data.length > MAX_AUDIO_BASE64_CHARS) {
+    const sizeErr = new Error('Áudio demasiado grande. Envia gravações mais curtas.');
+    sizeErr.status = 413;
+    throw sizeErr;
+  }
+  if (!/^[A-Za-z0-9+/=]+$/.test(base64Data)) {
+    const fmtErr = new Error('Formato de áudio inválido.');
+    fmtErr.status = 400;
+    throw fmtErr;
+  }
+
+  const mimeType = normalizeAudioMimeType(body?.mimeType || (dataUrlMatch ? dataUrlMatch[1] : ''));
+  if (!mimeType) {
+    const mimeErr = new Error('Tipo de áudio não suportado para transcrição.');
+    mimeErr.status = 400;
+    throw mimeErr;
+  }
+
+  const audioAi = getAudioGeminiClient(overrideKey);
+  const languageHint = String(body?.lang || 'pt-PT').slice(0, 12);
+
+  const interaction = await withTimeout(
+    audioAi.interactions.create({
+      model: 'gemini-3.5-transcribe',
+      input: [
+        {
+          type: 'audio',
+          data: base64Data,
+          mime_type: mimeType,
+        },
+        {
+          type: 'text',
+          text: `Transcreve exatamente o que foi dito neste áudio em português (${languageHint}). Devolve apenas o texto falado, sem aspas, sem explicações e sem inventar palavras se houver apenas silêncio ou ruído.`,
+        },
+      ],
+      store: false,
+    }),
+    18000,
+    'gemini-3.5-transcribe'
+  );
+
+  const transcript = cleanTranscriptionOutput(interaction?.output_text);
+  return {
+    ok: true,
+    transcript,
+    empty: !transcript,
+    model: 'gemini-3.5-transcribe',
+  };
+}
+
 

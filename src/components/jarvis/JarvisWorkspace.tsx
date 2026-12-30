@@ -259,6 +259,8 @@ interface JarvisWorkspaceProps {
   onBargeIn?: () => void;
   micErrorMsg?: string | null;
   interimVoiceText?: string;
+  conversationPhase?: 'off' | 'listening' | 'transcribing' | 'thinking' | 'speaking';
+  onThinkingChange?: (thinking: boolean) => void;
   onDismissMicError?: () => void;
   isMicAllowedSaved?: boolean;
   onSwitchMode: (mode: WorkspaceMode) => void;
@@ -808,8 +810,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   externalNotifyChatRef,
   onToggleMic,
   onSilenceSara,
+  onBargeIn,
   micErrorMsg = null,
   interimVoiceText = '',
+  conversationPhase,
+  onThinkingChange,
   onDismissMicError,
   isMicAllowedSaved = false,
   onSwitchMode,
@@ -958,6 +963,9 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   const lastDomainRef = useRef<JarvisDomainTopic>(initialBundle.memory.lastDomain || 'general');
   const [mood, setMood] = useState<JarvisHeadMood>('idle');
   const [isThinking, setIsThinking] = useState(false);
+  useEffect(() => {
+    onThinkingChange?.(isThinking);
+  }, [isThinking, onThinkingChange]);
   const [streamingReply, setStreamingReply] = useState<string | null>(null);
   const [thinkingPercent, setThinkingPercent] = useState(0);
   const [thinkingLogs, setThinkingLogs] = useState<string[]>([]);
@@ -4017,7 +4025,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       };
       aiHistoryRef.current = [...aiHistoryRef.current.slice(-18), userHistoryEntry];
 
-      if (source === 'text') {
+      // Mostrar sempre a fala transcrita (voz) e mensagens de texto no chat
+      if (source === 'text' || source === 'voice') {
         setConversation((prev) => [...prev, userHistoryEntry]);
       }
 
@@ -6528,8 +6537,14 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                       isThinking={isThinking}
                       isPaused={effectivePaused}
                       isSuspended={!isHologramVisible}
+                      conversationPhase={conversationPhase}
                       size="full"
-                      onClickHead={() => unlockMobileAudio()}
+                      onClickHead={() => {
+                        unlockMobileAudio();
+                        if (isSaraSpeaking) {
+                          onBargeIn?.();
+                        }
+                      }}
                     />
                   </ModuleErrorBoundary>
 
@@ -6625,11 +6640,13 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                           ? 'MODO CHAMADA'
                           : isSaraSilenced
                           ? 'SILENCIADA'
-                          : isSaraSpeaking
-                          ? 'VOZ ATIVA'
-                          : isListening
-                          ? 'ESCUTA ATIVA'
-                          : 'ESCUTA EM ESPERA'}
+                          : conversationPhase === 'transcribing' || conversationPhase === 'thinking' || isThinking
+                          ? 'A PENSAR'
+                          : conversationPhase === 'speaking' || isSaraSpeaking
+                          ? 'A FALAR'
+                          : conversationPhase === 'listening' || isListening
+                          ? 'A OUVIR'
+                          : 'DESLIGADO'}
                       </div>
                     </div>
 
@@ -6662,6 +6679,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                         isThinking={isThinking}
                         isPaused={effectivePaused}
                         isSuspended={!isAssistenteVisible}
+                        conversationPhase={conversationPhase}
                         size="split"
                         onClickHead={() => setStageLayout('focus')}
                       />
@@ -6998,6 +7016,12 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                 A ouvir: {interimVoiceText}
               </div>
             )}
+            {conversationPhase === 'transcribing' && (
+              <div className="mb-1.5 px-2.5 py-1 rounded-lg bg-cyan-500/15 border border-cyan-400/40 text-[10px] text-cyan-200 flex items-center gap-1.5">
+                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                <span>A transcrever e preparar resposta...</span>
+              </div>
+            )}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -7013,13 +7037,42 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                   onToggleMic();
                 }}
                 className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 border transition cursor-pointer ${
-                  isListening
-                    ? 'bg-emerald-500/25 border-emerald-400 text-emerald-300 shadow-[0_0_22px_rgba(16,185,129,0.45)]'
+                  conversationPhase === 'listening' || isListening
+                    ? 'bg-emerald-500/25 border-emerald-400 text-emerald-300 shadow-[0_0_22px_rgba(16,185,129,0.45)] animate-pulse'
+                    : conversationPhase === 'transcribing' || conversationPhase === 'thinking'
+                    ? 'bg-rose-500/25 border-rose-400 text-rose-200 shadow-[0_0_18px_rgba(244,63,94,0.4)]'
+                    : conversationPhase === 'speaking'
+                    ? 'bg-cyan-500/25 border-cyan-300 text-cyan-100 shadow-[0_0_18px_rgba(0,229,255,0.45)]'
                     : 'bg-gradient-to-br from-cyan-500/25 to-[#FF2A4B]/20 border-[#00E5FF]/60 text-cyan-200 hover:shadow-[0_0_18px_rgba(0,229,255,0.35)]'
                 }`}
-                title={isListening ? 'Microfone ativo' : 'Falar com a SARA'}
+                title={
+                  conversationPhase === 'listening' || isListening
+                    ? 'A ouvir — toca para desligar Modo Conversa'
+                    : conversationPhase === 'transcribing' || conversationPhase === 'thinking'
+                    ? 'A pensar — toca para desligar Modo Conversa'
+                    : conversationPhase === 'speaking'
+                    ? 'A falar — toca para interromper / desligar'
+                    : 'Desligado — toca para ligar Modo Conversa'
+                }
+                aria-label={
+                  conversationPhase && conversationPhase !== 'off'
+                    ? `Modo Conversa: ${
+                        conversationPhase === 'listening'
+                          ? 'A ouvir'
+                          : conversationPhase === 'speaking'
+                          ? 'A falar'
+                          : 'A pensar'
+                      }. Toca para desligar.`
+                    : 'Modo Conversa desligado. Toca para ligar.'
+                }
               >
-                {isListening ? <Mic className="w-5 h-5" /> : <MicOff className="w-5 h-5" />}
+                {conversationPhase && conversationPhase !== 'off' ? (
+                  <Mic className="w-5 h-5" />
+                ) : isListening ? (
+                  <Mic className="w-5 h-5" />
+                ) : (
+                  <MicOff className="w-5 h-5" />
+                )}
               </button>
 
               <button

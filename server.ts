@@ -29,6 +29,7 @@ import {
   searchYouTubeTrackNode,
   shouldEnableGoogleSearchForPrompt,
   streamSaraConversation,
+  transcribeAudioNode,
   withTimeout,
 } from './api/_saraCore.js';
 import { runBuilderV2Stage } from './api/_builderV2.js';
@@ -417,6 +418,34 @@ async function startServer() {
   app.post('/api/sara', handleSaraChat);
   app.post('/api/jarvis', handleJarvisRequest);
   app.post('/api/jarvis-stream', handleJarvisStream);
+
+  app.post('/api/transcribe', async (req, res) => {
+    try {
+      const headerKey = req.headers['x-gemini-api-key'];
+      const customKey = typeof headerKey === 'string' ? headerKey : undefined;
+      const result = await transcribeAudioNode(req.body || {}, customKey);
+      return res.json(result);
+    } catch (err: any) {
+      console.error('Erro /api/transcribe:', err?.message || err);
+      const isOwner = Boolean(req.body?.userIdentity?.isOwner);
+      const authFail = isAuthCredentialError(err);
+      const status = authFail
+        ? 401
+        : err?.status === 400 || err?.status === 413 || err?.status === 403
+        ? err.status
+        : 500;
+      const message =
+        status === 400 || status === 413
+          ? String(err?.message || 'Áudio inválido.')
+          : formatFriendlyAiError(err, isOwner);
+      return res.status(status).json({
+        ok: false,
+        error: message,
+        retryable: !authFail && status >= 500,
+        code: authFail ? 'AUTH_INVALID' : undefined,
+      });
+    }
+  });
 
   app.post('/api/diagram-research', async (req, res) => {
     try {

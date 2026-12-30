@@ -261,6 +261,11 @@ import {
   type VoiceReadingStatus,
 } from './utils/voiceService';
 import {
+  createMobileConversationController,
+  type ConversationLoopPhase,
+  type MobileConversationController,
+} from './utils/mobileConversationMode';
+import {
   loadJarvisAlarms,
   saveJarvisAlarms,
 } from './services/jarvisService';
@@ -913,11 +918,14 @@ export default function App() {
   });
   const [micErrorMsg, setMicErrorMsg] = useState<string | null>(null);
   const [interimVoiceText, setInterimVoiceText] = useState<string>('');
+  const [conversationPhase, setConversationPhase] = useState<ConversationLoopPhase>('off');
   const micAllowedSavedRef = useRef<boolean>(isMicAllowedSaved);
   micAllowedSavedRef.current = isMicAllowedSaved;
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingVoiceConfirmation | null>(null);
   const shouldKeepListeningRef = useRef(false);
   const stopMicRef = useRef<(() => void) | null>(null);
+  const mobileConvRef = useRef<MobileConversationController | null>(null);
+  const jarvisThinkingRef = useRef(false);
   const startHandsFreeMicRef = useRef<(() => void) | null>(null);
   const voiceDispatchInFlightRef = useRef(false);
   const lastVoiceDispatchRef = useRef<{ norm: string; ts: number }>({ norm: '', ts: 0 });
@@ -1205,12 +1213,22 @@ export default function App() {
     };
   }, []);
 
+  const handleJarvisThinkingChange = useCallback((thinking: boolean) => {
+    jarvisThinkingRef.current = thinking;
+    mobileConvRef.current?.setExternalState({ thinking });
+  }, []);
+
   useEffect(() => {
     setSpeakingStateListener((speaking) => {
       isSaraSpeakingRef.current = speaking;
       setIsSaraSpeaking(speaking);
+      mobileConvRef.current?.setExternalState({ speaking });
     });
-    return () => setSpeakingStateListener(null);
+    return () => {
+      setSpeakingStateListener(null);
+      mobileConvRef.current?.stop();
+      mobileConvRef.current = null;
+    };
   }, []);
 
   const showToast = useCallback((msg: string) => {
@@ -1223,9 +1241,12 @@ export default function App() {
   const handleLogout = useCallback(
     async (notice?: string, spokenGoodbye?: string) => {
       shouldKeepListeningRef.current = false;
+      mobileConvRef.current?.stop();
+      mobileConvRef.current = null;
       stopMicRef.current?.();
       stopMicRef.current = null;
       setIsListening(false);
+      setConversationPhase('off');
       stopSaraSpeech();
       stopVoiceReading();
 
@@ -4265,7 +4286,9 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
       setIsVoiceProcessing(false);
       setIsListeningAfterBargeIn(true);
 
-      if (!shouldKeepListeningRef.current) {
+      if (mobileConvRef.current?.isActive()) {
+        mobileConvRef.current.forceResumeListening();
+      } else if (!shouldKeepListeningRef.current) {
         startHandsFreeMicRef.current?.();
       }
 
@@ -4429,9 +4452,12 @@ Código 100% real, completo, zero mocks, mantendo o código anterior intacto.`,
 
   const stopHandsFreeMic = useCallback(() => {
     shouldKeepListeningRef.current = false;
+    mobileConvRef.current?.stop();
+    mobileConvRef.current = null;
     stopMicRef.current?.();
     stopMicRef.current = null;
     setIsListening(false);
+    setConversationPhase('off');
   }, []);
 
   const handleSaraFixError = useCallback(
@@ -10071,10 +10097,240 @@ Pedido do utilizador: ${activePrompt}`
     };
   }, [session]);
 
+  const dispatchVoiceTranscriptForMobile = useCallback(
+    (rawVoiceText: string) => {
+      const cleanRaw = String(rawVoiceText || '').trim();
+      if (!cleanRaw) {
+        mobileConvRef.current?.forceResumeListening();
+        return;
+      }
+
+      const voiceGuard = evaluateNonOwnerGuard(cleanRaw, session);
+      if (voiceGuard.intercepted) {
+        speakAsSara(
+          voiceGuard.voiceSummary || voiceGuard.reply || 'Não tens acesso a isso.',
+          voiceEnabledRef.current,
+          { level: 'short', forceSpeak: true }
+        );
+        return;
+      }
+
+      const voiceRecon = reconstructDistortedVoiceInput(cleanRaw, voiceContextRef.current);
+      const cleanTranscript = voiceRecon.reconstructed || voiceRecon.cleaned || cleanRaw;
+      const normVoice = cleanTranscript
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9\s]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!normVoice) {
+        mobileConvRef.current?.forceResumeListening();
+        return;
+      }
+
+      const nowTs = Date.now();
+      if (
+        (lastVoiceDispatchRef.current.norm === normVoice &&
+          nowTs - lastVoiceDispatchRef.current.ts < 850) ||
+        voiceDispatchInFlightRef.current
+      ) {
+        return;
+      }
+
+      // "Sara" / "Ei Sara" apenas
+      if (
+        /^sara[.!?]*$/i.test(cleanTranscript.trim()) ||
+        (bgSettingsRef.current.eiSaraEnabled &&
+          /^(ei|hey|eh|oi)\s+sara[.!?]*$/i.test(cleanTranscript.trim()))
+      ) {
+        touchInteractiveActivity('wake_word_sara');
+        speakAsSara('Estou aqui.', voiceEnabledRef.current, {
+          level: 'short',
+          forceSpeak: true,
+          bypassSilence: true,
+          isBargeInAck: true,
+        });
+        return;
+      }
+
+      // Garante voz desbloqueada e modo ativo
+      if (isSaraSilencedRef.current && !isCallModeRef.current) {
+        isSaraSilencedRef.current = false;
+        setSaraSilenced(false);
+        setIsSaraSilencedState(false);
+      }
+
+      if (!voiceRecon.unintelligible) {
+        pushRecentUtterance(cleanTranscript);
+      }
+
+      lastVoiceDispatchRef.current = { norm: normVoice, ts: nowTs };
+      voiceDispatchInFlightRef.current = true;
+      setIsVoiceProcessing(true);
+      touchInteractiveActivity('voice_command');
+
+      const finishTurn = () => {
+        voiceDispatchInFlightRef.current = false;
+        setIsVoiceProcessing(false);
+        // Se não começou a pensar nem a falar (ex.: comando silencioso ou erro), volta a ouvir automaticamente
+        setTimeout(() => {
+          if (
+            mobileConvRef.current?.isActive() &&
+            !isSaraSpeakingRef.current &&
+            !isSaraActivelySpeaking() &&
+            !jarvisThinkingRef.current
+          ) {
+            mobileConvRef.current.forceResumeListening();
+          }
+        }, 450);
+      };
+
+      if (parseStorageVoiceIntent(cleanTranscript) || parseDocumentRequest(cleanTranscript)) {
+        Promise.resolve(
+          handleSendMessageRef.current?.(cleanTranscript, undefined, undefined, 'voice')
+        ).finally(finishTurn);
+        return;
+      }
+
+      const cmd = parseVoiceCommand(cleanTranscript, voiceContextRef.current);
+      if (cmd.type === 'start_listening') {
+        speakAsSara(`Já estou a ouvir${callerShortVoc}.`, voiceEnabledRef.current, {
+          level: 'short',
+          forceSpeak: true,
+        });
+        finishTurn();
+        return;
+      }
+
+      const runner = executePlatformCommandRef.current || executePlatformCommand;
+      runner(cmd, cleanTranscript)
+        .then((handled) => {
+          if (!handled) {
+            const isImgIntent =
+              Boolean(extractImageGenRequest(cleanTranscript)) ||
+              Boolean(parseImageVoiceCommand(cleanTranscript));
+            if (workspaceModeRef.current === 'jarvis' && jarvisPromptRef.current) {
+              return jarvisPromptRef.current(cleanTranscript, 'voice');
+            }
+            if (
+              !isImgIntent &&
+              workspaceModeRef.current === 'builder' &&
+              isAssistantExplanationIntent(cleanTranscript)
+            ) {
+              handleChangeWorkspaceMode('jarvis', { silent: true });
+              setTimeout(() => {
+                void jarvisPromptRef.current?.(cleanTranscript, 'voice');
+              }, 90);
+              return;
+            }
+            return handleSendMessageRef.current?.(cleanTranscript, undefined, undefined, 'voice');
+          }
+        })
+        .finally(finishTurn);
+    },
+    [callerShortVoc, executePlatformCommand, handleChangeWorkspaceMode, pushRecentUtterance, session]
+  );
+
   const handleToggleMic = useCallback(async () => {
     // Desbloquear sempre AudioContext + speechSynthesis dentro deste toque do utilizador
     unlockMobileAudio();
 
+    // No celular: MODO CONVERSA CONTÍNUA (MediaRecorder + VAD + transcrição Gemini)
+    if (isMobileSpeechClient()) {
+      // 1 toque para desligar se já estiver ligado
+      if (mobileConvRef.current?.isActive()) {
+        setInterimVoiceText('');
+        stopHandsFreeMic();
+        stopSaraSpeech();
+        return;
+      }
+
+      // Se a Sara estiver a falar com o modo desligado, interrompe-a e inicia logo a escuta
+      if (isSaraSpeakingRef.current || isSaraActivelySpeaking()) {
+        stopSaraSpeech();
+        stopVoiceReading();
+      }
+
+      setMicErrorMsg(null);
+      setInterimVoiceText('');
+
+      if (!isSecureContextForMic()) {
+        const msg =
+          'Microfone requer HTTPS no celular. Abre o endereço com https:// — podes continuar por texto.';
+        setMicErrorMsg(msg);
+        showToast(msg);
+        return;
+      }
+
+      stopHumanVoiceVad();
+      releasePersistentMicStream();
+      stopMicRef.current?.();
+      stopMicRef.current = null;
+
+      const controller = createMobileConversationController({
+        userIdentity: session
+          ? { isOwner: session.isOwner, callName: session.callName }
+          : undefined,
+        silenceMs: 1500,
+        lang: 'pt-PT',
+        onPhaseChange: (phase) => {
+          setConversationPhase(phase);
+          setIsListening(phase === 'listening');
+          setIsVoiceProcessing(phase === 'transcribing' || phase === 'thinking');
+        },
+        onTranscript: (transcript) => {
+          unlockMobileAudio();
+          setMicErrorMsg(null);
+          dispatchVoiceTranscriptForMobile(transcript);
+        },
+        onBargeIn: () => {
+          stopSaraSpeech();
+          stopVoiceReading();
+          setIsVoiceProcessing(false);
+          mobileConvRef.current?.forceResumeListening();
+        },
+        onError: (errMsg, fatal) => {
+          setMicErrorMsg(errMsg);
+          if (fatal) {
+            shouldKeepListeningRef.current = false;
+            setIsListening(false);
+            setIsVoiceProcessing(false);
+            setConversationPhase('off');
+            if (/not-allowed|NotAllowedError|negado/i.test(errMsg)) {
+              setIsMicAllowedSaved(false);
+              try {
+                localStorage.removeItem(MIC_PERMISSION_GRANTED_KEY);
+              } catch {
+                // ignore
+              }
+            }
+            mobileConvRef.current = null;
+          }
+        },
+      });
+
+      mobileConvRef.current = controller;
+      shouldKeepListeningRef.current = true;
+      const started = await controller.start();
+      if (!started) {
+        shouldKeepListeningRef.current = false;
+        mobileConvRef.current = null;
+        setConversationPhase('off');
+        setIsListening(false);
+        return;
+      }
+
+      setIsMicAllowedSaved(true);
+      try {
+        localStorage.setItem(MIC_PERMISSION_GRANTED_KEY, 'true');
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    // No PC: manter o sistema atual (SpeechRecognition contínuo)
     if (isSaraSpeakingRef.current || isSaraActivelySpeaking()) {
       handleBargeInAndListen(true);
       return;
@@ -10089,16 +10345,14 @@ Pedido do utilizador: ${activePrompt}`
     setMicErrorMsg(null);
     setInterimVoiceText('');
 
-    // 1. Verificar HTTPS (sem HTTPS o microfone nunca funciona no celular)
     if (!isSecureContextForMic()) {
       const msg =
-        'Microfone requer HTTPS no celular. Abre o endereço com https:// — podes continuar a escrever por texto.';
+        'Microfone requer HTTPS. Abre o endereço com https:// — podes continuar a escrever por texto.';
       setMicErrorMsg(msg);
       showToast(msg);
       return;
     }
 
-    // 2. Verificar suporte a SpeechRecognition / webkitSpeechRecognition
     const hasSpeechRec =
       typeof window !== 'undefined' &&
       Boolean((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition);
@@ -10118,15 +10372,8 @@ Pedido do utilizador: ${activePrompt}`
       return;
     }
 
-    // 3. No clique, pedir getUserMedia({ audio: true }) para forçar o pedido de permissão no Android,
-    // depois parar esse stream imediatamente antes de iniciar o SpeechRecognition.
     try {
-      if (isMobileSpeechClient()) {
-        stopHumanVoiceVad();
-        await requestAndReleaseMicPermission();
-      } else {
-        await acquireVoiceMicPermissionStream();
-      }
+      await acquireVoiceMicPermissionStream();
     } catch (error: any) {
       const errName = String(error?.name || 'Error');
       const friendly =
@@ -10149,7 +10396,6 @@ Pedido do utilizador: ${activePrompt}`
       return;
     }
 
-    // 4. Só depois de aceitar, guarda permissão no localStorage e inicia o reconhecimento
     setIsMicAllowedSaved(true);
     try {
       localStorage.setItem(MIC_PERMISSION_GRANTED_KEY, 'true');
@@ -10157,7 +10403,15 @@ Pedido do utilizador: ${activePrompt}`
       // ignore
     }
     startHandsFreeMic();
-  }, [handleBargeInAndListen, isListening, startHandsFreeMic, stopHandsFreeMic, showToast]);
+  }, [
+    dispatchVoiceTranscriptForMobile,
+    handleBargeInAndListen,
+    isListening,
+    session,
+    showToast,
+    startHandsFreeMic,
+    stopHandsFreeMic,
+  ]);
 
   const handleToggleVoice = () => {
     unlockMobileAudio();
@@ -10407,6 +10661,8 @@ Pedido do utilizador: ${activePrompt}`
           onBargeIn={() => handleBargeInAndListen(true)}
           micErrorMsg={micErrorMsg}
           interimVoiceText={interimVoiceText}
+          conversationPhase={conversationPhase}
+          onThinkingChange={handleJarvisThinkingChange}
           onDismissMicError={() => setMicErrorMsg(null)}
           isMicAllowedSaved={isMicAllowedSaved}
           onSwitchMode={handleChangeWorkspaceMode}

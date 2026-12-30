@@ -11,6 +11,7 @@ interface SaraJarvisHeadProps {
   isThinking: boolean;
   isPaused?: boolean;
   isSuspended?: boolean;
+  conversationPhase?: 'off' | 'listening' | 'transcribing' | 'thinking' | 'speaking';
   size?: 'full' | 'split' | 'corner';
   onClickHead?: () => void;
 }
@@ -49,6 +50,7 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
   isThinking,
   isPaused = false,
   isSuspended = false,
+  conversationPhase,
   size = 'full',
   onClickHead,
 }) => {
@@ -1000,15 +1002,15 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
 
   const statusText = isPaused
     ? '⏸️ PAUSADO - À ESPERA'
-    : isThinking
-    ? 'PROCESSAMENTO NEURAL ATIVO'
-    : isSpeaking
-    ? 'VOZ SINTÉTICA EM EMISSÃO'
-    : isListening
-    ? 'ESCUTA ATIVA EM CURSO'
+    : conversationPhase === 'transcribing' || conversationPhase === 'thinking' || isThinking
+    ? 'A PENSAR'
+    : conversationPhase === 'speaking' || isSpeaking
+    ? 'A FALAR'
+    : conversationPhase === 'listening' || isListening
+    ? 'A OUVIR'
     : mood === 'focus'
     ? 'MODO FOCO CALIBRADO'
-    : 'ESCUTA EM ESPERA';
+    : 'DESLIGADO';
 
   return (
     <div
@@ -1054,16 +1056,28 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
             className={`w-2 h-2 rounded-full ${
               isPaused
                 ? 'bg-amber-400'
-                : isThinking
-                ? 'bg-[#FF2A4B]'
-                : isSpeaking
-                ? 'bg-[#00E5FF]'
-                : isListening
-                ? 'bg-emerald-400'
-                : 'bg-[#00E5FF]'
+                : isThinking || conversationPhase === 'transcribing' || conversationPhase === 'thinking'
+                ? 'bg-[#FF2A4B] animate-pulse'
+                : isSpeaking || conversationPhase === 'speaking'
+                ? 'bg-[#00E5FF] animate-pulse'
+                : isListening || conversationPhase === 'listening'
+                ? 'bg-emerald-400 animate-pulse'
+                : 'bg-slate-500'
             }`}
           />
-          <span className={isPaused ? 'text-amber-300' : isThinking ? 'text-rose-300' : 'text-cyan-300'}>
+          <span
+            className={
+              isPaused
+                ? 'text-amber-300'
+                : isThinking || conversationPhase === 'transcribing' || conversationPhase === 'thinking'
+                ? 'text-rose-300'
+                : isSpeaking || conversationPhase === 'speaking'
+                ? 'text-cyan-300'
+                : isListening || conversationPhase === 'listening'
+                ? 'text-emerald-300'
+                : 'text-slate-300'
+            }
+          >
             {statusText}
           </span>
         </div>
