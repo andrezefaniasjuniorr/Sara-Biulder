@@ -226,10 +226,12 @@ import {
   inferDomainFromText,
   interruptSaraAndListen,
   isAssistantExplanationIntent,
+  isMobileSpeechClient,
   isProbableSaraEcho,
   isSaraActivelySpeaking,
   isSaraCallMode as isSaraCallModeFlag,
   isSaraSilenced as isSaraSilencedFlag,
+  isSecureContextForMic,
   isWithinStopCooldown,
   parseBuilderCommandGate,
   parseVoiceCommand,
@@ -237,6 +239,8 @@ import {
   pauseVoiceReading,
   playCompletionChime,
   reconstructDistortedVoiceInput,
+  releasePersistentMicStream,
+  requestAndReleaseMicPermission,
   resumePausedSaraSpeech,
   resumeVoiceReading,
   setSaraCallMode,
@@ -246,9 +250,11 @@ import {
   speakAsSara,
   speakAsSaraAndWait,
   startContinuousVoiceRecognition,
+  stopHumanVoiceVad,
   stopSaraSpeech,
   stopVoiceReading,
   subscribeVoiceReadingStatus,
+  unlockMobileAudio,
   type VoiceCommandAction,
   type VoiceDomainTopic,
   type VoiceParseContext,
@@ -906,6 +912,7 @@ export default function App() {
     }
   });
   const [micErrorMsg, setMicErrorMsg] = useState<string | null>(null);
+  const [interimVoiceText, setInterimVoiceText] = useState<string>('');
   const micAllowedSavedRef = useRef<boolean>(isMicAllowedSaved);
   micAllowedSavedRef.current = isMicAllowedSaved;
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingVoiceConfirmation | null>(null);
@@ -1327,18 +1334,9 @@ export default function App() {
 
       setSession(newSession);
 
-      const greeting = getLoginGreetingSpeech(
-        newSession.callName,
-        newSession.isOwner,
-        alertsCount,
-        newSession.isGuest,
-        isNewAccount
-      );
-      pendingLoginSpeechRef.current = greeting;
-      speakAsSara(greeting, voiceEnabledRef.current, {
-        level: 'medium',
-        forceSpeak: true,
-      });
+      // Não falar automaticamente ao abrir/entrar na página (Chrome Android bloqueia autoplay e o utilizador pediu silêncio até tocar).
+      pendingLoginSpeechRef.current = null;
+      startupGreetedRef.current = true;
 
       if (window.location.pathname === '/admin') {
         if (newSession.isOwner) {
@@ -2129,44 +2127,28 @@ export default function App() {
     handleLogout,
   ]);
 
-  // Saudação falada automática ao entrar (também na reabertura de sessão já guardada após 1.º gesto)
+  // Desbloqueio silencioso de áudio no primeiro toque/gesto (nunca falar automaticamente ao abrir a página)
   useEffect(() => {
     if (!session) return;
-    if (!startupGreetedRef.current && !pendingLoginSpeechRef.current) {
-      const alertsCount = session.isOwner ? getUnreadAlertsLocal(session).length : 0;
-      setUnreadAlertsCount(alertsCount);
-      pendingLoginSpeechRef.current = getLoginGreetingSpeech(
-        session.callName,
-        session.isOwner,
-        alertsCount,
-        session.isGuest,
-        false
-      );
+    startupGreetedRef.current = true;
+    pendingLoginSpeechRef.current = null;
+    if (session.isOwner) {
+      setUnreadAlertsCount(getUnreadAlertsLocal(session).length);
+    } else {
+      setUnreadAlertsCount(0);
     }
 
-    const flushGreeting = () => {
-      if (startupGreetedRef.current || !pendingLoginSpeechRef.current) return;
-      startupGreetedRef.current = true;
-      const msg = pendingLoginSpeechRef.current;
-      pendingLoginSpeechRef.current = null;
-      speakAsSara(msg, voiceEnabledRef.current, {
-        level: 'medium',
-        forceSpeak: true,
-      });
+    const handleFirstGesture = () => {
+      unlockMobileAudio();
     };
 
-    const timer = setTimeout(() => {
-      if (typeof window !== 'undefined' && (window as any).navigator?.userActivation?.hasBeenActive) {
-        flushGreeting();
-      }
-    }, 450);
-
-    window.addEventListener('pointerdown', flushGreeting, { once: true });
-    window.addEventListener('keydown', flushGreeting, { once: true });
+    window.addEventListener('pointerdown', handleFirstGesture, { once: true, passive: true });
+    window.addEventListener('touchend', handleFirstGesture, { once: true, passive: true });
+    window.addEventListener('keydown', handleFirstGesture, { once: true, passive: true });
     return () => {
-      clearTimeout(timer);
-      window.removeEventListener('pointerdown', flushGreeting);
-      window.removeEventListener('keydown', flushGreeting);
+      window.removeEventListener('pointerdown', handleFirstGesture);
+      window.removeEventListener('touchend', handleFirstGesture);
+      window.removeEventListener('keydown', handleFirstGesture);
     };
   }, [session?.sessionId]);
 
@@ -9895,7 +9877,11 @@ Pedido do utilizador: ${activePrompt}`
     stopMicRef.current = startContinuousVoiceRecognition({
       shouldKeepListening: () => shouldKeepListeningRef.current,
       getParseContext: () => voiceContextRef.current,
+      onInterim: (text) => {
+        setInterimVoiceText(text);
+      },
       onProcessingStart: () => {
+        setInterimVoiceText('');
         setIsVoiceProcessing(true);
       },
       onProcessingCancel: () => {
@@ -10002,17 +9988,19 @@ Pedido do utilizador: ${activePrompt}`
           return;
         }
 
+        unlockMobileAudio();
         touchInteractiveActivity('voice_command');
         dispatchCleanVoiceInput(transcript);
       },
       onError: (errMsg, fatal) => {
         voiceDispatchInFlightRef.current = false;
         setIsVoiceProcessing(false);
+        setInterimVoiceText('');
+        setMicErrorMsg(errMsg);
         if (fatal) {
           shouldKeepListeningRef.current = false;
           setIsListening(false);
           setIsListeningAfterBargeIn(false);
-          setMicErrorMsg(errMsg);
           if (/not-allowed|service-not-allowed|NotAllowedError/i.test(errMsg)) {
             setIsMicAllowedSaved(false);
             try {
@@ -10025,7 +10013,9 @@ Pedido do utilizador: ${activePrompt}`
         }
       },
       onEnd: () => {
-        if (!shouldKeepListeningRef.current) {
+        setInterimVoiceText('');
+        if (isMobileSpeechClient() || !shouldKeepListeningRef.current) {
+          shouldKeepListeningRef.current = false;
           setIsListening(false);
           setIsListeningAfterBargeIn(false);
         }
@@ -10082,43 +10072,84 @@ Pedido do utilizador: ${activePrompt}`
   }, [session]);
 
   const handleToggleMic = useCallback(async () => {
+    // Desbloquear sempre AudioContext + speechSynthesis dentro deste toque do utilizador
+    unlockMobileAudio();
+
     if (isSaraSpeakingRef.current || isSaraActivelySpeaking()) {
       handleBargeInAndListen(true);
       return;
     }
     if (isListening || shouldKeepListeningRef.current) {
+      setInterimVoiceText('');
       stopHandsFreeMic();
       showToast('Microfone desligado');
       return;
     }
 
     setMicErrorMsg(null);
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      const msg = 'Erro: NotSupportedError - Navegador sem suporte para getUserMedia.';
+    setInterimVoiceText('');
+
+    // 1. Verificar HTTPS (sem HTTPS o microfone nunca funciona no celular)
+    if (!isSecureContextForMic()) {
+      const msg =
+        'Microfone requer HTTPS no celular. Abre o endereço com https:// — podes continuar a escrever por texto.';
       setMicErrorMsg(msg);
       showToast(msg);
       return;
     }
 
-    // 1. Pede microfone uma vez com echoCancellation: true, noiseSuppression: true, autoGainControl: false e mantém aberto
+    // 2. Verificar suporte a SpeechRecognition / webkitSpeechRecognition
+    const hasSpeechRec =
+      typeof window !== 'undefined' &&
+      Boolean((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition);
+    if (!hasSpeechRec) {
+      const msg =
+        'Reconhecimento de voz não suportado neste navegador. Podes escrever por texto normalmente.';
+      setMicErrorMsg(msg);
+      showToast(msg);
+      return;
+    }
+
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      const msg =
+        'Navegador sem suporte a microfone (getUserMedia). Podes continuar a escrever por texto.';
+      setMicErrorMsg(msg);
+      showToast(msg);
+      return;
+    }
+
+    // 3. No clique, pedir getUserMedia({ audio: true }) para forçar o pedido de permissão no Android,
+    // depois parar esse stream imediatamente antes de iniciar o SpeechRecognition.
     try {
-      await acquireVoiceMicPermissionStream();
+      if (isMobileSpeechClient()) {
+        stopHumanVoiceVad();
+        await requestAndReleaseMicPermission();
+      } else {
+        await acquireVoiceMicPermissionStream();
+      }
     } catch (error: any) {
-      const errName = error?.name || 'Error';
-      const errMessage = error?.message || 'Não foi possível ativar o microfone.';
-      const exactError = `Erro: ${errName} - ${errMessage}`;
-      setMicErrorMsg(exactError);
+      const errName = String(error?.name || 'Error');
+      const friendly =
+        errName === 'NotAllowedError' || errName === 'PermissionDeniedError'
+          ? 'Microfone negado (not-allowed). Permite nas definições do navegador ou escreve por texto.'
+          : errName === 'NotFoundError' || errName === 'DevicesNotFoundError'
+          ? 'Nenhum microfone encontrado (audio-capture). Podes continuar por texto.'
+          : errName === 'NotReadableError' || errName === 'TrackStartError'
+          ? 'Microfone ocupado por outra app (audio-capture). Fecha-a e tenta de novo.'
+          : `Erro no microfone (${errName}). Podes continuar por texto.`;
+      setMicErrorMsg(friendly);
       setIsMicAllowedSaved(false);
+      releasePersistentMicStream();
       try {
         localStorage.removeItem(MIC_PERMISSION_GRANTED_KEY);
       } catch {
         // ignore
       }
-      showToast(exactError);
+      showToast(friendly);
       return;
     }
 
-    // 2. Só depois de aceitar, guarda que foi permitido e liga o webkitSpeechRecognition
+    // 4. Só depois de aceitar, guarda permissão no localStorage e inicia o reconhecimento
     setIsMicAllowedSaved(true);
     try {
       localStorage.setItem(MIC_PERMISSION_GRANTED_KEY, 'true');
@@ -10126,10 +10157,10 @@ Pedido do utilizador: ${activePrompt}`
       // ignore
     }
     startHandsFreeMic();
-    showToast('Microfone ligado ✅');
   }, [handleBargeInAndListen, isListening, startHandsFreeMic, stopHandsFreeMic, showToast]);
 
   const handleToggleVoice = () => {
+    unlockMobileAudio();
     setVoiceEnabled((prev) => {
       const next = !prev;
       if (!next) {
@@ -10375,6 +10406,8 @@ Pedido do utilizador: ${activePrompt}`
           onSilenceSara={handleSilenceSara}
           onBargeIn={() => handleBargeInAndListen(true)}
           micErrorMsg={micErrorMsg}
+          interimVoiceText={interimVoiceText}
+          onDismissMicError={() => setMicErrorMsg(null)}
           isMicAllowedSaved={isMicAllowedSaved}
           onSwitchMode={handleChangeWorkspaceMode}
           onOpenSettings={() => setShowSettingsModal(true)}

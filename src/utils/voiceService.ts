@@ -2873,6 +2873,91 @@ function hasLiveAudioTrack(stream: MediaStream | null): stream is MediaStream {
   }
 }
 
+export function isMobileSpeechClient(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const ua = String(navigator.userAgent || '');
+  if (/android|iphone|ipod|ipad|mobile|blackberry|opera mini|iemobile/i.test(ua)) return true;
+  const isCoarse =
+    typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+  return isCoarse && (window.innerWidth || 1024) <= 900;
+}
+
+export function isSecureContextForMic(): boolean {
+  if (typeof window === 'undefined') return true;
+  if (window.isSecureContext) return true;
+  if (window.location?.protocol === 'https:') return true;
+  const host = String(window.location?.hostname || '').toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+}
+
+export function releasePersistentMicStream(): void {
+  if (!persistentMicStream) return;
+  try {
+    persistentMicStream.getTracks().forEach((t) => {
+      try {
+        t.stop();
+      } catch {
+        // ignore
+      }
+    });
+  } catch {
+    // ignore
+  }
+  persistentMicStream = null;
+}
+
+let mobileAudioUnlocked = false;
+let mobileTtsUnlocked = false;
+
+export function unlockMobileAudio(): void {
+  if (typeof window === 'undefined') return;
+  // 1. Criar ou retomar AudioContext dentro do gesto do utilizador
+  try {
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (AudioCtx) {
+      if (!speechKeepAliveAudioCtx) {
+        speechKeepAliveAudioCtx = new AudioCtx();
+      }
+      if (speechKeepAliveAudioCtx.state === 'suspended') {
+        void speechKeepAliveAudioCtx.resume().catch(() => {});
+      }
+      if (!mobileAudioUnlocked && speechKeepAliveAudioCtx.state === 'running') {
+        mobileAudioUnlocked = true;
+      }
+    }
+  } catch {
+    // ignore WebAudio errors
+  }
+
+  // 2. Desbloquear speechSynthesis no Chrome Android com utterance vazia/curta no 1.º toque
+  try {
+    if ('speechSynthesis' in window) {
+      // Pré-carrega vozes logo no toque
+      pickBestFemalePortugueseVoice();
+      if (!mobileTtsUnlocked && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+        const primer = new SpeechSynthesisUtterance(' ');
+        primer.lang = 'pt-PT';
+        primer.volume = 0;
+        primer.rate = 1;
+        primer.pitch = 1;
+        primer.onend = () => {
+          mobileTtsUnlocked = true;
+        };
+        primer.onerror = () => {
+          mobileTtsUnlocked = true;
+        };
+        window.speechSynthesis.speak(primer);
+        mobileTtsUnlocked = true;
+      }
+      if (window.speechSynthesis.paused) {
+        window.speechSynthesis.resume();
+      }
+    }
+  } catch {
+    // ignore TTS unlock errors
+  }
+}
+
 export async function acquireVoiceMicPermissionStream(): Promise<MediaStream> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
     throw Object.assign(new Error('Navegador sem suporte para getUserMedia.'), { name: 'NotSupportedError' });
@@ -2887,11 +2972,13 @@ export async function acquireVoiceMicPermissionStream(): Promise<MediaStream> {
   persistentMicStreamPromise = (async () => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: false,
-        },
+        audio: isMobileSpeechClient()
+          ? true
+          : {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: false,
+            },
       });
       persistentMicStream = stream;
       return stream;
@@ -2908,6 +2995,33 @@ export async function acquireVoiceMicPermissionStream(): Promise<MediaStream> {
   })();
 
   return persistentMicStreamPromise;
+}
+
+export async function requestAndReleaseMicPermission(): Promise<void> {
+  if (!isSecureContextForMic()) {
+    throw Object.assign(
+      new Error('Microfone requer HTTPS no celular. Abre o endereço com https://.'),
+      { name: 'SecurityError' }
+    );
+  }
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    throw Object.assign(new Error('Navegador sem suporte para getUserMedia.'), { name: 'NotSupportedError' });
+  }
+  // Pede permissão com getUserMedia({ audio: true }) no clique e para logo o stream
+  // para libertar o hardware antes de iniciar o SpeechRecognition no Chrome Android.
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  try {
+    stream.getTracks().forEach((track) => {
+      try {
+        track.stop();
+      } catch {
+        // ignore
+      }
+    });
+  } catch {
+    // ignore
+  }
+  releasePersistentMicStream();
 }
 
 export async function ensurePersistentMicStream(): Promise<MediaStream> {
@@ -3753,6 +3867,7 @@ export function startContinuousVoiceRecognition(options: {
   shouldKeepListening: () => boolean;
   getParseContext?: () => VoiceParseContext;
   onResult: (transcript: string) => void;
+  onInterim?: (text: string) => void;
   onProcessingStart?: () => void;
   onProcessingCancel?: () => void;
   onBargeInStop?: (trailingCommand?: string, reason?: 'wake_word' | 'command') => void;
@@ -3760,15 +3875,34 @@ export function startContinuousVoiceRecognition(options: {
   onError: (err: string, fatal?: boolean) => void;
   onEnd: () => void;
 }): () => void {
-  const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-  if (!SR) {
-    options.onError('Erro: NotSupportedError - Reconhecimento de voz não suportado neste navegador.', true);
+  if (!isSecureContextForMic()) {
+    options.onError(
+      'Microfone requer HTTPS no celular. Abre o site com https:// (podes continuar por texto).',
+      true
+    );
     options.onEnd();
     return () => {};
   }
 
+  const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+  if (!SR) {
+    options.onError(
+      'Reconhecimento de voz não suportado neste navegador. Podes escrever por texto.',
+      true
+    );
+    options.onEnd();
+    return () => {};
+  }
+
+  const isMobileMode = isMobileSpeechClient();
   micShouldBeActive = true;
-  void startHumanVoiceVad();
+  // No celular (Chrome Android), nunca segurar getUserMedia/VAD aberto em paralelo com SpeechRecognition
+  if (!isMobileMode) {
+    void startHumanVoiceVad();
+  } else {
+    stopHumanVoiceVad();
+    releasePersistentMicStream();
+  }
   let manuallyStopped = false;
   let isTtsRecognitionOff = isSaraActivelySpeaking();
   let restartTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3907,10 +4041,10 @@ export function startContinuousVoiceRecognition(options: {
     const recognition = new SR();
     activeRecognition = recognition;
     recognition.lang = 'pt-PT';
-    recognition.continuous = true;
-    // interimResults = true para não cortar pausa natural de respiração (0.3s-0.7s)
+    // No celular (Chrome Android), continuous=true trava o reconhecimento; usa false (1 frase por toque).
+    recognition.continuous = !isMobileMode;
     recognition.interimResults = true;
-    recognition.maxAlternatives = 5;
+    recognition.maxAlternatives = isMobileMode ? 3 : 5;
 
     const processedFinalIndices = new Set<number>();
     let sessionBargeEpoch = bargeInEpoch;
@@ -3993,6 +4127,7 @@ export function startContinuousVoiceRecognition(options: {
 
       let addedNewSegment = false;
       let hasActiveInterimSpeech = false;
+      let latestInterimText = '';
 
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const res = event.results[i];
@@ -4000,6 +4135,7 @@ export function startContinuousVoiceRecognition(options: {
           const interimAlt = String(res?.[0]?.transcript || '').trim();
           if (interimAlt) {
             hasActiveInterimSpeech = true;
+            latestInterimText = interimAlt;
           }
           continue;
         }
@@ -4026,6 +4162,28 @@ export function startContinuousVoiceRecognition(options: {
         addedNewSegment = true;
       }
 
+      if (latestInterimText) {
+        options.onInterim?.(latestInterimText);
+      }
+
+      // No celular (continuous=false), envia logo o resultado final e desbloqueia TTS para a resposta
+      if (isMobileMode && addedNewSegment && bufferedSegments.length > 0) {
+        options.onInterim?.('');
+        unlockMobileAudio();
+        const shouldSendNow = !manuallyStopped && !isTtsRecognitionOff && !isSaraActivelySpeaking();
+        manuallyStopped = true;
+        micShouldBeActive = false;
+        if (shouldSendNow) {
+          flushBufferedSentence();
+        }
+        try {
+          recognition.stop?.();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
       // VAD Inteligente: se o utilizador voltou a falar após pausa de respiração (0.3s-0.7s), adia imediatamente o envio!
       if (hasActiveInterimSpeech && silenceFlushTimer) {
         clearTimeout(silenceFlushTimer);
@@ -4042,11 +4200,22 @@ export function startContinuousVoiceRecognition(options: {
 
     recognition.onerror = (event: any) => {
       clearSentenceBuffer();
-      const errCode = event?.error || '';
+      options.onInterim?.('');
+      const errCode = String(event?.error || 'unknown');
       if (errCode === 'audio-capture' && vadActive) {
         vadDisabledByCaptureConflict = true;
         stopHumanVoiceVad();
       }
+
+      const friendlyMap: Record<string, string> = {
+        'not-allowed': 'Microfone negado (not-allowed). Permite nas definições do navegador ou escreve por texto.',
+        'service-not-allowed': 'Serviço de voz bloqueado (service-not-allowed). Verifica permissões ou escreve por texto.',
+        'no-speech': 'Não detetei voz (no-speech). Toca no microfone e fala mais perto.',
+        'audio-capture': 'Falha no microfone (audio-capture). Fecha outras apps que usem áudio e tenta de novo.',
+        network: 'Erro de rede no reconhecimento (network). Verifica a internet e tenta de novo.',
+      };
+      const friendlyMsg = friendlyMap[errCode] || `Erro de voz (${errCode}). Podes continuar por texto.`;
+
       if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
         manuallyStopped = true;
         micShouldBeActive = false;
@@ -4055,10 +4224,28 @@ export function startContinuousVoiceRecognition(options: {
           activeRecognition = null;
         }
         broadcastVoiceBusEvent({ type: 'mic_status', listening: false });
-        const detail = event?.message ? String(event.message) : 'Permissão do microfone recusada ou bloqueada.';
-        options.onError(`Erro: ${errCode} - ${detail}`, true);
+        options.onError(friendlyMsg, true);
         options.onEnd();
         return;
+      }
+
+      if (
+        isMobileMode &&
+        (errCode === 'no-speech' || errCode === 'audio-capture' || errCode === 'network')
+      ) {
+        manuallyStopped = true;
+        micShouldBeActive = false;
+        if (activeRecognition === recognition) {
+          activeRecognition = null;
+        }
+        broadcastVoiceBusEvent({ type: 'mic_status', listening: false });
+        options.onError(friendlyMsg, true);
+        options.onEnd();
+        return;
+      }
+
+      if (errCode !== 'aborted') {
+        options.onError(friendlyMsg, false);
       }
 
       if (activeRecognition === recognition) {
@@ -4070,6 +4257,26 @@ export function startContinuousVoiceRecognition(options: {
     };
 
     recognition.onend = () => {
+      options.onInterim?.('');
+      if (isMobileMode) {
+        const hadBuffered =
+          bufferedSegments.length > 0 &&
+          !isTtsRecognitionOff &&
+          !isSaraActivelySpeaking();
+        if (hadBuffered) {
+          unlockMobileAudio();
+          flushBufferedSentence();
+        }
+        manuallyStopped = true;
+        micShouldBeActive = false;
+        clearSentenceBuffer();
+        if (activeRecognition === recognition) {
+          activeRecognition = null;
+        }
+        broadcastVoiceBusEvent({ type: 'mic_status', listening: false });
+        options.onEnd();
+        return;
+      }
       if (
         bufferedSegments.length > 0 &&
         !manuallyStopped &&
@@ -4250,14 +4457,23 @@ export function startContinuousVoiceRecognition(options: {
 }
 
 let cachedFemaleVoice: SpeechSynthesisVoice | null = null;
+let voicesListenerRegistered = false;
 
 function pickBestFemalePortugueseVoice(): SpeechSynthesisVoice | null {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
-  const voices = window.speechSynthesis.getVoices();
+  let voices: SpeechSynthesisVoice[] = [];
+  try {
+    voices = window.speechSynthesis.getVoices() || [];
+  } catch {
+    return cachedFemaleVoice;
+  }
   if (!voices.length) return cachedFemaleVoice;
 
-  const ptVoices = voices.filter((v) => v.lang.toLowerCase().startsWith('pt'));
-  if (!ptVoices.length) return null;
+  const ptVoices = voices.filter((v) => String(v.lang || '').toLowerCase().startsWith('pt'));
+  if (!ptVoices.length) {
+    // Sem voz em português disponível: devolve null para usar a voz padrão sem travar
+    return null;
+  }
 
   const googleFemale = ptVoices.find(
     (v) =>
@@ -4279,20 +4495,36 @@ function pickBestFemalePortugueseVoice(): SpeechSynthesisVoice | null {
     return cachedFemaleVoice;
   }
 
+  const ptPt = ptVoices.find((v) => String(v.lang || '').toLowerCase().startsWith('pt-pt'));
   const nonMale = ptVoices.find(
     (v) => !/duarte|antonio|antónio|daniel|pedro|ricardo|tiago|male/i.test(v.name)
   );
 
-  cachedFemaleVoice = nonMale || ptVoices[0];
+  cachedFemaleVoice = ptPt || nonMale || ptVoices[0];
   return cachedFemaleVoice;
 }
 
-if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-  pickBestFemalePortugueseVoice();
-  window.speechSynthesis.onvoiceschanged = () => {
+function ensureVoicesLoadedListener(): void {
+  if (voicesListenerRegistered || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    return;
+  }
+  voicesListenerRegistered = true;
+  try {
     pickBestFemalePortugueseVoice();
-  };
+    const onVoices = () => {
+      pickBestFemalePortugueseVoice();
+    };
+    if (typeof window.speechSynthesis.addEventListener === 'function') {
+      window.speechSynthesis.addEventListener('voiceschanged', onVoices);
+    } else {
+      window.speechSynthesis.onvoiceschanged = onVoices;
+    }
+  } catch {
+    // ignore
+  }
 }
+
+ensureVoicesLoadedListener();
 
 let speakingStateListener: ((speaking: boolean) => void) | null = null;
 
@@ -4735,7 +4967,23 @@ export function speakAsSara(
         speakingStateListener?.(true);
       };
       utterance.onpause = () => {
-        if (mySpeechSeq !== currentSpeechSeq) return;
+        if (mySpeechSeq !== currentSpeechSeq || finishedAll) return;
+        // No Chrome Android, se o motor pausar sozinho durante frase longa, retoma automaticamente
+        try {
+          if (saraEstaAFalar && window.speechSynthesis.paused) {
+            setTimeout(() => {
+              if (mySpeechSeq === currentSpeechSeq && !finishedAll && saraEstaAFalar && window.speechSynthesis.paused) {
+                try {
+                  window.speechSynthesis.resume();
+                } catch {
+                  // ignore
+                }
+              }
+            }, 150);
+          }
+        } catch {
+          // ignore
+        }
         speakingStateListener?.(false);
       };
       utterance.onresume = () => {

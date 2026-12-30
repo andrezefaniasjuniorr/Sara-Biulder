@@ -143,6 +143,8 @@ import {
   stopVoiceReading,
   subscribeVoiceReadingStatus,
   isSaraCallMode,
+  isSecureContextForMic,
+  unlockMobileAudio,
   type VoiceCommandAction,
   type VoiceReadingStatus,
 } from '../../utils/voiceService';
@@ -256,6 +258,8 @@ interface JarvisWorkspaceProps {
   onSilenceSara: () => void;
   onBargeIn?: () => void;
   micErrorMsg?: string | null;
+  interimVoiceText?: string;
+  onDismissMicError?: () => void;
   isMicAllowedSaved?: boolean;
   onSwitchMode: (mode: WorkspaceMode) => void;
   onOpenSettings?: () => void;
@@ -805,6 +809,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   onToggleMic,
   onSilenceSara,
   micErrorMsg = null,
+  interimVoiceText = '',
+  onDismissMicError,
   isMicAllowedSaved = false,
   onSwitchMode,
   onOpenSettings,
@@ -6523,6 +6529,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                       isPaused={effectivePaused}
                       isSuspended={!isHologramVisible}
                       size="full"
+                      onClickHead={() => unlockMobileAudio()}
                     />
                   </ModuleErrorBoundary>
 
@@ -6966,22 +6973,51 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               onChange={(e) => void handleLocalFileInputChange(e, localIsMobile ? 'Telemóvel' : 'Pasta Local')}
               className="hidden"
             />
+            {!isSecureContextForMic() && (
+              <div className="mb-1.5 px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-400/40 text-[10px] text-amber-200 flex items-center justify-between gap-2">
+                <span>Microfone requer HTTPS no celular. Abre com https:// (podes continuar por texto).</span>
+              </div>
+            )}
+            {micErrorMsg && (
+              <div className="mb-1.5 px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-400/40 text-[10px] text-rose-200 flex items-center justify-between gap-2">
+                <span className="min-w-0 leading-snug break-words">{micErrorMsg}</span>
+                {onDismissMicError && (
+                  <button
+                    type="button"
+                    onClick={onDismissMicError}
+                    className="shrink-0 text-rose-300 hover:text-white font-bold px-1 cursor-pointer"
+                    aria-label="Fechar aviso do microfone"
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+            )}
+            {isListening && interimVoiceText && (
+              <div className="mb-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-[10px] text-emerald-200 truncate">
+                A ouvir: {interimVoiceText}
+              </div>
+            )}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
+                unlockMobileAudio();
                 void sendJarvisPrompt(inputText, 'text');
               }}
               className="flex items-center gap-2"
             >
               <button
                 type="button"
-                onClick={onToggleMic}
+                onClick={() => {
+                  unlockMobileAudio();
+                  onToggleMic();
+                }}
                 className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 border transition cursor-pointer ${
                   isListening
                     ? 'bg-emerald-500/25 border-emerald-400 text-emerald-300 shadow-[0_0_22px_rgba(16,185,129,0.45)]'
                     : 'bg-gradient-to-br from-cyan-500/25 to-[#FF2A4B]/20 border-[#00E5FF]/60 text-cyan-200 hover:shadow-[0_0_18px_rgba(0,229,255,0.35)]'
                 }`}
-                title={isListening ? 'Microfone contínuo ativo' : 'Falar com a SARA'}
+                title={isListening ? 'Microfone ativo' : 'Falar com a SARA'}
               >
                 {isListening ? <Mic className="w-5 h-5" /> : <MicOff className="w-5 h-5" />}
               </button>
