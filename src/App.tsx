@@ -264,6 +264,7 @@ import {
   createMobileConversationController,
   type ConversationLoopPhase,
   type MobileConversationController,
+  type TranscriptionDiagnosticEntry,
 } from './utils/mobileConversationMode';
 import {
   loadJarvisAlarms,
@@ -919,6 +920,7 @@ export default function App() {
   const [micErrorMsg, setMicErrorMsg] = useState<string | null>(null);
   const [interimVoiceText, setInterimVoiceText] = useState<string>('');
   const [conversationPhase, setConversationPhase] = useState<ConversationLoopPhase>('off');
+  const [voiceDiagnostics, setVoiceDiagnostics] = useState<TranscriptionDiagnosticEntry[]>([]);
   const micAllowedSavedRef = useRef<boolean>(isMicAllowedSaved);
   micAllowedSavedRef.current = isMicAllowedSaved;
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingVoiceConfirmation | null>(null);
@@ -10284,6 +10286,17 @@ Pedido do utilizador: ${activePrompt}`
           setMicErrorMsg(null);
           dispatchVoiceTranscriptForMobile(transcript);
         },
+        onDiagnostic: (entry) => {
+          setVoiceDiagnostics((prev) => [entry, ...prev].slice(0, 15));
+          const summary = `[Voz/Transcrição] ${entry.ok ? 'OK' : 'ERRO'} | HTTP ${
+            entry.httpStatus ?? 'ERR'
+          } | gravado=${entry.recordedMimeType} | enviado=${entry.sentMimeType}${
+            entry.convertedToWav ? ' (WAV 16kHz)' : ''
+          } | ${entry.sizeKb}KB | ${entry.durationSec}s | ${entry.model}${
+            entry.error ? ` | ${entry.error}` : entry.transcript ? ` | "${entry.transcript}"` : ''
+          }`;
+          addConsoleLog(entry.ok ? 'info' : 'error', summary);
+        },
         onBargeIn: () => {
           stopSaraSpeech();
           stopVoiceReading();
@@ -10404,6 +10417,7 @@ Pedido do utilizador: ${activePrompt}`
     }
     startHandsFreeMic();
   }, [
+    addConsoleLog,
     dispatchVoiceTranscriptForMobile,
     handleBargeInAndListen,
     isListening,
@@ -10662,6 +10676,8 @@ Pedido do utilizador: ${activePrompt}`
           micErrorMsg={micErrorMsg}
           interimVoiceText={interimVoiceText}
           conversationPhase={conversationPhase}
+          voiceDiagnostics={voiceDiagnostics}
+          onClearVoiceDiagnostics={() => setVoiceDiagnostics([])}
           onThinkingChange={handleJarvisThinkingChange}
           onDismissMicError={() => setMicErrorMsg(null)}
           isMicAllowedSaved={isMicAllowedSaved}

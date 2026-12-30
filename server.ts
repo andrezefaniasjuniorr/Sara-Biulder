@@ -426,21 +426,35 @@ async function startServer() {
       const result = await transcribeAudioNode(req.body || {}, customKey);
       return res.json(result);
     } catch (err: any) {
-      console.error('Erro /api/transcribe:', err?.message || err);
-      const isOwner = Boolean(req.body?.userIdentity?.isOwner);
       const authFail = isAuthCredentialError(err);
       const status = authFail
         ? 401
-        : err?.status === 400 || err?.status === 413 || err?.status === 403
-        ? err.status
+        : Number(err?.status) >= 400 && Number(err?.status) < 600
+        ? Number(err.status)
         : 500;
-      const message =
-        status === 400 || status === 413
-          ? String(err?.message || 'Áudio inválido.')
-          : formatFriendlyAiError(err, isOwner);
+      const apiError = String(err?.rawApiError || err?.message || 'Erro desconhecido ao transcrever.');
+      const diagnostics = err?.diagnostics || {};
+      console.error('Erro /api/transcribe:', {
+        status,
+        apiError,
+        modelTried: err?.modelTried || diagnostics?.modelTried,
+        receivedMimeType: diagnostics?.receivedMimeType,
+        recordedMimeType: diagnostics?.recordedMimeType,
+        sizeKb: diagnostics?.sizeKb,
+        durationMs: diagnostics?.durationMs,
+        attempts: diagnostics?.attempts,
+      });
       return res.status(status).json({
         ok: false,
-        error: message,
+        error: apiError,
+        apiError,
+        httpStatus: status,
+        modelTried: err?.modelTried || diagnostics?.modelTried || null,
+        receivedMimeType: diagnostics?.receivedMimeType || req.body?.mimeType || null,
+        recordedMimeType: diagnostics?.recordedMimeType || req.body?.recordedMimeType || null,
+        sizeKb: diagnostics?.sizeKb ?? null,
+        durationMs: diagnostics?.durationMs ?? req.body?.durationMs ?? null,
+        attempts: diagnostics?.attempts || [],
         retryable: !authFail && status >= 500,
         code: authFail ? 'AUTH_INVALID' : undefined,
       });

@@ -260,6 +260,22 @@ interface JarvisWorkspaceProps {
   micErrorMsg?: string | null;
   interimVoiceText?: string;
   conversationPhase?: 'off' | 'listening' | 'transcribing' | 'thinking' | 'speaking';
+  voiceDiagnostics?: Array<{
+    id: string;
+    timestamp: string;
+    ok: boolean;
+    httpStatus: number | null;
+    recordedMimeType: string;
+    sentMimeType: string;
+    convertedToWav: boolean;
+    sizeKb: number;
+    durationSec: number;
+    model: string;
+    attempt: number;
+    error?: string;
+    transcript?: string;
+  }>;
+  onClearVoiceDiagnostics?: () => void;
   onThinkingChange?: (thinking: boolean) => void;
   onDismissMicError?: () => void;
   isMicAllowedSaved?: boolean;
@@ -814,6 +830,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   micErrorMsg = null,
   interimVoiceText = '',
   conversationPhase,
+  voiceDiagnostics = [],
+  onClearVoiceDiagnostics,
   onThinkingChange,
   onDismissMicError,
   isMicAllowedSaved = false,
@@ -7151,6 +7169,57 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
 
             {/* Log Tempo Real de Comunicação */}
             <div className="flex-1 min-h-0 overflow-y-auto sara-scroll p-2.5 space-y-2">
+              {voiceDiagnostics.length > 0 && (
+                <div className="p-2.5 rounded-2xl bg-[#071022] border border-amber-400/35 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] font-mono">
+                    <span className="text-amber-300 font-bold tracking-wider uppercase">
+                      Diagnóstico de Voz / Rede ({voiceDiagnostics.length})
+                    </span>
+                    {onClearVoiceDiagnostics && (
+                      <button
+                        type="button"
+                        onClick={onClearVoiceDiagnostics}
+                        className="text-slate-400 hover:text-rose-300 cursor-pointer"
+                      >
+                        Limpar
+                      </button>
+                    )}
+                  </div>
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto sara-scroll pr-0.5">
+                    {voiceDiagnostics.map((d) => (
+                      <div
+                        key={d.id}
+                        className={`p-2 rounded-xl border text-[10px] font-mono leading-snug break-words ${
+                          d.ok
+                            ? 'bg-emerald-500/10 border-emerald-400/35 text-emerald-100'
+                            : 'bg-rose-500/10 border-rose-400/40 text-rose-100'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 font-bold mb-0.5">
+                          <span>
+                            {d.ok ? 'OK' : 'ERRO'} • HTTP {d.httpStatus ?? 'ERR'} • {d.model}
+                          </span>
+                          <span className="text-slate-300 tabular-nums shrink-0">{d.timestamp}</span>
+                        </div>
+                        <div className="text-slate-200/90">
+                          Gravado: {d.recordedMimeType} → Enviado: {d.sentMimeType}
+                          {d.convertedToWav ? ' (WAV 16kHz mono)' : ' (original)'}
+                        </div>
+                        <div className="text-slate-300 tabular-nums">
+                          Tamanho: {d.sizeKb} KB • Duração: {d.durationSec}s • Tentativa: {d.attempt}
+                        </div>
+                        {d.error && (
+                          <div className="mt-0.5 text-rose-200 break-words">{d.error}</div>
+                        )}
+                        {d.transcript && (
+                          <div className="mt-0.5 text-emerald-200 break-words">“{d.transcript}”</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div className="flex items-center justify-between border-b border-cyan-500/20 pb-1.5">
                 <span className="text-[10px] font-mono uppercase tracking-widest text-cyan-300 font-bold">
                   REGISTRO // LOG LIVE

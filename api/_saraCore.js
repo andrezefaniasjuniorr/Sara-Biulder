@@ -2224,61 +2224,256 @@ function cleanTranscriptionOutput(rawText) {
   return clean;
 }
 
+const TRANSCRIBE_PROMPT =
+  'Transcreve exatamente em português o que foi dito. Devolve só a transcrição.';
+
+function extractApiErrorDetail(err) {
+  const target = err?.cause || err;
+  const status =
+    Number(target?.status || target?.code || err?.status || err?.code || target?.statusCode || 0) ||
+    null;
+
+  const candidates = [
+    err?.rawApiError,
+    typeof target?.body === 'string' ? target.body : target?.body?.error?.message || target?.body?.message,
+    typeof err?.body === 'string' ? err.body : err?.body?.error?.message || err?.body?.message,
+    target?.error?.message,
+    err?.error?.message,
+    target?.response?.data?.error?.message,
+    typeof target?.response?.data === 'string' ? target.response.data : '',
+    target?.message,
+    err?.message,
+  ];
+
+  let picked = '';
+  for (const c of candidates) {
+    const s = String(c || '').replace(/\s+/g, ' ').trim();
+    if (!s) continue;
+    // Ignora wrapper vazio do SDK quando houver detalhe mais rico noutra propriedade
+    if (/^API error occurred:\s*\{\s*"httpMeta":\s*\{\s*"response":\s*\{\},\s*"request":\s*\{\}\s*\}\s*\}$/i.test(s)) {
+      continue;
+    }
+    picked = s;
+    break;
+  }
+
+  if (!picked && status) {
+    picked = `HTTP ${status}${target?.statusText ? ` ${target.statusText}` : ''} (sem detalhe extra no corpo da resposta)`;
+  }
+
+  const rawMsg = (picked || String(err?.message || 'Erro desconhecido da API Gemini.'))
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 600);
+  return { status, message: rawMsg };
+}
+
 export async function transcribeAudioNode(body = {}, overrideKey) {
   const rawAudio = String(body?.audioBase64 || '').trim();
   const dataUrlMatch = rawAudio.match(/^data:([^;]+);base64,(.+)$/s);
   const base64Data = (dataUrlMatch ? dataUrlMatch[2] : rawAudio).replace(/\s+/g, '');
+  const sizeBytes = base64Data ? Math.floor((base64Data.length * 3) / 4) : 0;
+  const sizeKb = Number((sizeBytes / 1024).toFixed(1));
+  const durationMs = Number.isFinite(Number(body?.durationMs))
+    ? Math.max(0, Math.round(Number(body.durationMs)))
+    : null;
+  const rawMimeInput = String(
+    body?.mimeType || (dataUrlMatch ? dataUrlMatch[1] : '') || ''
+  ).trim();
+  const recordedMimeType = String(body?.recordedMimeType || rawMimeInput || 'desconhecido').trim();
 
   if (!base64Data || base64Data.length < 200) {
-    return { ok: true, transcript: '', empty: true };
+    return {
+      ok: true,
+      transcript: '',
+      empty: true,
+      sizeKb,
+      durationMs,
+      receivedMimeType: rawMimeInput || 'vazio',
+      recordedMimeType,
+    };
   }
   if (base64Data.length > MAX_AUDIO_BASE64_CHARS) {
-    const sizeErr = new Error('Áudio demasiado grande. Envia gravações mais curtas.');
+    const sizeErr = new Error(
+      `Áudio demasiado grande (${sizeKb} KB). Limite máximo: 10 MB.`
+    );
     sizeErr.status = 413;
+    sizeErr.rawApiError = sizeErr.message;
+    sizeErr.diagnostics = { sizeKb, durationMs, receivedMimeType: rawMimeInput, recordedMimeType };
     throw sizeErr;
   }
   if (!/^[A-Za-z0-9+/=]+$/.test(base64Data)) {
-    const fmtErr = new Error('Formato de áudio inválido.');
+    const fmtErr = new Error('Base64 de áudio inválido (caracteres inesperados ou prefixo não removido).');
     fmtErr.status = 400;
+    fmtErr.rawApiError = fmtErr.message;
+    fmtErr.diagnostics = { sizeKb, durationMs, receivedMimeType: rawMimeInput, recordedMimeType };
     throw fmtErr;
   }
 
-  const mimeType = normalizeAudioMimeType(body?.mimeType || (dataUrlMatch ? dataUrlMatch[1] : ''));
+  const mimeType = normalizeAudioMimeType(rawMimeInput);
   if (!mimeType) {
-    const mimeErr = new Error('Tipo de áudio não suportado para transcrição.');
+    const mimeErr = new Error(
+      `Tipo MIME não suportado pelo Gemini: "${rawMimeInput || 'vazio'}" (gravado: "${recordedMimeType}").`
+    );
     mimeErr.status = 400;
+    mimeErr.rawApiError = mimeErr.message;
+    mimeErr.diagnostics = { sizeKb, durationMs, receivedMimeType: rawMimeInput, recordedMimeType };
     throw mimeErr;
   }
 
   const audioAi = getAudioGeminiClient(overrideKey);
-  const languageHint = String(body?.lang || 'pt-PT').slice(0, 12);
+  const ai = getGeminiClient(overrideKey);
+  const attempts = [];
+  let lastError = null;
+  let lastStatus = null;
+  let lastModel = '';
 
-  const interaction = await withTimeout(
-    audioAi.interactions.create({
+  const runners = [
+    {
       model: 'gemini-3.5-transcribe',
-      input: [
-        {
-          type: 'audio',
-          data: base64Data,
-          mime_type: mimeType,
-        },
-        {
-          type: 'text',
-          text: `Transcreve exatamente o que foi dito neste áudio em português (${languageHint}). Devolve apenas o texto falado, sem aspas, sem explicações e sem inventar palavras se houver apenas silêncio ou ruído.`,
-        },
-      ],
-      store: false,
-    }),
-    18000,
-    'gemini-3.5-transcribe'
-  );
+      run: async () => {
+        const interaction = await withTimeout(
+          audioAi.interactions.create({
+            model: 'gemini-3.5-transcribe',
+            input: [
+              { type: 'audio', data: base64Data, mime_type: mimeType },
+              { type: 'text', text: TRANSCRIBE_PROMPT },
+            ],
+            store: false,
+          }),
+          18000,
+          'gemini-3.5-transcribe'
+        );
+        return interaction?.output_text;
+      },
+    },
+    {
+      model: 'gemini-helium',
+      run: async () => {
+        const interaction = await withTimeout(
+          ai.interactions.create({
+            model: 'gemini-helium',
+            input: [
+              { type: 'audio', data: base64Data, mime_type: mimeType },
+              { type: 'text', text: TRANSCRIBE_PROMPT },
+            ],
+            store: false,
+          }),
+          18000,
+          'gemini-helium'
+        );
+        return interaction?.output_text;
+      },
+    },
+    {
+      model: 'gemini-2.5-flash',
+      run: async () => {
+        const resp = await withTimeout(
+          ai.models.generateContent({
+            model: 'gemini-2.5-flash',
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  { inlineData: { mimeType, data: base64Data } },
+                  { text: TRANSCRIBE_PROMPT },
+                ],
+              },
+            ],
+          }),
+          18000,
+          'gemini-2.5-flash'
+        );
+        return resp?.text;
+      },
+    },
+  ];
 
-  const transcript = cleanTranscriptionOutput(interaction?.output_text);
+  for (const runner of runners) {
+    lastModel = runner.model;
+    try {
+      const rawOut = await runner.run();
+      const transcript = cleanTranscriptionOutput(rawOut);
+      attempts.push({ model: runner.model, ok: true, empty: !transcript });
+      if (transcript) {
+        return {
+          ok: true,
+          transcript,
+          empty: false,
+          model: runner.model,
+          receivedMimeType: mimeType,
+          recordedMimeType,
+          sizeKb,
+          durationMs,
+          attempts,
+        };
+      }
+      // Resposta vazia: tenta mais 1 vez no mesmo modelo antes de passar ao próximo
+      const retryOut = await runner.run();
+      const retryTranscript = cleanTranscriptionOutput(retryOut);
+      attempts.push({ model: `${runner.model} (retry)`, ok: true, empty: !retryTranscript });
+      if (retryTranscript) {
+        return {
+          ok: true,
+          transcript: retryTranscript,
+          empty: false,
+          model: runner.model,
+          receivedMimeType: mimeType,
+          recordedMimeType,
+          sizeKb,
+          durationMs,
+          attempts,
+        };
+      }
+    } catch (err) {
+      const detail = extractApiErrorDetail(err);
+      lastError = err;
+      lastStatus = detail.status;
+      attempts.push({
+        model: runner.model,
+        ok: false,
+        status: detail.status,
+        error: detail.message,
+      });
+      console.error(
+        `[/api/transcribe] Falha em ${runner.model} | HTTP ${detail.status || 'ERR'} | ${mimeType} | ${sizeKb}KB | ${durationMs ?? '?'}ms:`,
+        detail.message
+      );
+      if (isAuthCredentialError(err)) {
+        break;
+      }
+    }
+  }
+
+  // Se houve erro real de API em algum modelo, propaga o erro completo sem mascarar
+  if (lastError) {
+    const detail = extractApiErrorDetail(lastError);
+    const enriched = new Error(detail.message);
+    enriched.status = lastStatus === 401 || isAuthCredentialError(lastError) ? 401 : lastStatus || 502;
+    enriched.isAuthError = isAuthCredentialError(lastError);
+    enriched.rawApiError = detail.message;
+    enriched.modelTried = lastModel;
+    enriched.diagnostics = {
+      modelTried: lastModel,
+      receivedMimeType: mimeType,
+      recordedMimeType,
+      sizeKb,
+      durationMs,
+      attempts,
+    };
+    throw enriched;
+  }
+
   return {
     ok: true,
-    transcript,
-    empty: !transcript,
-    model: 'gemini-3.5-transcribe',
+    transcript: '',
+    empty: true,
+    model: lastModel,
+    receivedMimeType: mimeType,
+    recordedMimeType,
+    sizeKb,
+    durationMs,
+    attempts,
   };
 }
 

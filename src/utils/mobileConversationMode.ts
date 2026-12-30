@@ -2,12 +2,29 @@ import { isSecureContextForMic } from './voiceService';
 
 export type ConversationLoopPhase = 'off' | 'listening' | 'transcribing' | 'thinking' | 'speaking';
 
+export interface TranscriptionDiagnosticEntry {
+  id: string;
+  timestamp: string;
+  ok: boolean;
+  httpStatus: number | null;
+  recordedMimeType: string;
+  sentMimeType: string;
+  convertedToWav: boolean;
+  sizeKb: number;
+  durationSec: number;
+  model: string;
+  attempt: number;
+  error?: string;
+  transcript?: string;
+}
+
 export interface MobileConversationOptions {
   userIdentity?: { isOwner?: boolean; callName?: string };
   silenceMs?: number; // padrão 1500ms (entre 1.2s e 1.8s)
   lang?: string;
   onPhaseChange?: (phase: ConversationLoopPhase) => void;
   onTranscript: (text: string) => void;
+  onDiagnostic?: (entry: TranscriptionDiagnosticEntry) => void;
   onBargeIn?: () => void;
   onError: (message: string, fatal: boolean) => void;
   onLevel?: (level: number) => void;
@@ -23,24 +40,26 @@ export interface MobileConversationController {
 
 const DEFAULT_SILENCE_MS = 1500; // 1.5s (no meio de 1.2s - 1.8s)
 const MIN_SPEECH_HOLD_MS = 180; // ignora toques/cliques curtos
-const MIN_SPEECH_DURATION_MS = 320; // exige fala mínima real antes de enviar
+const MIN_SPEECH_DURATION_MS = 500; // nunca envia áudios com menos de 0.5s
 const MAX_UTTERANCE_MS = 30000; // segurança contra ruído contínuo
 const IDLE_ROLLOVER_MS = 12000; // reinicia recorder se silêncio longo (nunca envia vazio)
 const POST_SPEECH_COOLDOWN_MS = 380; // espera decaimento do eco antes de voltar a ouvir
 const BARGE_IN_GRACE_MS = 750; // não deteta barge-in no início imediato do TTS
 const BARGE_IN_HOLD_MS = 500; // exige fala forte sustentada para interromper a Sara
 const MIN_AUDIO_BLOB_BYTES = 2000;
+const TARGET_WAV_SAMPLE_RATE = 16000;
 
 function pickSupportedAudioMimeType(): string {
   if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
     return '';
   }
+  // Prefere formatos mais compatíveis no Android/iOS sem assumir fixo
   const candidates = [
     'audio/webm;codecs=opus',
-    'audio/webm',
-    'audio/mp4',
     'audio/ogg;codecs=opus',
-    'audio/ogg',
+    'audio/mp4',
+    'audio/webm',
+    'audio/aac',
   ];
   for (const mime of candidates) {
     try {
@@ -52,35 +71,166 @@ function pickSupportedAudioMimeType(): string {
   return '';
 }
 
-function blobToBase64Payload(blob: Blob): Promise<string> {
+function writeAsciiString(view: DataView, offset: number, str: string): void {
+  for (let i = 0; i < str.length; i++) {
+    view.setUint8(offset + i, str.charCodeAt(i));
+  }
+}
+
+function encodeFloat32ToWavMono16k(samples: Float32Array, sampleRate: number): Blob {
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const dataSize = samples.length * 2;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+
+  writeAsciiString(view, 0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeAsciiString(view, 8, 'WAVE');
+  writeAsciiString(view, 12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeAsciiString(view, 36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  let offset = 44;
+  for (let i = 0; i < samples.length; i++, offset += 2) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+function mixAudioBufferToMono(audioBuffer: AudioBuffer): Float32Array {
+  const length = audioBuffer.length;
+  const channels = audioBuffer.numberOfChannels;
+  if (channels <= 1) {
+    return audioBuffer.getChannelData(0);
+  }
+  const mixed = new Float32Array(length);
+  for (let ch = 0; ch < channels; ch++) {
+    const data = audioBuffer.getChannelData(ch);
+    for (let i = 0; i < length; i++) {
+      mixed[i] += data[i];
+    }
+  }
+  const inv = 1 / channels;
+  for (let i = 0; i < length; i++) {
+    mixed[i] *= inv;
+  }
+  return mixed;
+}
+
+async function convertBlobToWavMono16k(
+  blob: Blob,
+  fallbackDurationMs: number,
+  recordedMimeType: string
+): Promise<{
+  blob: Blob;
+  mimeType: string;
+  durationMs: number;
+  convertedToWav: boolean;
+}> {
+  const cleanRecordedMime = String(recordedMimeType || blob.type || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+
+  try {
+    const AudioCtx =
+      typeof window !== 'undefined'
+        ? window.AudioContext || (window as any).webkitAudioContext
+        : null;
+    if (!AudioCtx) {
+      throw new Error('AudioContext indisponível.');
+    }
+
+    const rawBytes = await blob.arrayBuffer();
+    const decodeCtx = new AudioCtx();
+    let decoded: AudioBuffer;
+    try {
+      decoded = await decodeCtx.decodeAudioData(rawBytes.slice(0));
+    } finally {
+      try {
+        void decodeCtx.close();
+      } catch {
+        // ignore
+      }
+    }
+
+    const realDurationMs = Math.round(decoded.duration * 1000);
+    if (!Number.isFinite(realDurationMs) || realDurationMs <= 0) {
+      throw new Error('Duração de áudio inválida após descodificação.');
+    }
+
+    let monoSamples: Float32Array;
+    let outSampleRate = decoded.sampleRate;
+
+    if (typeof OfflineAudioContext !== 'undefined') {
+      const targetLength = Math.max(1, Math.ceil(decoded.duration * TARGET_WAV_SAMPLE_RATE));
+      const offline = new OfflineAudioContext(1, targetLength, TARGET_WAV_SAMPLE_RATE);
+      const src = offline.createBufferSource();
+      src.buffer = decoded;
+      src.connect(offline.destination);
+      src.start(0);
+      const rendered = await offline.startRendering();
+      monoSamples = rendered.getChannelData(0);
+      outSampleRate = rendered.sampleRate;
+    } else {
+      monoSamples = mixAudioBufferToMono(decoded);
+    }
+
+    const wavBlob = encodeFloat32ToWavMono16k(monoSamples, outSampleRate);
+    return {
+      blob: wavBlob,
+      mimeType: 'audio/wav',
+      durationMs: realDurationMs,
+      convertedToWav: true,
+    };
+  } catch (convErr) {
+    console.warn(
+      '[SARA Transcribe] Conversão WAV falhou; a manter formato REAL gravado:',
+      recordedMimeType || blob.type,
+      convErr
+    );
+    // Nunca mentir sobre o mimeType: usa o formato real gravado pelo MediaRecorder
+    return {
+      blob,
+      mimeType: cleanRecordedMime || 'audio/webm',
+      durationMs: Math.max(0, Math.round(fallbackDurationMs)),
+      convertedToWav: false,
+    };
+  }
+}
+
+function blobToCleanBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onloadend = () => {
       const result = typeof reader.result === 'string' ? reader.result : '';
       const commaIdx = result.indexOf(',');
-      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+      const pure = (commaIdx >= 0 ? result.slice(commaIdx + 1) : result).replace(/\s+/g, '');
+      resolve(pure);
     };
-    reader.onerror = () => reject(reader.error || new Error('Falha ao ler o áudio gravado.'));
+    reader.onerror = () => reject(reader.error || new Error('Falha ao converter Blob para base64.'));
     reader.readAsDataURL(blob);
   });
 }
 
-function normalizeMimeForApi(rawMime: string): string {
-  const base = String(rawMime || 'audio/webm')
-    .split(';')[0]
-    .trim()
-    .toLowerCase();
-  if (
-    base === 'audio/webm' ||
-    base === 'audio/mp4' ||
-    base === 'audio/ogg' ||
-    base === 'audio/mpeg' ||
-    base === 'audio/wav' ||
-    base === 'audio/aac'
-  ) {
-    return base;
-  }
-  return 'audio/webm';
+function nowTimeLabel(): string {
+  return new Date().toLocaleTimeString('pt-PT', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
 }
 
 export function createMobileConversationController(
@@ -97,7 +247,6 @@ export function createMobileConversationController(
   let timeData: Uint8Array<ArrayBuffer> | null = null;
 
   let recorder: MediaRecorder | null = null;
-  let recordedChunks: Blob[] = [];
   let chosenMimeType = '';
   let discardNextStop = false;
   let recorderStartedAt = 0;
@@ -149,20 +298,14 @@ export function createMobileConversationController(
   const stopCurrentRecorder = (discard: boolean) => {
     const rec = recorder;
     recorder = null;
-    if (!rec) {
-      if (discard) recordedChunks = [];
-      return;
-    }
+    if (!rec) return;
     discardNextStop = discard;
-    if (discard) {
-      recordedChunks = [];
-    }
     try {
       if (rec.state !== 'inactive') {
         rec.stop();
       }
     } catch {
-      recordedChunks = [];
+      // ignore
     }
   };
 
@@ -176,9 +319,17 @@ export function createMobileConversationController(
     }, delayMs);
   };
 
-  const sendAudioBlobToTranscribe = async (blob: Blob, mimeType: string) => {
-    if (!active || blob.size < MIN_AUDIO_BLOB_BYTES) {
-      scheduleResumeListening(200);
+  const sendAudioBlobToTranscribe = async (
+    rawBlob: Blob,
+    recordedMimeType: string,
+    rawDurationMs: number
+  ) => {
+    if (!active) return;
+    if (rawBlob.size < MIN_AUDIO_BLOB_BYTES || rawDurationMs < MIN_SPEECH_DURATION_MS) {
+      console.info(
+        `[SARA Transcribe] Áudio ignorado por ser curto/silêncio: ${rawBlob.size}B, ${rawDurationMs}ms (${recordedMimeType})`
+      );
+      scheduleResumeListening(220);
       return;
     }
 
@@ -195,67 +346,177 @@ export function createMobileConversationController(
     const controller = new AbortController();
     transcribeAbort = controller;
 
+    let sentMimeType = recordedMimeType || rawBlob.type || 'audio/webm';
+    let convertedToWav = false;
+    let durationMs = rawDurationMs;
+    let sizeKb = Number((rawBlob.size / 1024).toFixed(1));
+
     try {
-      const audioBase64 = await blobToBase64Payload(blob);
+      const prepared = await convertBlobToWavMono16k(rawBlob, rawDurationMs, recordedMimeType);
       if (!active || controller.signal.aborted) return;
 
-      const resp = await fetch('/api/transcribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          audioBase64,
-          mimeType: normalizeMimeForApi(mimeType || blob.type),
-          lang,
-          userIdentity: options.userIdentity,
-        }),
-        signal: controller.signal,
-      });
+      sentMimeType = prepared.mimeType;
+      convertedToWav = prepared.convertedToWav;
+      durationMs = prepared.durationMs;
+      sizeKb = Number((prepared.blob.size / 1024).toFixed(1));
+      const durationSec = Number((durationMs / 1000).toFixed(2));
 
-      const data = (await resp.json().catch(() => ({}))) as {
-        ok?: boolean;
-        transcript?: string;
-        empty?: boolean;
-        error?: string;
-        code?: string;
-        retryable?: boolean;
-      };
-
-      if (!active || controller.signal.aborted) return;
-
-      if (!resp.ok) {
-        const fatal = resp.status === 401 || data?.code === 'AUTH_INVALID';
-        const msg =
-          data?.error ||
-          (resp.status === 401
-            ? 'Chave de IA inválida ou expirada. Atualiza nas definições do servidor.'
-            : 'Não consegui transcrever agora. Podes continuar a falar ou escrever.');
+      if (durationMs < MIN_SPEECH_DURATION_MS) {
+        console.info(
+          `[SARA Transcribe] Descartado após descodificação (<0.5s): ${durationSec}s, ${sizeKb}KB`
+        );
         isTranscribing = false;
-        if (fatal) {
-          options.onError(msg, true);
-          stop();
+        emitPhase(computeEffectivePhase());
+        scheduleResumeListening(220);
+        return;
+      }
+
+      const audioBase64 = await blobToCleanBase64(prepared.blob);
+      if (!active || controller.signal.aborted) return;
+
+      const maxAttempts = 2;
+      let lastErrorText = '';
+      let lastHttpStatus: number | null = null;
+      let lastModel = '';
+      let gotTranscript = '';
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        console.info(
+          `[SARA Transcribe] Enviando tentativa ${attempt}/${maxAttempts} | gravado=${recordedMimeType} | enviado=${sentMimeType} (wav=${convertedToWav}) | ${sizeKb}KB | ${durationSec}s`
+        );
+
+        const resp = await fetch('/api/transcribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            audioBase64,
+            mimeType: sentMimeType,
+            recordedMimeType,
+            durationMs,
+            lang,
+            userIdentity: options.userIdentity,
+          }),
+          signal: controller.signal,
+        });
+
+        lastHttpStatus = resp.status;
+        const data = (await resp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          transcript?: string;
+          empty?: boolean;
+          error?: string;
+          apiError?: string;
+          httpStatus?: number;
+          model?: string;
+          modelTried?: string;
+          receivedMimeType?: string;
+          sizeKb?: number;
+          durationMs?: number;
+          attempts?: Array<{ model: string; ok: boolean; status?: number; error?: string; empty?: boolean }>;
+          code?: string;
+        };
+
+        if (!active || controller.signal.aborted) return;
+
+        lastModel = data?.model || data?.modelTried || 'gemini';
+
+        if (!resp.ok) {
+          lastErrorText = String(data?.apiError || data?.error || `HTTP ${resp.status}`);
+          const diagSummary = `HTTP ${resp.status} | ${lastModel} | ${sentMimeType} | ${sizeKb}KB | ${durationSec}s | ${lastErrorText}`;
+          console.error('[SARA Transcribe] ERRO REAL DA API:', {
+            httpStatus: resp.status,
+            apiError: lastErrorText,
+            model: lastModel,
+            recordedMimeType,
+            sentMimeType,
+            convertedToWav,
+            sizeKb,
+            durationSec,
+            attempts: data?.attempts,
+          });
+          options.onDiagnostic?.({
+            id: `tr_${Date.now()}_${attempt}`,
+            timestamp: nowTimeLabel(),
+            ok: false,
+            httpStatus: resp.status,
+            recordedMimeType,
+            sentMimeType,
+            convertedToWav,
+            sizeKb,
+            durationSec,
+            model: lastModel,
+            attempt,
+            error: lastErrorText,
+          });
+          // Mostra o erro real pequeno na tela e VOLTA a A OUVIR sem desligar o Modo Conversa!
+          options.onError(diagSummary, false);
+          isTranscribing = false;
+          emitPhase(computeEffectivePhase());
+          scheduleResumeListening(resp.status === 401 ? 3800 : 1500);
           return;
         }
-        options.onError(msg, false);
-        emitPhase(computeEffectivePhase());
-        scheduleResumeListening(1200);
-        return;
+
+        gotTranscript = String(data?.transcript || '').trim();
+        if (gotTranscript) {
+          console.info(
+            `[SARA Transcribe] OK | HTTP ${resp.status} | ${lastModel} | ${sentMimeType} | ${sizeKb}KB | ${durationSec}s | "${gotTranscript}"`
+          );
+          options.onDiagnostic?.({
+            id: `tr_${Date.now()}_${attempt}`,
+            timestamp: nowTimeLabel(),
+            ok: true,
+            httpStatus: resp.status,
+            recordedMimeType,
+            sentMimeType,
+            convertedToWav,
+            sizeKb,
+            durationSec,
+            model: lastModel,
+            attempt,
+            transcript: gotTranscript,
+          });
+          break;
+        }
+
+        // Resposta veio vazia: tenta 1 vez de novo antes de mostrar erro
+        console.warn(
+          `[SARA Transcribe] Resposta vazia na tentativa ${attempt}/${maxAttempts} | ${lastModel} | ${sentMimeType} | ${sizeKb}KB | ${durationSec}s`
+        );
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 350));
+          continue;
+        }
       }
 
-      const transcript = String(data?.transcript || '').trim();
       isTranscribing = false;
 
-      if (!transcript) {
-        // Silêncio / ruído: nunca enviar vazio, voltar imediatamente a ouvir
+      if (!gotTranscript) {
+        const emptyMsg = `Transcrição vazia após ${maxAttempts} tentativas | HTTP ${lastHttpStatus ?? '?'} | ${sentMimeType} | ${sizeKb}KB | ${durationSec}s`;
+        options.onDiagnostic?.({
+          id: `tr_${Date.now()}_empty`,
+          timestamp: nowTimeLabel(),
+          ok: false,
+          httpStatus: lastHttpStatus,
+          recordedMimeType,
+          sentMimeType,
+          convertedToWav,
+          sizeKb,
+          durationSec,
+          model: lastModel,
+          attempt: maxAttempts,
+          error: emptyMsg,
+        });
+        options.onError(emptyMsg, false);
         emitPhase(computeEffectivePhase());
-        scheduleResumeListening(200);
+        scheduleResumeListening(900);
         return;
       }
 
-      // Entrega a transcrição; o caller coloca em "thinking"/"speaking" logo a seguir
+      // Envia texto transcrito limpo para o fluxo normal de resposta da Sara
       emitPhase('thinking');
-      options.onTranscript(transcript);
+      options.onTranscript(gotTranscript);
 
-      // Segurança caso o caller ignore a transcrição (não ficar preso em 'thinking')
+      // Segurança caso o caller ignore a transcrição
       clearResumeTimer();
       resumeTimer = setTimeout(() => {
         resumeTimer = null;
@@ -266,13 +527,35 @@ export function createMobileConversationController(
     } catch (err: any) {
       if (controller.signal.aborted || !active) return;
       isTranscribing = false;
-      const msg =
-        err?.name === 'TypeError'
-          ? 'Falha de rede ao transcrever o áudio. Verifica a ligação.'
-          : 'Erro ao transcrever o áudio. Tenta falar novamente.';
-      options.onError(msg, false);
+      const errDetail = String(err?.message || err || 'Erro desconhecido de rede/conversão.');
+      const durationSec = Number((durationMs / 1000).toFixed(2));
+      const diagSummary = `Erro de rede/envio | ${sentMimeType} | ${sizeKb}KB | ${durationSec}s | ${errDetail}`;
+      console.error('[SARA Transcribe] EXCEÇÃO NO ENVIO:', {
+        errDetail,
+        recordedMimeType,
+        sentMimeType,
+        convertedToWav,
+        sizeKb,
+        durationSec,
+      });
+      options.onDiagnostic?.({
+        id: `tr_${Date.now()}_exc`,
+        timestamp: nowTimeLabel(),
+        ok: false,
+        httpStatus: null,
+        recordedMimeType,
+        sentMimeType,
+        convertedToWav,
+        sizeKb,
+        durationSec,
+        model: 'client',
+        attempt: 1,
+        error: errDetail,
+      });
+      // Não desliga o Modo Conversa: mostra erro e volta automaticamente a A OUVIR
+      options.onError(diagSummary, false);
       emitPhase(computeEffectivePhase());
-      scheduleResumeListening(1400);
+      scheduleResumeListening(1500);
     } finally {
       if (transcribeAbort === controller) {
         transcribeAbort = null;
@@ -291,7 +574,6 @@ export function createMobileConversationController(
       return;
     }
 
-    recordedChunks = [];
     discardNextStop = false;
     speechCandidateSince = 0;
     speechDetected = false;
@@ -306,7 +588,7 @@ export function createMobileConversationController(
 
       recorder = rec;
       const localChunks: Blob[] = [];
-      recordedChunks = localChunks;
+      const recActualMime = rec.mimeType || chosenMimeType || 'desconhecido';
 
       rec.ondataavailable = (ev: BlobEvent) => {
         if (ev.data && ev.data.size > 0 && recorder === rec && !discardNextStop) {
@@ -314,12 +596,14 @@ export function createMobileConversationController(
         }
       };
 
-      rec.onerror = () => {
+      rec.onerror = (ev: any) => {
+        const recErr = String(ev?.error?.message || ev?.error?.name || 'Erro MediaRecorder');
+        console.error('[SARA Transcribe] MediaRecorder error:', recErr, recActualMime);
         if (recorder === rec) {
           stopCurrentRecorder(true);
           if (active && !extSpeaking && !extThinking && !isTranscribing) {
-            options.onError('Erro na gravação do microfone. A tentar retomar...', false);
-            scheduleResumeListening(900);
+            options.onError(`Erro MediaRecorder (${recActualMime}): ${recErr}`, false);
+            scheduleResumeListening(1000);
           }
         }
       };
@@ -327,8 +611,9 @@ export function createMobileConversationController(
       rec.onstop = () => {
         const shouldDiscard = discardNextStop;
         const hadSpeech = speechDetected;
-        const speechDur = hadSpeech ? Math.max(0, Date.now() - speechStartedAt) : 0;
-        const mime = rec.mimeType || chosenMimeType || 'audio/webm';
+        const stopAt = Date.now();
+        const speechDur = hadSpeech ? Math.max(0, stopAt - speechStartedAt) : 0;
+        const actualMime = rec.mimeType || localChunks[0]?.type || recActualMime;
         if (recorder === rec) {
           recorder = null;
         }
@@ -337,20 +622,25 @@ export function createMobileConversationController(
         if (!active || shouldDiscard || !hadSpeech || speechDur < MIN_SPEECH_DURATION_MS) {
           localChunks.length = 0;
           if (active && !extSpeaking && !extThinking && !isTranscribing) {
-            scheduleResumeListening(150);
+            scheduleResumeListening(180);
           }
           return;
         }
 
-        const blob = new Blob(localChunks, { type: mime });
+        const blob = new Blob(localChunks, { type: actualMime });
         localChunks.length = 0;
-        void sendAudioBlobToTranscribe(blob, mime);
+        void sendAudioBlobToTranscribe(blob, actualMime, speechDur);
       };
 
       rec.start(250);
       emitPhase('listening');
-    } catch {
-      options.onError('Não foi possível iniciar a gravação de áudio neste navegador.', true);
+    } catch (startErr: any) {
+      options.onError(
+        `Não foi possível iniciar MediaRecorder (${chosenMimeType || 'padrão'}): ${String(
+          startErr?.message || startErr
+        )}`,
+        true
+      );
       stop();
     }
   };
@@ -379,8 +669,6 @@ export function createMobileConversationController(
       options.onLevel?.(Math.min(1, rms * 6));
       const now = Date.now();
 
-      // Enquanto a Sara fala: escuta de gravação está pausada (anti-eco);
-      // apenas monitoriza interrupção clara (barge-in) com limiar elevado.
       if (extSpeaking) {
         if (recorder) {
           stopCurrentRecorder(true);
@@ -426,7 +714,6 @@ export function createMobileConversationController(
         return;
       }
 
-      // Calibração rápida do ruído de fundo enquanto não há fala
       if (!speechDetected && calibrationSamples.length < 10) {
         calibrationSamples.push(rms);
         const avg = calibrationSamples.reduce((a, b) => a + b, 0) / calibrationSamples.length;
@@ -436,7 +723,7 @@ export function createMobileConversationController(
       if (!recorder) return;
 
       const speechStartThreshold = Math.max(noiseFloor * 2.6, 0.028);
-      const speechKeepThreshold = Math.max(noiseFloor * 1.9, 0.020);
+      const speechKeepThreshold = Math.max(noiseFloor * 1.9, 0.02);
 
       if (!speechDetected) {
         if (rms >= speechStartThreshold) {
@@ -448,7 +735,6 @@ export function createMobileConversationController(
           }
         } else {
           speechCandidateSince = 0;
-          // Se ficar calado durante muito tempo, reinicia o recorder sem enviar áudio vazio
           if (now - recorderStartedAt >= IDLE_ROLLOVER_MS) {
             stopCurrentRecorder(true);
           }
@@ -460,7 +746,6 @@ export function createMobileConversationController(
         const silenceElapsed = now - lastVoiceAt;
         const totalUtteranceElapsed = now - speechStartedAt;
         if (silenceElapsed >= silenceMs || totalUtteranceElapsed >= MAX_UTTERANCE_MS) {
-          // Termina a gravação atual e envia para o Gemini transcrever
           stopCurrentRecorder(false);
         }
       }
@@ -652,7 +937,6 @@ export function createMobileConversationController(
       return;
     }
 
-    // Saiu de "a falar" ou "a pensar" -> voltar automaticamente a ouvir sem clique!
     if ((prevSpeaking || prevThinking) && !extSpeaking && !extThinking && !isTranscribing) {
       scheduleResumeListening(prevSpeaking ? POST_SPEECH_COOLDOWN_MS : 260);
     }
