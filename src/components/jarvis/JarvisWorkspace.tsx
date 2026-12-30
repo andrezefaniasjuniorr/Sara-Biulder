@@ -1040,6 +1040,15 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   const activeJarvisAbortRef = useRef<AbortController | null>(null);
   const activeSpeechSessionRef = useRef<ReturnType<typeof createStreamingSpeechSession> | null>(null);
   const conversationActiveUntilRef = useRef<number>(0);
+  const prevConvPhaseRef = useRef<string>('off');
+  useEffect(() => {
+    const next = conversationPhase || 'off';
+    if (prevConvPhaseRef.current === 'off' && next === 'listening') {
+      // Utilizador acabou de tocar no microfone para falar: abre janela ativa de 30s
+      conversationActiveUntilRef.current = Date.now() + 30000;
+    }
+    prevConvPhaseRef.current = next;
+  }, [conversationPhase]);
   const pendingParallelImageRef = useRef<{
     prompt: string;
     style: SaraImageStyle;
@@ -4692,6 +4701,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       let firstSpeechMs: number | null = null;
       let turnModelUsed = 'stream-direct-audio';
       let spokenDuringStream = false;
+      let streamedSentences = 0;
       let transcriptCommitted = false;
       let wakeRejected = false;
       let userMsgId = '';
@@ -4800,6 +4810,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           onSpeakSentence: (sentence) => {
             if (wakeRejected || !sentence || isSaraCallMode() || abortCtrl.signal.aborted) return;
             recordFirstSpeech();
+            streamedSentences += 1;
             spokenDuringStream = true;
             setMood('speaking');
             speechSession?.pushSentence(sentence);
@@ -4841,13 +4852,31 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       setStreamingReply(null);
 
       if (wakeRejected || res.aborted || abortCtrl.signal.aborted) {
+        speechSession?.abort();
+        if (activeSpeechSessionRef.current === speechSession) {
+          activeSpeechSessionRef.current = null;
+        }
         setMood('idle');
         return true;
+      }
+
+      // Se o stream de áudio direto falhou (ex.: 400/503/modelo), devolve false para ativar o fallback /api/jarvis transcribe_audio
+      if (res.failed) {
+        speechSession?.abort();
+        if (activeSpeechSessionRef.current === speechSession) {
+          activeSpeechSessionRef.current = null;
+        }
+        setMood('idle');
+        return false;
       }
 
       if (res.transcript && !transcriptCommitted) {
         checkTranscriptGate(res.transcript);
         if (wakeRejected) {
+          speechSession?.abort();
+          if (activeSpeechSessionRef.current === speechSession) {
+            activeSpeechSessionRef.current = null;
+          }
           setMood('idle');
           return true;
         }
@@ -4878,6 +4907,25 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         aiHistoryRef.current = [...aiHistoryRef.current.slice(-18), saraEntry];
         setConversation((prev) => [...prev, saraEntry]);
       }
+
+      // CRÍTICO: finalizar sempre a sessão de fala para fechar a fila WAV e voltar a ouvir automaticamente
+      const fallbackSpeak =
+        streamedSentences === 0 && !spokenDuringStream
+          ? sanitizeAssistantPlainText(res.voiceSummary || cleanFinalReply)
+          : undefined;
+      if (speechSession) {
+        speechSession.finish(fallbackSpeak);
+      } else if (fallbackSpeak && voiceEnabled && !isSaraCallMode()) {
+        speakAsSara(fallbackSpeak, voiceEnabled, {
+          level: 'full',
+          isQuestionReply: true,
+          forceSpeak: true,
+        });
+      }
+      if (activeSpeechSessionRef.current === speechSession) {
+        activeSpeechSessionRef.current = null;
+      }
+
       setMood(res.mood && res.mood !== 'speaking' ? res.mood : 'idle');
       return true;
     };

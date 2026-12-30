@@ -10291,7 +10291,7 @@ Pedido do utilizador: ${activePrompt}`
         userIdentity: session
           ? { isOwner: session.isOwner, callName: session.callName }
           : undefined,
-        silenceMs: 700,
+        silenceMs: 750,
         lang: 'pt-PT',
         onPhaseChange: (phase) => {
           const uiPhase: ConversationLoopPhase =

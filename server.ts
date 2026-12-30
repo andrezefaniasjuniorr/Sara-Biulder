@@ -355,10 +355,7 @@ async function startServer() {
         const streamStart = Date.now();
         try {
           sendEvent({ type: 'status', model });
-          const useMinimal =
-            model.startsWith('gemini-3.5-flash-lite') ||
-            model.startsWith('gemini-3.1') ||
-            model.startsWith('gemini-helium');
+          const useMinimal = model.startsWith('gemini-3.1');
           const streamResp = await withTimeout(
             ai.models.generateContentStream({
               model,
@@ -373,7 +370,7 @@ async function startServer() {
                   : { temperature: 0.85 }),
               },
             }),
-            8000,
+            hasDirectAudio ? 14000 : 10000,
             model
           );
 

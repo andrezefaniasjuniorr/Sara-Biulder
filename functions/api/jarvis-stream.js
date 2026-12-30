@@ -111,16 +111,13 @@ export async function onRequestPost(context) {
         for (let kIdx = 0; kIdx < maxKeys; kIdx++) {
           const activeKey = apiKeys[kIdx];
           const abortCtrl = new AbortController();
-          const connectTimeoutId = setTimeout(() => abortCtrl.abort(), 8000);
+          const connectTimeoutId = setTimeout(() => abortCtrl.abort(), hasDirectAudio ? 14000 : 10000);
 
           try {
             sendEvent({ type: 'status', model });
 
             const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
-            const useMinimal =
-              model.startsWith('gemini-3.5-flash-lite') ||
-              model.startsWith('gemini-3.1') ||
-              model.startsWith('gemini-helium');
+            const useMinimal = model.startsWith('gemini-3.1');
             const generationConfig = model.startsWith('gemini-4')
               ? { thinkingConfig: { thinkingLevel: 'LOW' } }
               : useMinimal

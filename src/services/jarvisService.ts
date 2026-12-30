@@ -1779,17 +1779,21 @@ function parseStreamingJarvisTags(buffer: string): {
   chatSummary: string;
   reply: string;
   transcript: string;
+  transcriptComplete: boolean;
   actions: JarvisActionPayload[];
   mood?: JarvisHeadMood;
 } {
   const trOpen = buffer.indexOf('<JARVIS_TRANSCRIPT>');
   const trClose = buffer.indexOf('</JARVIS_TRANSCRIPT>');
   let transcript = '';
+  let transcriptComplete = false;
   if (trOpen !== -1) {
-    transcript =
-      trClose !== -1
-        ? buffer.slice(trOpen + 19, trClose).trim()
-        : buffer.slice(trOpen + 19).trim();
+    if (trClose !== -1) {
+      transcript = buffer.slice(trOpen + 19, trClose).trim();
+      transcriptComplete = true;
+    } else {
+      transcript = buffer.slice(trOpen + 19).trim();
+    }
   }
 
   const speakOpen = buffer.indexOf('<JARVIS_SPEAK>');
@@ -1841,7 +1845,7 @@ function parseStreamingJarvisTags(buffer: string): {
   const moodMatch = buffer.match(/<JARVIS_MOOD>\s*(idle|listening|thinking|speaking|happy|focus)\s*<\/JARVIS_MOOD>/i);
   const mood = moodMatch?.[1] as JarvisHeadMood | undefined;
 
-  return { speak, speakComplete, chatSummary, reply, transcript, actions, mood };
+  return { speak, speakComplete, chatSummary, reply, transcript, transcriptComplete, actions, mood };
 }
 
 export interface TurnLatencyEntry {
@@ -1974,7 +1978,8 @@ async function runSingleJarvisAttempt(
   prompt: string,
   callbacks: JarvisStreamCallbacks | undefined,
   isOwner: boolean,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  hasDirectAudio = false
 ): Promise<
   | { ok: true; response: JarvisAssistantResponse }
   | { ok: false; busy: boolean; aborted?: boolean; errorMessage?: string }
@@ -2034,7 +2039,7 @@ async function runSingleJarvisAttempt(
               rawAccum += evt.text;
               const parsed = parseStreamingJarvisTags(rawAccum);
 
-              if (parsed.transcript && parsed.transcript !== lastTranscript) {
+              if (parsed.transcriptComplete && parsed.transcript && parsed.transcript !== lastTranscript) {
                 lastTranscript = parsed.transcript;
                 callbacks?.onTranscript?.(parsed.transcript);
               }
@@ -2233,6 +2238,14 @@ async function runSingleJarvisAttempt(
     return { ok: false, busy: false, aborted: true };
   }
 
+  if (hasDirectAudio) {
+    return {
+      ok: false,
+      busy: streamRetryable,
+      errorMessage: streamError || 'Stream de áudio direto indisponível.',
+    };
+  }
+
   return askJarvisAssistantFallbackJson(requestBody, headers, prompt, callbacks, isOwner, streamRetryable, streamError, signal);
 }
 
@@ -2259,7 +2272,7 @@ export async function askJarvisAssistantStream(
     signal?: AbortSignal;
   },
   callbacks?: JarvisStreamCallbacks
-): Promise<JarvisAssistantResponse & { aborted?: boolean; transcript?: string }> {
+): Promise<JarvisAssistantResponse & { aborted?: boolean; failed?: boolean; error?: string; transcript?: string }> {
   const isOwner = Boolean(params.userIdentity?.isOwner);
   const apiKey = getSavedGeminiKey();
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -2372,7 +2385,8 @@ export async function askJarvisAssistantStream(
     params.prompt,
     wrappedCallbacks,
     isOwner,
-    params.signal
+    params.signal,
+    hasDirectAudio
   );
 
   if (attemptResult.ok) {
@@ -2398,13 +2412,18 @@ export async function askJarvisAssistantStream(
     (attemptResult.busy
       ? BUSY_RETRY_MESSAGE
       : 'Núcleo indisponível neste momento.');
-  callbacks?.onSpeakReady?.(finalUnavailable);
+  // Em áudio direto, não fala erro genérico para permitir fallback limpo para transcribe_audio
+  if (!hasDirectAudio) {
+    callbacks?.onSpeakReady?.(finalUnavailable);
+  }
   return {
     reply: finalUnavailable,
     chatSummary: finalUnavailable,
     voiceSummary: finalUnavailable,
     mood: 'idle',
     actions: [],
+    failed: true,
+    error: finalUnavailable,
     transcript: capturedTranscript || undefined,
   };
 }

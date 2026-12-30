@@ -91,14 +91,14 @@ export function isNaturalStopPhrase(text: string): boolean {
   );
 }
 
-const DEFAULT_SILENCE_MS = 700; // 700ms (resposta rápida entre 600ms e 800ms)
-const MIN_SPEECH_HOLD_MS = 140; // ignora toques/cliques curtos
-const MIN_SPEECH_DURATION_MS = 380; // nunca envia áudios demasiado curtos
+const DEFAULT_SILENCE_MS = 750; // 750ms (resposta rápida entre 600ms e 800ms)
+const MIN_SPEECH_HOLD_MS = 160; // ignora toques/cliques curtos
+const MIN_SPEECH_DURATION_MS = 420; // nunca envia áudios demasiado curtos
 const MAX_UTTERANCE_MS = 26000; // segurança contra ruído contínuo
 const IDLE_ROLLOVER_MS = 10000; // reinicia recorder se silêncio longo (nunca envia vazio)
-const POST_SPEECH_COOLDOWN_MS = 260; // espera curta de decaimento do eco antes de voltar a ouvir
-const BARGE_IN_GRACE_MS = 480; // deteção ágil de interrupção com cancelamento de eco
-const BARGE_IN_HOLD_MS = 320; // exige fala sustentada para interromper a Sara
+const POST_SPEECH_COOLDOWN_MS = 340; // evita eco do altifalante ao voltar a ouvir
+const BARGE_IN_GRACE_MS = 750; // evita cortar a própria voz no início da fala no telemóvel
+const BARGE_IN_HOLD_MS = 480; // exige fala humana sustentada para interromper a Sara
 const MIN_AUDIO_BLOB_BYTES = 1800;
 const TARGET_WAV_SAMPLE_RATE = 16000;
 

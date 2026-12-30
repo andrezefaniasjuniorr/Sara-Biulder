@@ -13,12 +13,11 @@ export const MODEL_PRIORITY_CHAIN = [
 
 // Cadeia ultra-rápida para resposta falada inicial (kickoff) e diálogo de voz com latência mínima
 export const FAST_VOICE_MODEL_CHAIN = [
-  'gemini-3.5-flash-lite',
-  'gemini-helium',
   'gemini-3.1-flash-lite',
   'gemini-2.5-flash-lite',
-  'gemini-flash-lite-latest',
   'gemini-2.5-flash',
+  'gemini-flash-lite-latest',
+  'gemini-3.5-flash-lite',
 ];
 
 export const SARA_CORE_SYSTEM_PROMPT = `Tu és a **SARA OS**, uma arquiteta de software sénior, engenheira Full-Stack, designer UI/UX de elite e parceira inteligente universal.
