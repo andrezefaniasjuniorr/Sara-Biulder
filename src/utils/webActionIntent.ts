@@ -22,7 +22,19 @@ export interface WebActionLogEntry {
   query: string;
   url: string;
   blocked: boolean;
+  searchDone?: boolean;
+  chosenVideo?: string;
+  panelOpened?: boolean;
   note?: string;
+}
+
+export interface FilePickerLogEntry {
+  id: string;
+  timestamp: string;
+  buttonUsed: string;
+  requestedType: string;
+  selectedCount: number;
+  typesBreakdown: string;
 }
 
 const MAX_WEB_LOGS = 30;
@@ -65,6 +77,50 @@ export function recordWebActionLog(entry: Omit<WebActionLogEntry, 'id' | 'timest
   };
   webActionLogs = [full, ...webActionLogs].slice(0, MAX_WEB_LOGS);
   notifyWebLogs();
+  return full;
+}
+
+let filePickerLogs: FilePickerLogEntry[] = [];
+const filePickerListeners = new Set<() => void>();
+
+function notifyFilePickerLogs() {
+  for (const fn of filePickerListeners) {
+    try {
+      fn();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function subscribeFilePickerLogs(listener: () => void): () => void {
+  filePickerListeners.add(listener);
+  return () => filePickerListeners.delete(listener);
+}
+
+export function getFilePickerLogs(): FilePickerLogEntry[] {
+  return [...filePickerLogs];
+}
+
+export function clearFilePickerLogs(): void {
+  filePickerLogs = [];
+  notifyFilePickerLogs();
+}
+
+export function recordFilePickerLog(
+  entry: Omit<FilePickerLogEntry, 'id' | 'timestamp'>
+): FilePickerLogEntry {
+  const full: FilePickerLogEntry = {
+    id: `fp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: new Date().toLocaleTimeString('pt-PT', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    }),
+    ...entry,
+  };
+  filePickerLogs = [full, ...filePickerLogs].slice(0, MAX_WEB_LOGS);
+  notifyFilePickerLogs();
   return full;
 }
 
@@ -163,24 +219,34 @@ export function parseWebOpenCommand(rawText: string): ParsedWebOpenCommand | nul
     return null;
   }
 
-  // 1) Pedido explícito com YouTube ("mostra no youtube X", "procura no youtube X", "abre no youtube X", "abre vídeo X no youtube")
+  // 1) Pedido explícito com YouTube ("toca X no youtube", "mostra no youtube X", "procura no youtube X", "abre no youtube X")
   let m = withoutPrefix.match(
-    /(?:procura(?:r)?|pesquisa(?:r)?|busca(?:r)?|abre|abrir|abra|mostra(?:r)?|ver|veja|poe|põe|bota|toca(?:r)?(?:\s+video)?)\s+(?:e\s+abre\s+)?(?:um\s+|o\s+)?(?:video|vídeo|canal|musica|música)?\s*(?:de\s+|do\s+|da\s+)?(?:no|na|do)\s+youtube\s+(?:por\s+|sobre\s+|de\s+)?(.+)$/i
+    /(?:procura(?:r)?|pesquisa(?:r)?|busca(?:r)?|abre|abrir|abra|mostra(?:r)?|ver|veja|poe|põe|bota|mete|toca(?:r)?|reproduz(?:ir)?|ouve|ouvir)\s+(?:e\s+abre\s+)?(?:um\s+|o\s+|a\s+)?(?:video|vídeo|clipe|canal|musica|música|som)?\s*(?:de\s+|do\s+|da\s+)?(?:no|na|do)\s+youtube\s+(?:por\s+|sobre\s+|de\s+)?(.+)$/i
   );
   if (!m) {
     m = withoutPrefix.match(
-      /(?:procura(?:r)?|pesquisa(?:r)?|busca(?:r)?|abre|abrir|abra|mostra(?:r)?|ver|veja)\s+(?:o\s+video\s+|o\s+vídeo\s+)?(.+?)\s+no\s+youtube$/i
+      /(?:procura(?:r)?|pesquisa(?:r)?|busca(?:r)?|abre|abrir|abra|mostra(?:r)?|ver|veja|poe|põe|bota|mete|toca(?:r)?|reproduz(?:ir)?|ouve|ouvir)\s+(?:e\s+abre\s+)?(?:o\s+video\s+|o\s+vídeo\s+|o\s+clipe\s+|a\s+musica\s+|a\s+música\s+|uma\s+musica\s+|uma\s+música\s+|o\s+som\s+)?(.+?)\s+(?:no|na|do)\s+youtube$/i
     );
   }
   if (!m) {
     m = withoutPrefix.match(
-      /^youtube\s+(?:pesquisa|procura|busca|mostra|abre)\s+(.+)$/i
+      /^(?:no\s+)?youtube\s+(?:pesquisa|procura|busca|mostra|abre|toca|reproduz|poe|põe|bota|mete)\s+(.+)$/i
     );
   }
+  if (!m) {
+    m = withoutPrefix.match(/^(.+?)\s+no\s+youtube$/i);
+    if (m && m[1]) {
+      const candidate = stripAccents(m[1]).trim();
+      if (/^(?:abre|abrir|vai|entra|painel|musica|musicas|o que|como|porque)$/.test(candidate)) {
+        m = null;
+      }
+    }
+  }
   if (m && m[1]) {
-    const query = cleanQueryTerm(m[1]);
+    const query = cleanQueryTerm(
+      m[1].replace(/^(?:o\s+video|o\s+vídeo|a\s+musica|a\s+música|clipe)\s+(?:de\s+|da\s+|do\s+)?/i, '')
+    );
     if (query.length >= 2) {
-      const preferDirectVideo = /\b(?:video|vídeo|clipe|oficial)\b/i.test(norm);
       return {
         intent: 'open_search',
         target: 'youtube',
@@ -188,7 +254,7 @@ export function parseWebOpenCommand(rawText: string): ParsedWebOpenCommand | nul
         query,
         url: buildSearchUrl('youtube', query),
         confirmSpoken: `Abri o YouTube com resultados de ${query}.`,
-        preferDirectVideo,
+        preferDirectVideo: true,
       };
     }
   }

@@ -777,44 +777,40 @@ export const LocalLibraryBrowserView: React.FC<LocalBrowserProps> = ({
             )}
             <button
               type="button"
+              onClick={() => onGrantPermission('music')}
+              className="px-3 py-2 rounded-xl bg-emerald-500/20 border border-emerald-400/50 text-emerald-100 text-xs font-bold cursor-pointer hover:bg-emerald-500/30"
+            >
+              Músicas
+            </button>
+            <button
+              type="button"
+              onClick={() => onGrantPermission('video')}
+              className="px-3 py-2 rounded-xl bg-cyan-500/20 border border-cyan-400/50 text-cyan-100 text-xs font-bold cursor-pointer hover:bg-cyan-500/30"
+            >
+              Vídeos
+            </button>
+            <button
+              type="button"
+              onClick={() => onGrantPermission('image')}
+              className="px-3 py-2 rounded-xl bg-purple-500/20 border border-purple-400/50 text-purple-100 text-xs font-bold cursor-pointer hover:bg-purple-500/30"
+            >
+              Imagens
+            </button>
+            <button
+              type="button"
+              onClick={() => onGrantPermission('document')}
+              className="px-3 py-2 rounded-xl bg-amber-500/20 border border-amber-400/50 text-amber-100 text-xs font-bold cursor-pointer hover:bg-amber-500/30"
+            >
+              Documentos
+            </button>
+            <button
+              type="button"
               onClick={() => onGrantPermission('all')}
-              className="px-3.5 py-2 rounded-xl bg-cyan-500/25 border border-cyan-400 text-cyan-100 text-xs font-bold flex items-center gap-1.5 cursor-pointer hover:bg-cyan-500/35"
+              className="px-3.5 py-2 rounded-xl bg-[#09162D] border border-cyan-500/45 text-cyan-100 text-xs font-bold flex items-center gap-1.5 cursor-pointer hover:bg-cyan-500/20"
             >
               <FolderOpen className="w-4 h-4" />
-              <span>{isMobile ? 'Escolher Pastas / Ficheiros' : 'Escolher Pasta'}</span>
+              <span>Todos os ficheiros</span>
             </button>
-            {isMobile && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => onGrantPermission('music')}
-                  className="px-3 py-2 rounded-xl bg-[#09162D] border border-cyan-500/35 text-cyan-200 text-xs font-semibold cursor-pointer"
-                >
-                  + Música
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onGrantPermission('video')}
-                  className="px-3 py-2 rounded-xl bg-[#09162D] border border-cyan-500/35 text-cyan-200 text-xs font-semibold cursor-pointer"
-                >
-                  + Vídeos
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onGrantPermission('document')}
-                  className="px-3 py-2 rounded-xl bg-[#09162D] border border-cyan-500/35 text-cyan-200 text-xs font-semibold cursor-pointer"
-                >
-                  + Documentos
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onGrantPermission('image')}
-                  className="px-3 py-2 rounded-xl bg-[#09162D] border border-cyan-500/35 text-cyan-200 text-xs font-semibold cursor-pointer"
-                >
-                  + Imagens
-                </button>
-              </>
-            )}
           </div>
         </div>
       )}

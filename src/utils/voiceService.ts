@@ -1932,7 +1932,12 @@ export function parseVoiceCommand(
 
   // Módulos do Painel JARVIS acessíveis por voz em QUALQUER modo (Assistente ou Builder)
   if (!hasExplicitAppFeatureEdit(lower)) {
-    if (/\b(abre|abrir|mostra|vai\s+para|muda\s+para|entra\s+em|ver)\s+(a\s+|o\s+|os\s+)?musica(s)?\b|^musica$/.test(lower)) {
+    if (
+      /\b(?:abre|abrir|mostra|vai\s+para|muda\s+para|entra\s+em|ver)\s+(?:o\s+painel|a\s+aba|o\s+modulo|a\s+seccao)\s+(?:de\s+|da\s+)?musica(s)?\b|^(?:sara[,\s]+)?(?:abre|abrir|mostra)\s+(?:a\s+|o\s+|os\s+)?musica(s)?$|^musica$/.test(
+        lower
+      ) &&
+      !/\byoutube\b/i.test(lower)
+    ) {
       return { type: 'open_jarvis_module', moduleTab: 'musica', raw: clean };
     }
     if (/\b(abre|abrir|mostra|vai\s+para|muda\s+para|ver)\s+(a\s+|o\s+)?(agenda|alarmes?)\b|^agenda$/.test(lower)) {

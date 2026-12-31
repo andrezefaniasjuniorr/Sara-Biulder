@@ -497,7 +497,24 @@ export async function indexSelectedFileList(
     }
     const parts = rawRel.split('/');
     const folderPath = parts.length > 1 ? parts.slice(0, -1).join('/') : folderHint || 'Local';
-    const kind = classifyExtension(ext, folderPath);
+    let kind = classifyExtension(ext, folderPath);
+    if (!kind && file.type) {
+      const mime = file.type.toLowerCase();
+      if (mime.startsWith('audio/')) kind = 'music';
+      else if (mime.startsWith('video/')) kind = 'video';
+      else if (mime.startsWith('image/')) kind = 'image';
+      else if (
+        mime === 'application/pdf' ||
+        mime.startsWith('text/') ||
+        mime.includes('word') ||
+        mime.includes('excel') ||
+        mime.includes('spreadsheet') ||
+        mime.includes('presentation') ||
+        mime.includes('powerpoint')
+      ) {
+        kind = 'document';
+      }
+    }
     if (!kind) continue;
 
     const id = makeFileId(userId, rawRel);

@@ -22,11 +22,13 @@ import {
   ExternalLink,
   EyeOff,
   FileText,
+  Film,
   Focus,
   FolderOpen,
   Globe,
   Hammer,
   HardDrive,
+  Image as ImageIcon,
   LayoutDashboard,
   Loader2,
   MapPin,
@@ -182,10 +184,15 @@ import {
 import {
   clearWebActionLogs,
   getWebActionLogs,
+  clearFilePickerLogs,
+  getFilePickerLogs,
   parseWebOpenCommand,
+  recordFilePickerLog,
   recordWebActionLog,
+  subscribeFilePickerLogs,
   subscribeWebActionLogs,
   tryOpenExternalUrl,
+  type FilePickerLogEntry,
   type WebActionLogEntry,
 } from '../../utils/webActionIntent';
 import { SaraAuditPanel } from './SaraAuditPanel';
@@ -1016,6 +1023,9 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   const [webActionLogs, setWebActionLogs] = useState<WebActionLogEntry[]>(() =>
     getWebActionLogs()
   );
+  const [filePickerLogs, setFilePickerLogs] = useState<FilePickerLogEntry[]>(() =>
+    getFilePickerLogs()
+  );
   const [listeningPreset, setListeningPreset] = useState<ListeningPreset>(
     () => getListeningSettings().preset
   );
@@ -1034,11 +1044,15 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
     const unsubWeb = subscribeWebActionLogs(() =>
       setWebActionLogs(getWebActionLogs())
     );
+    const unsubFp = subscribeFilePickerLogs(() =>
+      setFilePickerLogs(getFilePickerLogs())
+    );
     const unsubListen = subscribeListeningLogs(setListeningLogs);
     const unsubSilence = subscribeSilenceCountdown(setSilenceState);
     return () => {
       unsubImg();
       unsubWeb();
+      unsubFp();
       unsubListen();
       unsubSilence();
     };
@@ -1117,6 +1131,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   const [localFullscreenSignal, setLocalFullscreenSignal] = useState<LocalFullscreenSignal | null>(null);
   const localDirInputRef = useRef<HTMLInputElement | null>(null);
   const localCatInputRef = useRef<HTMLInputElement | null>(null);
+  const localMusicInputRef = useRef<HTMLInputElement | null>(null);
+  const localVideoInputRef = useRef<HTMLInputElement | null>(null);
+  const localImageInputRef = useRef<HTMLInputElement | null>(null);
+  const localDocInputRef = useRef<HTMLInputElement | null>(null);
+  const localAllInputRef = useRef<HTMLInputElement | null>(null);
   const pendingLocalCommandRef = useRef<(() => Promise<void>) | null>(null);
   const prevOnlineRef = useRef<boolean>(typeof navigator !== 'undefined' ? navigator.onLine : true);
 
@@ -2142,46 +2161,66 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   );
 
   const grantLocalPermissionInternal = useCallback(
-    async (category: 'all' | 'music' | 'video' | 'document' | 'image' = 'all') => {
-      if (!localIsMobile && category === 'all' && supportsDirectoryPicker()) {
-        const snap = await requestDirectoryPermissionAndIndex(session.userId, session.isGuest);
-        if (snap) {
-          setLocalHasPermission(snap.hasPermission);
-          setLocalNeedsReconnect(false);
-          setLocalFolderLabel(snap.folderLabel);
-          setLocalFiles(snap.files);
-          onNotify(`Pasta local ligada: ${snap.files.length} ficheiros indexados.`);
-          if (pendingLocalCommandRef.current) {
-            const run = pendingLocalCommandRef.current;
-            pendingLocalCommandRef.current = null;
-            await run();
-          } else {
-            setStageContent({
-              id: `stg_local_browser_${Date.now()}`,
-              kind: 'local_browser',
-              title: `Biblioteca Local · ${snap.folderLabel}`,
-              filter: 'all',
-              items: snap.files,
+    async (category: 'all' | 'music' | 'video' | 'document' | 'image' | 'folder' = 'all') => {
+      if (category === 'folder') {
+        if (!localIsMobile && supportsDirectoryPicker()) {
+          const snap = await requestDirectoryPermissionAndIndex(session.userId, session.isGuest);
+          if (snap) {
+            recordFilePickerLog({
+              buttonUsed: 'Pasta',
+              requestedType: 'directory',
+              selectedCount: snap.files.length,
+              typesBreakdown: `${snap.files.filter((f) => f.kind === 'music' || f.kind === 'audio').length} áudio, ${snap.files.filter((f) => f.kind === 'video').length} vídeo, ${snap.files.filter((f) => f.kind === 'image').length} img, ${snap.files.filter((f) => f.kind === 'document').length} doc`,
             });
+            setLocalHasPermission(snap.hasPermission);
+            setLocalNeedsReconnect(false);
+            setLocalFolderLabel(snap.folderLabel);
+            setLocalFiles(snap.files);
+            onNotify(`Pasta local ligada: ${snap.files.length} ficheiros indexados.`);
+            if (pendingLocalCommandRef.current) {
+              const run = pendingLocalCommandRef.current;
+              pendingLocalCommandRef.current = null;
+              await run();
+            } else {
+              setStageContent({
+                id: `stg_local_browser_${Date.now()}`,
+                kind: 'local_browser',
+                title: `Biblioteca Local · ${snap.folderLabel}`,
+                filter: 'all',
+                items: snap.files,
+              });
+            }
+            return;
           }
+        }
+        if (localDirInputRef.current) {
+          localDirInputRef.current.click();
           return;
         }
       }
 
-      // Fallback para celular / Safari / categorias específicas
-      if (category === 'all' && localDirInputRef.current) {
-        localDirInputRef.current.click();
+      // Seletores dedicados e separados (sem misturar extensões com audio/* no Android!)
+      if (category === 'music' && localMusicInputRef.current) {
+        localMusicInputRef.current.click();
+        return;
+      }
+      if (category === 'video' && localVideoInputRef.current) {
+        localVideoInputRef.current.click();
+        return;
+      }
+      if (category === 'image' && localImageInputRef.current) {
+        localImageInputRef.current.click();
+        return;
+      }
+      if (category === 'document' && localDocInputRef.current) {
+        localDocInputRef.current.click();
+        return;
+      }
+      if (localAllInputRef.current) {
+        localAllInputRef.current.click();
         return;
       }
       if (localCatInputRef.current) {
-        const acceptMap: Record<string, string> = {
-          all: 'audio/*,video/*,image/*,.pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt,.csv',
-          music: '.mp3,.wav,.m4a,.ogg,.flac,.aac,.opus,audio/*',
-          video: '.mp4,.mkv,.mov,.avi,.webm,video/*',
-          image: '.jpg,.jpeg,.png,.webp,.gif,image/*',
-          document: '.pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt,.csv,.md',
-        };
-        localCatInputRef.current.accept = acceptMap[category] || acceptMap.all;
         localCatInputRef.current.click();
       }
     },
@@ -2215,16 +2254,32 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   }, [grantLocalPermissionInternal, onNotify, session.userId]);
 
   const handleLocalFileInputChange = useCallback(
-    async (e: React.ChangeEvent<HTMLInputElement>, folderHint?: string) => {
+    async (
+      e: React.ChangeEvent<HTMLInputElement>,
+      folderHint?: string,
+      buttonUsed = 'Todos os ficheiros',
+      requestedType = '*/*'
+    ) => {
       const list = e.target.files;
       if (!list || list.length === 0) return;
+      const rawArr = Array.from(list);
       const snap = await indexSelectedFileList(list, session.userId, session.isGuest, folderHint);
       e.target.value = '';
+      const audioCount = snap.files.filter((f) => f.kind === 'music' || f.kind === 'audio').length;
+      const videoCount = snap.files.filter((f) => f.kind === 'video').length;
+      const imgCount = snap.files.filter((f) => f.kind === 'image').length;
+      const docCount = snap.files.filter((f) => f.kind === 'document').length;
+      recordFilePickerLog({
+        buttonUsed,
+        requestedType,
+        selectedCount: rawArr.length,
+        typesBreakdown: `total biblioteca: ${audioCount} áudio, ${videoCount} vídeo, ${imgCount} img, ${docCount} doc`,
+      });
       setLocalHasPermission(snap.hasPermission);
       setLocalNeedsReconnect(false);
       setLocalFolderLabel(snap.folderLabel);
       setLocalFiles(snap.files);
-      onNotify(`Armazenamento local pronto (${snap.files.length} ficheiros).`);
+      onNotify(`${rawArr.length} ficheiro(s) adicionado(s) via ${buttonUsed}.`);
       if (pendingLocalCommandRef.current) {
         const run = pendingLocalCommandRef.current;
         pendingLocalCommandRef.current = null;
@@ -2234,7 +2289,16 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           id: `stg_local_browser_${Date.now()}`,
           kind: 'local_browser',
           title: `Biblioteca Local · ${snap.folderLabel}`,
-          filter: 'all',
+          filter:
+            buttonUsed === 'Músicas'
+              ? 'music'
+              : buttonUsed === 'Vídeos'
+              ? 'video'
+              : buttonUsed === 'Imagens'
+              ? 'image'
+              : buttonUsed === 'Documentos'
+              ? 'document'
+              : 'all',
           items: snap.files,
         });
       }
@@ -3417,13 +3481,22 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             };
             setPlaylist((prev) => [finalTrack, ...prev.filter((p) => p.id !== finalTrack.id)]);
             setCurrentTrackIndex(0);
-            setActiveModule('musica');
             setMediaPaused(false);
             setStageContent({
               id: `stg_music_${Date.now()}`,
               kind: 'music',
               title: finalTrack.title,
               track: finalTrack,
+            });
+            recordWebActionLog({
+              intent: 'play_music_direct',
+              query,
+              url: finalTrack.watchUrl || `https://www.youtube.com/watch?v=${finalTrack.videoId}`,
+              blocked: false,
+              searchDone: true,
+              chosenVideo: finalTrack.title,
+              panelOpened: false,
+              note: 'Reprodução direta sem abrir painel vazio',
             });
             break;
           }
@@ -4131,9 +4204,16 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           if (audioPool.length > 0 || hasExplicitLocalHint || !wantedName) {
             if (source === 'text') setInputText('');
             if (audioPool.length === 0) {
-              const msg = 'Ainda não selecionaste músicas do teu celular. Toca no botão Minhas músicas para escolheres ficheiros ou uma pasta.';
-              setActiveModule('musica');
-              updatePanelOpen(true);
+              if (!hasExplicitLocalHint && !wantedName) {
+                const msg = 'Qual música queres ouvir? Diz o nome e eu procuro e abro direto no YouTube.';
+                setConversation((prev) => [
+                  ...prev.slice(-26),
+                  { id: `sara_lm_${Date.now()}`, sender: 'sara', text: msg, timestamp: tsMusic },
+                ]);
+                speakAsSara('Qual música queres ouvir?', voiceEnabled, { level: 'short', forceSpeak: true });
+                return;
+              }
+              const msg = 'Ainda não selecionaste músicas no aparelho. Abre Música e toca no botão Músicas para escolheres os teus ficheiros de áudio.';
               setConversation((prev) => [
                 ...prev.slice(-26),
                 { id: `sara_lm_${Date.now()}`, sender: 'sara', text: msg, timestamp: tsMusic },
@@ -4145,57 +4225,108 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             if (wantedName) {
               const matches = searchLocalFiles(audioPool, { query: wantedName });
               if (matches.length === 0) {
-                const msg = `Não encontrei "${wantedName}" na tua lista de músicas selecionadas. Queres abrir Minhas músicas para selecionar mais?`;
-                setActiveModule('musica');
-                updatePanelOpen(true);
-                setConversation((prev) => [
-                  ...prev.slice(-26),
-                  { id: `sara_lm_${Date.now()}`, sender: 'sara', text: msg, timestamp: tsMusic },
-                ]);
-                speakAsSara(msg, voiceEnabled, { level: 'medium', forceSpeak: true });
+                if (!hasExplicitLocalHint) {
+                  // Não está nas músicas locais e o utilizador não pediu ficheiro do aparelho -> procura e abre direto no YouTube!
+                } else {
+                  const msg = `Não encontrei "${wantedName}" nos ficheiros de áudio que selecionaste. Toca no botão Músicas para selecionar mais.`;
+                  setConversation((prev) => [
+                    ...prev.slice(-26),
+                    { id: `sara_lm_${Date.now()}`, sender: 'sara', text: msg, timestamp: tsMusic },
+                  ]);
+                  speakAsSara(msg, voiceEnabled, { level: 'medium', forceSpeak: true });
+                  return;
+                }
+              } else {
+                chosen = matches[0];
+                const spoken = await openLocalFileOnStage(chosen, audioPool);
+                speakAsSara(spoken, voiceEnabled, { level: 'short', forceSpeak: true });
                 return;
               }
-              chosen = matches[0];
+            } else {
+              const spoken = await openLocalFileOnStage(chosen, audioPool);
+              speakAsSara(spoken, voiceEnabled, { level: 'short', forceSpeak: true });
+              return;
             }
-            const spoken = await openLocalFileOnStage(chosen, audioPool);
-            speakAsSara(spoken, voiceEnabled, { level: 'short', forceSpeak: true });
-            return;
           }
         }
       }
 
-      // 2) PESQUISAR E ABRIR DE VERDADE (YouTube / Google / Maps / Wikipédia / Sites)
+      // 2) PESQUISAR E ABRIR DE VERDADE NO YOUTUBE/GOOGLE/MAPS/WIKIPÉDIA (ZERO MANUAL, ZERO PAINEL VAZIO)
       if (clean && !docToSend && !pendingParallelImageRef.current) {
-        const webCmd = parseWebOpenCommand(clean);
+        let webCmd = parseWebOpenCommand(clean);
+
+        // Pedido direto "toca [nome da música]" sem dizer "no YouTube" e sem pedir "minha música":
+        // pesquisa internamente no YouTube e abre o vídeo direto (nunca painel vazio!)
+        if (!webCmd) {
+          const directSongMatch = clean
+            .replace(/^(?:(?:ei|ol[aá]|oi|hey)\s+)?sara[,\s.:;-]+/i, '')
+            .replace(/[.!?]+$/g, '')
+            .trim()
+            .match(/^(?:toca(?:r)?|poe|põe|bota|mete|reproduz(?:ir)?|ouve|ouvir)\s+(?:a\s+musica\s+|a\s+música\s+|o\s+video\s+|o\s+vídeo\s+|o\s+som\s+)?(.+)$/i);
+          if (directSongMatch && directSongMatch[1]) {
+            const songTerm = directSongMatch[1].trim();
+            const songNorm = songTerm
+              .toLowerCase()
+              .normalize('NFD')
+              .replace(/[\u0300-\u036f]/g, '');
+            const isLocalOrControl =
+              /^(?:musica|uma\s+musica|som|aleatorio|modo\s+aleatorio|proxima|anterior|pausa|continua|para)$/.test(songNorm) ||
+              /\b(minha|meu|celular|telemovel|local|aparelho|pasta)\b/.test(songNorm);
+            if (!isLocalOrControl && songTerm.length >= 2) {
+              webCmd = {
+                intent: 'open_search',
+                target: 'youtube',
+                label: 'YouTube',
+                query: songTerm,
+                url: `https://www.youtube.com/results?search_query=${encodeURIComponent(songTerm)}`,
+                confirmSpoken: `Abri o YouTube com resultados de ${songTerm}.`,
+                preferDirectVideo: true,
+              };
+            }
+          }
+        }
+
         if (webCmd) {
           if (source === 'text') setInputText('');
           let finalUrl = webCmd.url;
           let spokenConfirm = webCmd.confirmSpoken;
-          if (webCmd.target === 'youtube' && webCmd.preferDirectVideo && webCmd.query) {
+          let searchDone = false;
+          let chosenVideo: string | undefined;
+
+          if (webCmd.target === 'youtube' && webCmd.query && webCmd.intent === 'open_search') {
             try {
-              const tr = await searchYouTubeTrack(webCmd.query, 'video');
+              const kindPref = /\b(?:video|vídeo|clipe)\b/i.test(clean) ? 'video' : 'music';
+              const tr = await searchYouTubeTrack(webCmd.query, kindPref);
+              searchDone = Boolean(tr?.videoId);
               if (tr?.videoId) {
-                finalUrl = tr.watchUrl || `https://www.youtube.com/watch?v=${tr.videoId}`;
-                spokenConfirm = `Abri o vídeo ${tr.title} no YouTube.`;
+                chosenVideo = `${tr.title} (${tr.videoId})`;
+                finalUrl = `https://www.youtube.com/watch?v=${tr.videoId}`;
+                spokenConfirm = `Abri ${tr.title} no YouTube.`;
               }
             } catch {
-              // mantém URL de resultados codificada
+              searchDone = false;
             }
           }
+
           const openRes = tryOpenExternalUrl(finalUrl);
           recordWebActionLog({
             intent: webCmd.intent,
             query: webCmd.query,
             url: finalUrl,
             blocked: openRes.blocked,
+            searchDone,
+            chosenVideo,
+            panelOpened: false,
             note: openRes.blocked
               ? 'Popup bloqueado pelo navegador — botão Abrir exibido'
+              : chosenVideo
+              ? `Vídeo direto aberto (${chosenVideo})`
               : `Aberto em nova aba (${webCmd.label})`,
           });
           const nowWeb = getMaputoNowParts().timeHHmm;
           const displayMsg = openRes.opened
             ? spokenConfirm
-            : `O navegador bloqueou a abertura automática. Toca em "Abrir" para ir para ${webCmd.label}${webCmd.query ? ` (${webCmd.query})` : ''}.`;
+            : `O navegador bloqueou a abertura automática. Toca em "Abrir" para ir para ${chosenVideo ? `${chosenVideo} no YouTube` : `${webCmd.label}${webCmd.query ? ` (${webCmd.query})` : ''}`}.`;
           setConversation((prev) => [
             ...prev.slice(-26),
             ...(source === 'text'
@@ -4207,7 +4338,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               text: displayMsg,
               timestamp: nowWeb,
               webActionUrl: finalUrl,
-              webActionLabel: `Abrir ${webCmd.label}`,
+              webActionLabel: chosenVideo ? `Abrir vídeo no YouTube` : `Abrir ${webCmd.label}`,
               webActionBlocked: openRes.blocked,
             },
           ]);
@@ -6679,42 +6810,66 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                         </button>
                       )}
                     </div>
-                    <div className="flex gap-1.5">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
                       <button
                         type="button"
                         onClick={() => {
                           void grantLocalPermissionInternal('music');
-                          updatePanelOpen(false);
                         }}
-                        className="flex-1 py-2 px-2.5 rounded-xl bg-emerald-500/25 border border-emerald-400/60 text-emerald-100 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                        className="py-2 px-2 rounded-xl bg-emerald-500/25 border border-emerald-400/60 text-emerald-100 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
                       >
                         <Music2 className="w-3.5 h-3.5" />
-                        <span>Minhas músicas</span>
+                        <span>Músicas</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => {
-                          if (localNeedsReconnect) {
-                            void reconnectLocalPermissionInternal();
-                          } else {
-                            void grantLocalPermissionInternal('all');
-                          }
-                          updatePanelOpen(false);
+                          void grantLocalPermissionInternal('video');
                         }}
-                        className="py-2 px-2.5 rounded-xl bg-emerald-500/15 border border-emerald-400/40 text-emerald-200 text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer"
+                        className="py-2 px-2 rounded-xl bg-cyan-500/20 border border-cyan-400/50 text-cyan-100 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <Film className="w-3.5 h-3.5" />
+                        <span>Vídeos</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void grantLocalPermissionInternal('image');
+                        }}
+                        className="py-2 px-2 rounded-xl bg-purple-500/20 border border-purple-400/50 text-purple-100 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <ImageIcon className="w-3.5 h-3.5" />
+                        <span>Imagens</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void grantLocalPermissionInternal('document');
+                        }}
+                        className="py-2 px-2 rounded-xl bg-amber-500/20 border border-amber-400/45 text-amber-100 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>Documentos</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void grantLocalPermissionInternal('all');
+                        }}
+                        className="py-2 px-2 rounded-xl bg-[#071126] border border-cyan-500/40 text-cyan-100 text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer"
                       >
                         <FolderOpen className="w-3.5 h-3.5" />
-                        <span>Pasta</span>
+                        <span>Todos</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => {
-                          filterLocalLibraryCommandInternal({ filter: 'music' });
+                          filterLocalLibraryCommandInternal({ filter: 'all' });
                           updatePanelOpen(false);
                         }}
-                        className="py-2 px-2.5 rounded-xl bg-[#071126] border border-cyan-500/35 text-cyan-200 text-xs font-semibold cursor-pointer"
+                        className="py-2 px-2 rounded-xl bg-[#040a16] border border-slate-500/40 text-slate-200 text-[11px] font-semibold cursor-pointer"
                       >
-                        Biblioteca
+                        Biblioteca ({localFiles.length})
                       </button>
                     </div>
                   </div>
@@ -8240,14 +8395,53 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               type="file"
               multiple
               {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
-              onChange={(e) => void handleLocalFileInputChange(e)}
+              onChange={(e) => void handleLocalFileInputChange(e, undefined, 'Pasta', 'directory')}
+              className="hidden"
+            />
+            <input
+              ref={localMusicInputRef}
+              type="file"
+              multiple
+              accept="audio/*"
+              onChange={(e) => void handleLocalFileInputChange(e, 'Músicas', 'Músicas', 'audio/*')}
+              className="hidden"
+            />
+            <input
+              ref={localVideoInputRef}
+              type="file"
+              multiple
+              accept="video/*"
+              onChange={(e) => void handleLocalFileInputChange(e, 'Vídeos', 'Vídeos', 'video/*')}
+              className="hidden"
+            />
+            <input
+              ref={localImageInputRef}
+              type="file"
+              multiple
+              accept="image/*"
+              onChange={(e) => void handleLocalFileInputChange(e, 'Imagens', 'Imagens', 'image/*')}
+              className="hidden"
+            />
+            <input
+              ref={localDocInputRef}
+              type="file"
+              multiple
+              accept=".pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt,.csv,.md,application/pdf"
+              onChange={(e) => void handleLocalFileInputChange(e, 'Documentos', 'Documentos', 'documentos')}
+              className="hidden"
+            />
+            <input
+              ref={localAllInputRef}
+              type="file"
+              multiple
+              onChange={(e) => void handleLocalFileInputChange(e, 'Telemóvel', 'Todos os ficheiros', '*/* (todos)')}
               className="hidden"
             />
             <input
               ref={localCatInputRef}
               type="file"
               multiple
-              onChange={(e) => void handleLocalFileInputChange(e, localIsMobile ? 'Telemóvel' : 'Pasta Local')}
+              onChange={(e) => void handleLocalFileInputChange(e, localIsMobile ? 'Telemóvel' : 'Pasta Local', 'Todos os ficheiros', '*/*')}
               className="hidden"
             />
             {!isSecureContextForMic() && (
@@ -8686,12 +8880,43 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                       >
                         <div className="flex justify-between gap-2 text-[9px] text-slate-300">
                           <span className="font-bold">
-                            {w.intent} • {w.blocked ? 'BLOQUEADO' : 'ABERTO'}
+                            {w.intent} • {w.blocked ? 'BLOQUEADO' : 'ABERTO'} • painel:{w.panelOpened ? 'sim' : 'não'}
                           </span>
                           <span className="tabular-nums">{w.timestamp}</span>
                         </div>
-                        <div>Termo: {w.query}</div>
+                        <div>Termo: {w.query} • pesquisa:{w.searchDone ? 'sim' : 'não'}</div>
+                        {w.chosenVideo && <div className="text-emerald-200">Vídeo: {w.chosenVideo}</div>}
                         <div className="break-all text-cyan-200/80">{w.url}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {filePickerLogs.length > 0 && (
+                <div className="p-2.5 rounded-2xl bg-[#071022] border border-purple-400/35 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] font-mono">
+                    <span className="text-purple-300 font-bold tracking-wider uppercase">
+                      Seletores de Ficheiros ({filePickerLogs.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => clearFilePickerLogs()}
+                      className="text-slate-400 hover:text-rose-300 cursor-pointer"
+                    >
+                      Limpar
+                    </button>
+                  </div>
+                  <div className="space-y-1 max-h-36 overflow-y-auto sara-scroll pr-0.5">
+                    {filePickerLogs.map((fp) => (
+                      <div
+                        key={fp.id}
+                        className="px-2 py-1 rounded-lg border bg-purple-500/10 border-purple-400/30 text-purple-100 text-[10px] font-mono leading-snug"
+                      >
+                        <div className="flex justify-between gap-2 text-[9px] text-slate-300">
+                          <span className="font-bold">{fp.buttonUsed} • {fp.requestedType}</span>
+                          <span className="tabular-nums">{fp.timestamp}</span>
+                        </div>
+                        <div>+{fp.selectedCount} selecionado(s) | {fp.typesBreakdown}</div>
                       </div>
                     ))}
                   </div>
