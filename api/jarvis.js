@@ -87,8 +87,11 @@ export default async function handler(req, res) {
     }
     if (req.body?.action === 'tts_speak') {
       const authFail = isAuthCredentialError(err);
+      const quotaFail = !authFail && (Boolean(err?.isQuotaError) || Number(err?.status) === 429);
       const status = authFail
         ? 401
+        : quotaFail
+        ? 429
         : Number(err?.status) >= 400 && Number(err?.status) < 600
         ? Number(err.status)
         : 500;
@@ -99,10 +102,11 @@ export default async function handler(req, res) {
         error: apiError,
         apiError,
         httpStatus: status,
+        quotaExceeded: quotaFail,
         modelTried: err?.modelTried || diagnostics?.modelTried || null,
         attempts: diagnostics?.attempts || [],
-        retryable: !authFail && status >= 500,
-        code: authFail ? 'AUTH_INVALID' : undefined,
+        retryable: !authFail && !quotaFail && status >= 500,
+        code: authFail ? 'AUTH_INVALID' : quotaFail ? 'QUOTA_EXCEEDED' : undefined,
       });
     }
     console.error('Erro /api/jarvis:', err);

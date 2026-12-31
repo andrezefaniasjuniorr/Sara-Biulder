@@ -379,7 +379,11 @@ export const TopBar: React.FC<TopBarProps> = ({
               : 'Calar Sara imediatamente'
           }
         >
-          <VolumeX className="w-3.5 h-3.5" />
+          {isCallMode || isSaraSilenced ? (
+            <VolumeX className="w-3.5 h-3.5" />
+          ) : (
+            <Volume2 className="w-3.5 h-3.5" />
+          )}
           <span className="hidden lg:inline">
             {isCallMode ? 'Chamada' : isSaraSilenced ? 'Silenciada' : 'Calar Sara'}
           </span>

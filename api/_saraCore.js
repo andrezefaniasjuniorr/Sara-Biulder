@@ -2620,8 +2620,24 @@ export async function synthesizeSpeechNode(body, overrideKey) {
         if (isAuthCredentialError(err)) {
           break;
         }
-        // Só repete no mesmo modelo em modo minimal se o erro parecer de schema/parâmetro
+        // Se for 429/quota, PARAR imediatamente sem insistir no segundo modelo nem repetir config
         const lower = String(detail.message || '').toLowerCase();
+        const isQuotaErr =
+          detail.status === 429 ||
+          lower.includes('429') ||
+          lower.includes('resource_exhausted') ||
+          lower.includes('quota') ||
+          lower.includes('rate limit');
+        if (isQuotaErr) {
+          const qErr = new Error(detail.message || 'Quota TTS esgotada (HTTP 429).');
+          qErr.status = 429;
+          qErr.isQuotaError = true;
+          qErr.rawApiError = qErr.message;
+          qErr.modelTried = model;
+          qErr.diagnostics = { modelTried: model, attempts };
+          throw qErr;
+        }
+        // Só repete no mesmo modelo em modo minimal se o erro parecer de schema/parâmetro
         const isSchemaErr =
           !minimalConfig &&
           (detail.status === 400 ||
@@ -2640,9 +2656,21 @@ export async function synthesizeSpeechNode(body, overrideKey) {
   }
 
   const detail = extractApiErrorDetail(lastError);
+  const lowerDetail = String(detail.message || '').toLowerCase();
+  const isQuotaFinal =
+    lastStatus === 429 ||
+    lowerDetail.includes('429') ||
+    lowerDetail.includes('resource_exhausted') ||
+    lowerDetail.includes('quota');
   const enriched = new Error(detail.message || 'Falha ao gerar voz no servidor.');
-  enriched.status = lastStatus === 401 || isAuthCredentialError(lastError) ? 401 : lastStatus || 502;
+  enriched.status =
+    lastStatus === 401 || isAuthCredentialError(lastError)
+      ? 401
+      : isQuotaFinal
+      ? 429
+      : lastStatus || 502;
   enriched.isAuthError = isAuthCredentialError(lastError);
+  enriched.isQuotaError = isQuotaFinal;
   enriched.rawApiError = enriched.message;
   enriched.modelTried = lastModel;
   enriched.diagnostics = { modelTried: lastModel, attempts };

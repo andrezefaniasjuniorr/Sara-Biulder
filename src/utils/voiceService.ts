@@ -2925,10 +2925,15 @@ export interface TtsStatusSnapshot {
   supported: boolean;
   unlocked: boolean;
   unlockState: TtsUnlockState;
-  engine: 'server' | 'native';
+  engine: 'server' | 'cache' | 'native';
   lastServerStatus: string;
   lastServerSizeKb: number | null;
   lastPlayStatus: string;
+  callsLastTurn: number;
+  maxCallsPerTurn: number;
+  cacheHits: number;
+  quotaBlocked: boolean;
+  quotaRetryInSec: number;
   voicesCount: number;
   selectedVoice: string;
   speaking: boolean;
@@ -3054,17 +3059,44 @@ export function setTtsApiKeyProvider(fn: (() => string) | null): void {
   ttsApiKeyProvider = fn;
 }
 
+const MAX_TTS_CALLS_PER_TURN = 1;
+const TTS_SERVER_SINGLE_BLOCK_MAX_CHARS = 360;
+const TTS_QUOTA_COOLDOWN_MS = 10 * 60 * 1000;
+const TTS_CACHE_MAX_ENTRIES = 30;
+
+interface CachedTtsAudioEntry {
+  base64: string;
+  mimeType: string;
+  sizeKb: number;
+  model: string;
+}
+
+const ttsAudioCache = new Map<string, CachedTtsAudioEntry>();
+let ttsCallsThisTurn = 0;
+let ttsCacheHits = 0;
+let ttsQuotaBlockedUntil = 0;
+let ttsQuotaPausedLogged = false;
+
 let mobileAudioUnlocked = false;
 let mobileTtsUnlocked = false;
 let mobileTtsUnlockState: TtsUnlockState = 'locked';
 let ttsUnlockInFlight = false;
 let ttsLastError: string | null = null;
-let ttsLastEngine: 'server' | 'native' = 'server';
+let ttsLastEngine: 'server' | 'cache' | 'native' = 'server';
 let ttsLastServerStatus = '—';
 let ttsLastServerSizeKb: number | null = null;
 let ttsLastPlayStatus = '—';
 const ttsDiagnosticLogs: TtsDiagnosticEntry[] = [];
 const ttsDiagnosticListeners = new Set<() => void>();
+
+export function resetTtsQuotaPause(): void {
+  ttsQuotaBlockedUntil = 0;
+  ttsQuotaPausedLogged = false;
+  if (ttsLastServerStatus.startsWith('QUOTA')) {
+    ttsLastServerStatus = '—';
+  }
+  pushTtsDiagnostic('info', 'Pausa de quota TTS reposta manualmente.');
+}
 
 function formatTtsTimeNow(): string {
   try {
@@ -3166,6 +3198,7 @@ export function isMobileTtsUnlocked(): boolean {
 
 export function getTtsStatusSnapshot(): TtsStatusSnapshot {
   const flags = readRawTtsFlags();
+  const remainingMs = Math.max(0, ttsQuotaBlockedUntil - Date.now());
   return {
     supported: flags.supported,
     unlocked: mobileTtsUnlocked,
@@ -3174,6 +3207,11 @@ export function getTtsStatusSnapshot(): TtsStatusSnapshot {
     lastServerStatus: ttsLastServerStatus,
     lastServerSizeKb: ttsLastServerSizeKb,
     lastPlayStatus: ttsLastPlayStatus,
+    callsLastTurn: ttsCallsThisTurn,
+    maxCallsPerTurn: MAX_TTS_CALLS_PER_TURN,
+    cacheHits: ttsCacheHits,
+    quotaBlocked: remainingMs > 0,
+    quotaRetryInSec: Math.ceil(remainingMs / 1000),
     voicesCount: flags.voicesCount,
     selectedVoice: flags.selectedVoice,
     speaking: flags.speaking,
@@ -3312,6 +3350,12 @@ interface ServerTtsResult {
   model?: string;
   httpStatus?: number;
   error?: string;
+  fromCache?: boolean;
+  quotaExceeded?: boolean;
+}
+
+function buildTtsCacheKey(text: string, voice = 'Kore', lang = 'pt-PT'): string {
+  return `${lang}|${voice}|${String(text || '').trim().toLowerCase().replace(/\s+/g, ' ')}`;
 }
 
 function base64ToAudioBlobUrl(base64: string, mimeType: string): { url: string; sizeKb: number } {
@@ -3327,10 +3371,87 @@ function base64ToAudioBlobUrl(base64: string, mimeType: string): { url: string; 
   return { url, sizeKb: Number((blob.size / 1024).toFixed(1)) };
 }
 
+function isQuotaErrorSignal(status: number, data: any, raw: string): boolean {
+  if (status === 429) return true;
+  if (data?.quotaExceeded === true || data?.code === 'QUOTA_EXCEEDED') return true;
+  const combined = `${data?.apiError || ''} ${data?.error || ''} ${raw || ''}`.toLowerCase();
+  return (
+    combined.includes('resource_exhausted') ||
+    combined.includes('quota') ||
+    combined.includes('rate limit')
+  );
+}
+
 async function requestServerTtsAudio(
   text: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  voice = 'Kore',
+  lang = 'pt-PT'
 ): Promise<ServerTtsResult> {
+  const trimmedText = String(text || '').trim();
+  if (!trimmedText) {
+    return { ok: false, error: 'empty-text' };
+  }
+
+  // 1. Verificar cache em memória primeiro (0 chamadas ao servidor)
+  const cacheKey = buildTtsCacheKey(trimmedText, voice, lang);
+  const cached = ttsAudioCache.get(cacheKey);
+  if (cached) {
+    ttsCacheHits += 1;
+    // Atualiza ordem LRU simples
+    ttsAudioCache.delete(cacheKey);
+    ttsAudioCache.set(cacheKey, cached);
+    const { url } = base64ToAudioBlobUrl(cached.base64, cached.mimeType);
+    ttsLastEngine = 'cache';
+    ttsLastServerStatus = 'CACHE HIT (0 chamadas)';
+    ttsLastServerSizeKb = cached.sizeKb;
+    pushTtsDiagnostic(
+      'info',
+      `TTS cache HIT (0 chamadas) | ${cached.model} | ${cached.sizeKb} KB | totalHits=${ttsCacheHits}`
+    );
+    return {
+      ok: true,
+      blobUrl: url,
+      sizeKb: cached.sizeKb,
+      mimeType: cached.mimeType,
+      model: cached.model,
+      httpStatus: 200,
+      fromCache: true,
+    };
+  }
+
+  // 2. Circuito de proteção de quota (429): não insistir enquanto estiver em cooldown
+  const remainingMs = ttsQuotaBlockedUntil - Date.now();
+  if (remainingMs > 0) {
+    const remainingSec = Math.ceil(remainingMs / 1000);
+    ttsLastServerStatus = `QUOTA 429 (pausado ${remainingSec}s)`;
+    if (!ttsQuotaPausedLogged) {
+      ttsQuotaPausedLogged = true;
+      pushTtsDiagnostic(
+        'warn',
+        `TTS servidor pausado por quota 429 (${remainingSec}s restantes). A usar fallback nativo sem retries.`
+      );
+    } else {
+      notifyTtsDiagnosticListeners();
+    }
+    return {
+      ok: false,
+      httpStatus: 429,
+      error: 'quota-paused',
+      quotaExceeded: true,
+    };
+  }
+
+  // 3. Limite estrito de chamadas TTS por resposta
+  if (ttsCallsThisTurn >= MAX_TTS_CALLS_PER_TURN) {
+    pushTtsDiagnostic(
+      'warn',
+      `Limite de chamadas TTS atingido (${ttsCallsThisTurn}/${MAX_TTS_CALLS_PER_TURN}). A evitar chamada extra.`
+    );
+    return { ok: false, error: 'call-cap-reached' };
+  }
+
+  ttsCallsThisTurn += 1;
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   const customKey = ttsApiKeyProvider?.();
   if (customKey) {
@@ -3342,9 +3463,9 @@ async function requestServerTtsAudio(
       headers,
       body: JSON.stringify({
         action: 'tts_speak',
-        text,
-        voice: 'Kore',
-        lang: 'pt-PT',
+        text: trimmedText,
+        voice,
+        lang,
       }),
       signal,
     });
@@ -3359,29 +3480,61 @@ async function requestServerTtsAudio(
       const errMsg = String(
         data?.apiError || data?.error || raw.replace(/\s+/g, ' ').trim().slice(0, 220) || `HTTP ${resp.status}`
       );
-      ttsLastServerStatus = `ERRO ${resp.status}`;
       ttsLastServerSizeKb = null;
-      pushTtsDiagnostic('error', `TTS servidor ERRO | HTTP ${resp.status} | ${errMsg}`);
+      if (isQuotaErrorSignal(resp.status, data, raw)) {
+        ttsQuotaBlockedUntil = Date.now() + TTS_QUOTA_COOLDOWN_MS;
+        ttsQuotaPausedLogged = false;
+        ttsLastServerStatus = 'QUOTA 429 (pausado 10m)';
+        pushTtsDiagnostic(
+          'error',
+          `QUOTA 429 — servidor TTS pausado 10m para proteger quota (sem retries). Chamada ${ttsCallsThisTurn}/${MAX_TTS_CALLS_PER_TURN} | ${errMsg}`
+        );
+        return {
+          ok: false,
+          httpStatus: 429,
+          error: errMsg,
+          model: data?.modelTried,
+          quotaExceeded: true,
+        };
+      }
+      ttsLastServerStatus = `ERRO ${resp.status}`;
+      pushTtsDiagnostic(
+        'error',
+        `TTS servidor ERRO | HTTP ${resp.status} | chamada ${ttsCallsThisTurn}/${MAX_TTS_CALLS_PER_TURN} | ${errMsg}`
+      );
       return { ok: false, httpStatus: resp.status, error: errMsg, model: data?.modelTried };
     }
-    const { url, sizeKb } = base64ToAudioBlobUrl(
-      String(data.audioBase64),
-      String(data.mimeType || 'audio/wav')
-    );
+
+    const base64Str = String(data.audioBase64);
+    const mimeType = String(data.mimeType || 'audio/wav');
+    const { url, sizeKb } = base64ToAudioBlobUrl(base64Str, mimeType);
     const modelName = String(data.model || 'gemini-tts');
     const finalSizeKb = Number(data.sizeKb || sizeKb || 0);
+
+    // Guarda em cache em memória para reutilização (incluindo "Testar voz")
+    if (ttsAudioCache.size >= TTS_CACHE_MAX_ENTRIES) {
+      const oldestKey = ttsAudioCache.keys().next().value;
+      if (oldestKey) ttsAudioCache.delete(oldestKey);
+    }
+    ttsAudioCache.set(cacheKey, {
+      base64: base64Str,
+      mimeType,
+      sizeKb: finalSizeKb,
+      model: modelName,
+    });
+
     ttsLastEngine = 'server';
     ttsLastServerStatus = `OK (${modelName})`;
     ttsLastServerSizeKb = finalSizeKb;
     pushTtsDiagnostic(
       'info',
-      `TTS servidor OK | ${modelName} | ${finalSizeKb} KB | ${data.mimeType || 'audio/wav'}`
+      `TTS servidor OK | ${modelName} | ${finalSizeKb} KB | chamada ${ttsCallsThisTurn}/${MAX_TTS_CALLS_PER_TURN}`
     );
     return {
       ok: true,
       blobUrl: url,
       sizeKb: finalSizeKb,
-      mimeType: String(data.mimeType || 'audio/wav'),
+      mimeType,
       model: modelName,
       httpStatus: resp.status,
     };
@@ -3636,6 +3789,41 @@ function speakRealSentenceNativeFallback(
   });
 }
 
+function splitFirstNaturalSpeechBlock(
+  fullText: string,
+  maxChars = TTS_SERVER_SINGLE_BLOCK_MAX_CHARS
+): { primaryBlock: string; tailText: string } {
+  const clean = String(fullText || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return { primaryBlock: '', tailText: '' };
+  if (clean.length <= maxChars) return { primaryBlock: clean, tailText: '' };
+
+  const slice = clean.slice(0, maxChars);
+  const sentenceMatch = Math.max(
+    slice.lastIndexOf('. '),
+    slice.lastIndexOf('! '),
+    slice.lastIndexOf('? ')
+  );
+  if (sentenceMatch >= Math.floor(maxChars * 0.4)) {
+    return {
+      primaryBlock: clean.slice(0, sentenceMatch + 1).trim(),
+      tailText: clean.slice(sentenceMatch + 1).trim(),
+    };
+  }
+  const commaMatch = Math.max(slice.lastIndexOf('; '), slice.lastIndexOf(', '));
+  if (commaMatch >= Math.floor(maxChars * 0.5)) {
+    return {
+      primaryBlock: clean.slice(0, commaMatch + 1).trim(),
+      tailText: clean.slice(commaMatch + 1).trim(),
+    };
+  }
+  const spaceMatch = slice.lastIndexOf(' ');
+  const cut = spaceMatch > 40 ? spaceMatch : maxChars;
+  return {
+    primaryBlock: clean.slice(0, cut).trim(),
+    tailText: clean.slice(cut).trim(),
+  };
+}
+
 function createServerAudioStreamingSession(
   opts: StreamingSpeechOptions
 ): StreamingSpeechSession {
@@ -3648,6 +3836,10 @@ function createServerAudioStreamingSession(
   const mySeq = ++currentSpeechSeq;
   queuedSpeeches.length = 0;
 
+  // Reinicia contador de chamadas TTS para esta resposta (máximo 1/1 no servidor)
+  ttsCallsThisTurn = 0;
+  notifyTtsDiagnosticListeners();
+
   let aborted = false;
   let streamEnded = false;
   let finalized = false;
@@ -3655,10 +3847,12 @@ function createServerAudioStreamingSession(
   let synthStarted = false;
   let lastSentenceNorm = '';
   let pumpRunning = false;
+  const bufferedTextParts: string[] = [];
 
   interface ServerQueueItem {
     text: string;
-    fetchPromise: Promise<ServerTtsResult>;
+    mode: 'server' | 'native';
+    fetchPromise?: Promise<ServerTtsResult>;
   }
 
   const queue: ServerQueueItem[] = [];
@@ -3676,6 +3870,7 @@ function createServerAudioStreamingSession(
     });
     abortControllers.clear();
     queue.length = 0;
+    bufferedTextParts.length = 0;
     stopSharedTtsAudioElement();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
@@ -3694,7 +3889,10 @@ function createServerAudioStreamingSession(
   activeStreamingAbortFn = abortThisSession;
 
   activeStreamingPauseFn = () => {
-    const remaining = queue.map((q) => q.text).filter(Boolean);
+    const remaining =
+      queue.length > 0
+        ? queue.map((q) => q.text).filter(Boolean)
+        : bufferedTextParts.slice();
     abortThisSession();
     return remaining;
   };
@@ -3723,6 +3921,7 @@ function createServerAudioStreamingSession(
     });
     abortControllers.clear();
     queue.length = 0;
+    bufferedTextParts.length = 0;
     if (activeStreamingAbortFn === abortThisSession) {
       activeStreamingAbortFn = null;
     }
@@ -3769,6 +3968,14 @@ function createServerAudioStreamingSession(
         recordSpokenEcho(item.text);
         speakingStateListener?.(true);
 
+        if (item.mode === 'native' || !item.fetchPromise) {
+          const fbRes = await speakRealSentenceNativeFallback(item.text, isStillActive);
+          if (!fbRes.played && isStillActive()) {
+            pushTtsDiagnostic('error', `Voz nativa (cauda) falhou: ${fbRes.reason}`);
+          }
+          continue;
+        }
+
         const ttsRes = await item.fetchPromise;
         if (!isStillActive()) {
           if (ttsRes.blobUrl) {
@@ -3807,17 +4014,28 @@ function createServerAudioStreamingSession(
     }
   };
 
-  const enqueueChunk = (rawChunk: string) => {
-    if (!isStillActive() || !rawChunk) return;
-    const shortChunks = splitTextForFluentSpeech(rawChunk, 180);
-    for (const sub of shortChunks) {
-      const controller = new AbortController();
-      abortControllers.add(controller);
-      // Dispara geração TTS no servidor EM PARALELO para frase 2 já estar pronta quando frase 1 acabar
-      const fetchPromise = requestServerTtsAudio(sub, controller.signal).finally(() => {
-        abortControllers.delete(controller);
-      });
-      queue.push({ text: sub, fetchPromise });
+  const dispatchSingleBlock = (fullText: string) => {
+    if (!isStillActive() || !fullText.trim()) return;
+    const { primaryBlock, tailText } = splitFirstNaturalSpeechBlock(
+      fullText,
+      TTS_SERVER_SINGLE_BLOCK_MAX_CHARS
+    );
+    if (!primaryBlock) return;
+
+    const controller = new AbortController();
+    abortControllers.add(controller);
+    pushTtsDiagnostic(
+      'info',
+      `Chamada TTS única da resposta (máx ${MAX_TTS_CALLS_PER_TURN}/${MAX_TTS_CALLS_PER_TURN}, ${primaryBlock.length} chars${tailText ? ` + ${tailText.length} chars nativo` : ''})`
+    );
+    const fetchPromise = requestServerTtsAudio(primaryBlock, controller.signal).finally(() => {
+      abortControllers.delete(controller);
+    });
+    queue.push({ text: primaryBlock, mode: 'server', fetchPromise });
+
+    // Cauda acima de 360 chars vai pelo fallback nativo sem queimar uma 2.ª chamada ao servidor
+    if (tailText) {
+      queue.push({ text: tailText, mode: 'native' });
     }
     void runPump();
   };
@@ -3833,7 +4051,7 @@ function createServerAudioStreamingSession(
       if (norm && norm === lastSentenceNorm) return;
       lastSentenceNorm = norm;
       realSentenceCount += 1;
-      enqueueChunk(clean);
+      bufferedTextParts.push(clean);
     },
     finish: (fallbackRemainingText?: string) => {
       if (!isStillActive()) return;
@@ -3845,12 +4063,16 @@ function createServerAudioStreamingSession(
           });
           if (clean) {
             realSentenceCount += 1;
-            enqueueChunk(clean);
+            bufferedTextParts.push(clean);
           }
         }
       }
       streamEnded = true;
-      if (!pumpRunning && queue.length === 0) {
+      const fullText = bufferedTextParts.join(' ').replace(/\s+/g, ' ').trim();
+      bufferedTextParts.length = 0;
+      if (fullText) {
+        dispatchSingleBlock(fullText);
+      } else if (!pumpRunning && queue.length === 0) {
         finalizeSession();
       }
     },
@@ -3891,9 +4113,12 @@ export function testSaraVoice(phrase = 'Olá, eu sou a Sara'): void {
     }
   };
 
+  // Reinicia contador para refletir corretamente o teste atual (0/1 em cache HIT ou 1/1 no servidor)
+  ttsCallsThisTurn = 0;
+
   pushTtsDiagnostic(
     'info',
-    `Teste de voz iniciado (servidor → <audio>): "${cleanText}"${saraSilenciada ? ' (aviso: Sara silenciada)' : ''}`
+    `Teste de voz iniciado (cache → servidor → <audio>): "${cleanText}"${saraSilenciada ? ' (aviso: Sara silenciada)' : ''}`
   );
 
   void (async () => {
@@ -5790,8 +6015,8 @@ export function speakAsSara(
       return;
     }
 
-    // No celular: usa voz gerada no servidor (WAV via <audio> reutilizável) como motor principal,
-    // com fallback automático para speechSynthesis nativo (frase real curta) se o servidor/play falhar.
+    // No celular: usa 1 única chamada TTS ao servidor (bloco natural até 360 chars + cache em memória)
+    // com fallback automático para speechSynthesis nativo (frase real curta) se falhar ou houver 429.
     if (isMobileSpeechClient()) {
       pauseRecognitionForTtsFn?.();
       clearActiveVoiceBufferFn?.();
@@ -5804,9 +6029,7 @@ export function speakAsSara(
         isQuestionReply: opts.isQuestionReply,
         onFinished: opts.onFinished,
       });
-      for (const ch of speechChunks) {
-        serverSession.pushSentence(ch);
-      }
+      serverSession.pushSentence(spoken);
       serverSession.finish();
       return;
     }

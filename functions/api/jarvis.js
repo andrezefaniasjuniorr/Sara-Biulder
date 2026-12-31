@@ -72,9 +72,12 @@ export async function onRequestPost(context) {
       );
     }
     if (body?.action === 'tts_speak') {
+      const quotaFail = !err?.isAuthError && (Boolean(err?.isQuotaError) || Number(err?.status) === 429);
       const status =
         err?.isAuthError || err?.status === 401
           ? 401
+          : quotaFail
+          ? 429
           : Number(err?.status) >= 400 && Number(err?.status) < 600
           ? Number(err.status)
           : 500;
@@ -86,10 +89,11 @@ export async function onRequestPost(context) {
           error: apiError,
           apiError,
           httpStatus: status,
+          quotaExceeded: quotaFail,
           modelTried: err?.modelTried || diagnostics?.modelTried || null,
           attempts: diagnostics?.attempts || [],
-          retryable: !err?.isAuthError && status >= 500,
-          code: err?.isAuthError || status === 401 ? 'AUTH_INVALID' : undefined,
+          retryable: !err?.isAuthError && !quotaFail && status >= 500,
+          code: err?.isAuthError || status === 401 ? 'AUTH_INVALID' : quotaFail ? 'QUOTA_EXCEEDED' : undefined,
         },
         status
       );

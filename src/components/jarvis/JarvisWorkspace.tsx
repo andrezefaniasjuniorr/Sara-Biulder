@@ -146,6 +146,7 @@ import {
   pauseSaraSpeech,
   pauseVoiceReading,
   reconstructDistortedVoiceInput,
+  resetTtsQuotaPause,
   resumePausedSaraSpeech,
   resumeVoiceReading,
   speakAsSara,
@@ -3109,8 +3110,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       },
     ]);
     setMemory((prev) => ({ ...prev, lastRoutineGreetingDate: todayStr }));
-    speakAsSara(greeting, voiceEnabled, { level: 'medium', forceSpeak: true });
-  }, [tasks, agenda, voiceEnabled, session.userId, session.isGuest]);
+  }, [tasks, agenda, session.userId, session.isGuest]);
 
   // Executa ações estruturadas retornadas pela SARA JARVIS
   const applyJarvisActions = useCallback(
@@ -7673,9 +7673,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     TTS servidor:{' '}
                     <span
                       className={
-                        ttsStatus.lastServerStatus.startsWith('OK')
+                        ttsStatus.lastServerStatus.startsWith('OK') ||
+                        ttsStatus.lastServerStatus.startsWith('CACHE HIT')
                           ? 'text-emerald-300 font-bold'
-                          : ttsStatus.lastServerStatus.startsWith('ERRO')
+                          : ttsStatus.lastServerStatus.startsWith('ERRO') ||
+                            ttsStatus.lastServerStatus.startsWith('QUOTA')
                           ? 'text-rose-300 font-bold'
                           : 'text-slate-200'
                       }
@@ -7685,6 +7687,38 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     {ttsStatus.lastServerSizeKb !== null && (
                       <span className="text-cyan-200 tabular-nums"> • {ttsStatus.lastServerSizeKb} KB</span>
                     )}
+                  </div>
+                  <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-300 tabular-nums flex items-center justify-between gap-2">
+                    <span>
+                      Chamadas TTS:{' '}
+                      <span className="text-cyan-200 font-bold">
+                        {ttsStatus.callsLastTurn}/{ttsStatus.maxCallsPerTurn}
+                      </span>{' '}
+                      • Cache:{' '}
+                      <span className="text-emerald-300 font-bold">{ttsStatus.cacheHits} hits</span>
+                    </span>
+                    <span
+                      className={
+                        ttsStatus.quotaBlocked
+                          ? 'text-rose-300 font-bold flex items-center gap-1'
+                          : 'text-emerald-300 font-bold'
+                      }
+                    >
+                      {ttsStatus.quotaBlocked ? `Pausada 429 (${ttsStatus.quotaRetryInSec}s)` : 'Quota: OK'}
+                      {ttsStatus.quotaBlocked && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            resetTtsQuotaPause();
+                            setTtsStatus(getTtsStatusSnapshot());
+                            setTtsLogs(getTtsDiagnosticLogs());
+                          }}
+                          className="ml-1 px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/50 text-rose-100 hover:bg-rose-500/30 cursor-pointer"
+                        >
+                          Repor
+                        </button>
+                      )}
+                    </span>
                   </div>
                   <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-300 break-words">
                     play():{' '}
@@ -7701,7 +7735,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     </span>{' '}
                     • Motor:{' '}
                     <span className="text-cyan-200 font-bold">
-                      {ttsStatus.engine === 'server' ? 'Servidor' : 'Nativo'}
+                      {ttsStatus.engine === 'cache'
+                        ? 'Cache'
+                        : ttsStatus.engine === 'server'
+                        ? 'Servidor'
+                        : 'Nativo'}
                     </span>
                   </div>
                   <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-400 tabular-nums">

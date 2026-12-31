@@ -1780,6 +1780,21 @@ export async function synthesizeSpeechEdge(apiKeys, body) {
         attempts.push({ model, minimalConfig, ok: false, status: lastStatus, error: lastErrorText });
         if (isAuthFailure) break;
         const lower = lastErrorText.toLowerCase();
+        const isQuotaErr =
+          lastStatus === 429 ||
+          lower.includes('429') ||
+          lower.includes('resource_exhausted') ||
+          lower.includes('quota') ||
+          lower.includes('rate limit');
+        if (isQuotaErr) {
+          const qErr = new Error(lastErrorText || 'Quota TTS esgotada (HTTP 429).');
+          qErr.status = 429;
+          qErr.isQuotaError = true;
+          qErr.rawApiError = qErr.message;
+          qErr.modelTried = model;
+          qErr.diagnostics = { modelTried: model, attempts };
+          throw qErr;
+        }
         const isSchemaErr =
           !minimalConfig &&
           (lastStatus === 400 ||
@@ -1797,6 +1812,7 @@ export async function synthesizeSpeechEdge(apiKeys, body) {
   const err = new Error(lastErrorText || 'Falha ao gerar voz no servidor.');
   err.status = isAuthFailure ? 401 : lastStatus || 502;
   err.isAuthError = isAuthFailure;
+  err.isQuotaError = lastStatus === 429;
   err.rawApiError = err.message;
   err.modelTried = lastModel;
   err.diagnostics = { modelTried: lastModel, attempts };
