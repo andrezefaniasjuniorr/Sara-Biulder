@@ -189,6 +189,22 @@ import {
   type WebActionLogEntry,
 } from '../../utils/webActionIntent';
 import { SaraAuditPanel } from './SaraAuditPanel';
+import { ListeningSilenceRing } from './ListeningSilenceRing';
+import {
+  clearListeningLogs,
+  getListeningLogs,
+  getListeningSettings,
+  getSilenceCountdownState,
+  LISTENING_PRESETS,
+  saveListeningPreset,
+  subscribeListeningLogs,
+  subscribeSilenceCountdown,
+  triggerListeningCancel,
+  triggerListeningFlushNow,
+  type ListeningLogEntry,
+  type ListeningPreset,
+  type ListeningSilenceState,
+} from '../../utils/listeningSettings';
 import {
   extractWakeWordAndRemainder,
   isNaturalStopPhrase,
@@ -1000,6 +1016,15 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   const [webActionLogs, setWebActionLogs] = useState<WebActionLogEntry[]>(() =>
     getWebActionLogs()
   );
+  const [listeningPreset, setListeningPreset] = useState<ListeningPreset>(
+    () => getListeningSettings().preset
+  );
+  const [listeningLogs, setListeningLogs] = useState<ListeningLogEntry[]>(() =>
+    getListeningLogs()
+  );
+  const [silenceState, setSilenceState] = useState<ListeningSilenceState>(() =>
+    getSilenceCountdownState()
+  );
   const activeImageAbortRef = useRef<AbortController | null>(null);
   const activeImageTargetIdRef = useRef<string | null>(null);
   useEffect(() => {
@@ -1009,9 +1034,13 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
     const unsubWeb = subscribeWebActionLogs(() =>
       setWebActionLogs(getWebActionLogs())
     );
+    const unsubListen = subscribeListeningLogs(setListeningLogs);
+    const unsubSilence = subscribeSilenceCountdown(setSilenceState);
     return () => {
       unsubImg();
       unsubWeb();
+      unsubListen();
+      unsubSilence();
     };
   }, []);
   const [musicElapsedSec, setMusicElapsedSec] = useState(0);
@@ -4056,7 +4085,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           speakAsSara('A continuar a música.', voiceEnabled, { level: 'short', forceSpeak: true });
           return;
         }
-        if (/^(?:para(?:r)?\s+a\s+musica|desliga(?:r)?\s+a\s+musica|fecha(?:r)?\s+a\s+musica)$/i.test(musicNorm) && stageContent?.kind === 'music') {
+        if (/^(?:para(?:r)?(?:\s+a\s+musica)?|desliga(?:r)?\s+a\s+musica|fecha(?:r)?\s+a\s+musica)$/i.test(musicNorm) && stageContent?.kind === 'music') {
           setMediaPaused(true);
           setStageContent(null);
           if (source === 'text') setInputText('');
@@ -4075,7 +4104,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           speakAsSara('Faixa anterior.', voiceEnabled, { level: 'short', forceSpeak: true });
           return;
         }
-        if (/^(?:toca(?:r)?\s+aleatorio|musica\s+aleatoria|baralha(?:r)?\s+musicas?)$/i.test(musicNorm)) {
+        if (/^(?:toca(?:r)?\s+aleatorio|aleatorio|modo\s+aleatorio|musica\s+aleatoria|baralha(?:r)?(?:\s+musicas?)?)$/i.test(musicNorm)) {
           if (source === 'text') setInputText('');
           if (audioPool.length === 0) {
             const msg = 'Ainda não tens músicas selecionadas no aparelho. Toca em Minhas músicas para escolheres as tuas faixas.';
@@ -6096,6 +6125,42 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                           />
                           <span>Baixar música quando a Sara fala (ducking)</span>
                         </label>
+                        <div className="pt-1.5 border-t border-cyan-500/15 space-y-1">
+                          <div className="flex items-center justify-between text-[10px] font-mono text-slate-300">
+                            <span>Tempo de silêncio (Escuta)</span>
+                            <span className="text-cyan-200 tabular-nums">
+                              {LISTENING_PRESETS[listeningPreset].shortDesc}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-3 gap-1">
+                            {(['fast', 'normal', 'patient'] as ListeningPreset[]).map((pid) => {
+                              const meta = LISTENING_PRESETS[pid];
+                              const active = listeningPreset === pid;
+                              return (
+                                <button
+                                  key={pid}
+                                  type="button"
+                                  onClick={() => {
+                                    saveListeningPreset(pid);
+                                    setListeningPreset(pid);
+                                    onNotify(`Escuta: ${meta.label} (${meta.shortDesc})`);
+                                  }}
+                                  className={`py-1 px-1.5 rounded-lg border text-[10px] font-mono font-bold transition cursor-pointer ${
+                                    active
+                                      ? 'bg-cyan-500/25 border-cyan-300 text-cyan-100'
+                                      : 'bg-[#040a16] border-cyan-500/20 text-slate-400 hover:text-cyan-100'
+                                  }`}
+                                >
+                                  {meta.label} {meta.shortDesc}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <p className="text-[9.5px] text-slate-400 leading-snug">
+                            Normal adapta automaticamente: ~0.9s em frases fechadas e até ~2.2s se
+                            a frase ficar por terminar.
+                          </p>
+                        </div>
                         <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
                           <span className="truncate">
                             PT sistema: {listDetectedPortugueseVoices().length > 0
@@ -8190,10 +8255,17 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                 <span>Microfone requer HTTPS no celular. Abre com https:// (podes continuar por texto).</span>
               </div>
             )}
-            {isListening && interimVoiceText && (
-              <div className="mb-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-[10px] text-emerald-200 truncate">
-                A ouvir: {interimVoiceText}
-              </div>
+            {(isListening || conversationPhase === 'listening') && (
+              <ListeningSilenceRing
+                silenceState={silenceState}
+                interimText={interimVoiceText}
+                onSendNow={() => {
+                  triggerListeningFlushNow();
+                }}
+                onCancel={() => {
+                  triggerListeningCancel();
+                }}
+              />
             )}
             <form
               onSubmit={(e) => {
@@ -8506,6 +8578,51 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                 lastTtsFirstMs={ttsStatus.firstAudioMs}
                 lastImageStatus={imageDiagLogs[0]?.status}
               />
+              {listeningLogs.length > 0 && (
+                <div className="p-2.5 rounded-2xl bg-[#071022] border border-emerald-400/35 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] font-mono">
+                    <span className="text-emerald-300 font-bold tracking-wider uppercase">
+                      Escuta & VAD ({listeningLogs.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => clearListeningLogs()}
+                      className="text-slate-400 hover:text-rose-300 cursor-pointer"
+                    >
+                      Limpar
+                    </button>
+                  </div>
+                  <div className="space-y-1 max-h-40 overflow-y-auto sara-scroll pr-0.5">
+                    {listeningLogs.map((l) => (
+                      <div
+                        key={l.id}
+                        className={`px-2 py-1 rounded-lg border text-[10px] font-mono leading-snug break-words ${
+                          l.kind === 'flush'
+                            ? 'bg-emerald-500/10 border-emerald-400/30 text-emerald-100'
+                            : l.kind === 'error'
+                            ? 'bg-rose-500/10 border-rose-400/40 text-rose-100'
+                            : l.kind === 'restart' || l.kind === 'segment'
+                            ? 'bg-cyan-500/10 border-cyan-400/30 text-cyan-100'
+                            : l.kind === 'cancel' || l.kind === 'noise_ignored'
+                            ? 'bg-amber-500/10 border-amber-400/30 text-amber-100'
+                            : 'bg-slate-800/50 border-slate-600/30 text-slate-200'
+                        }`}
+                      >
+                        <div className="flex justify-between gap-2 text-[9px] text-slate-300">
+                          <span className="font-bold uppercase">
+                            {l.kind}
+                            {l.reason ? ` • ${l.reason}` : ''}
+                            {l.silenceMs ? ` • ${(l.silenceMs / 1000).toFixed(1)}s` : ''}
+                          </span>
+                          <span className="tabular-nums">{l.timestamp}</span>
+                        </div>
+                        {l.detail && <div className="text-slate-200/90">{l.detail}</div>}
+                        {l.text && <div className="text-emerald-200">"{l.text}"</div>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
               {imageDiagLogs.length > 0 && (
                 <div className="p-2.5 rounded-2xl bg-[#071022] border border-purple-400/35 space-y-1.5">
                   <div className="flex items-center justify-between text-[10px] font-mono">

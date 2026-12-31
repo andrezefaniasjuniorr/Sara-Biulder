@@ -1,4 +1,11 @@
 import { isSecureContextForMic } from './voiceService';
+import {
+  clearSilenceCountdown,
+  emitSilenceCountdown,
+  getPresetSilenceMs,
+  recordListeningLog,
+  registerListeningControls,
+} from './listeningSettings';
 
 export type ConversationLoopPhase = 'off' | 'listening' | 'transcribing' | 'thinking' | 'speaking';
 
@@ -33,7 +40,7 @@ export interface DirectAudioUtterancePayload {
 
 export interface MobileConversationOptions {
   userIdentity?: { isOwner?: boolean; callName?: string };
-  silenceMs?: number; // padrão 620ms (mínimo fiável sem cortar frases a meio)
+  silenceMs?: number; // opcional; se omitido lê a definição guardada (Rápido 0.9s / Normal 1.4s / Paciente 2.2s)
   lang?: string;
   onPhaseChange?: (phase: ConversationLoopPhase) => void;
   onSpeechStart?: () => void;
@@ -53,6 +60,8 @@ export interface MobileConversationController {
   isActive: () => boolean;
   setExternalState: (state: { speaking?: boolean; thinking?: boolean }) => void;
   forceResumeListening: () => void;
+  flushNow: () => void;
+  cancelUtterance: () => void;
 }
 
 export function extractWakeWordAndRemainder(text: string): {
@@ -93,11 +102,12 @@ export function isNaturalStopPhrase(text: string): boolean {
   );
 }
 
-const DEFAULT_SILENCE_MS = 620; // mínimo fiável sem cortar pausas naturais no meio da frase
-const MIN_SPEECH_HOLD_MS = 160; // ignora toques/cliques curtos
-const MIN_SPEECH_DURATION_MS = 420; // nunca envia áudios demasiado curtos
-const MAX_UTTERANCE_MS = 26000; // segurança contra ruído contínuo
-const IDLE_ROLLOVER_MS = 10000; // reinicia recorder se silêncio longo (nunca envia vazio)
+const DEFAULT_SILENCE_MS = 1400; // Normal: 1.4s (nunca corta pausa curta a meio da frase)
+const MIN_SPEECH_HOLD_MS = 140; // ignora cliques curtos sem perder início suave da voz
+const MIN_SPEECH_DURATION_MS = 400; // nunca envia áudios demasiado curtos
+const MAX_UTTERANCE_MS = 28000; // divide em segmentos e costura fala longa acima de 28-30s
+const PAUSE_LOG_THRESHOLD_MS = 480; // regista pausa natural a meio da frase
+const IDLE_ROLLOVER_MS = 12000; // reinicia recorder se silêncio longo (nunca envia vazio)
 const POST_SPEECH_COOLDOWN_MS = 340; // evita eco do altifalante ao voltar a ouvir
 const BARGE_IN_GRACE_MS = 750; // evita cortar a própria voz no início da fala no telemóvel
 const BARGE_IN_HOLD_MS = 480; // exige fala humana sustentada para interromper a Sara
@@ -320,7 +330,10 @@ function trimSilenceSamples(samples: Float32Array, sampleRate: number): Float32A
 export function createMobileConversationController(
   options: MobileConversationOptions
 ): MobileConversationController {
-  const silenceMs = Math.min(900, Math.max(550, options.silenceMs ?? DEFAULT_SILENCE_MS));
+  const resolveSilenceMs = () => {
+    const raw = options.silenceMs ?? getPresetSilenceMs();
+    return Math.min(3500, Math.max(850, raw || DEFAULT_SILENCE_MS));
+  };
   const lang = options.lang || 'pt-PT';
 
   let active = false;
@@ -333,6 +346,8 @@ export function createMobileConversationController(
   let recorder: MediaRecorder | null = null;
   let chosenMimeType = '';
   let discardNextStop = false;
+  let nextStopReason = 'silencio_normal';
+  let nextStopIsSegmentRollover = false;
   let recorderStartedAt = 0;
 
   let vadInterval: ReturnType<typeof setInterval> | null = null;
@@ -344,19 +359,33 @@ export function createMobileConversationController(
   let extThinking = false;
   let isTranscribing = false;
 
+  // Costura de fala longa (>28s): segmentos anteriores já em transcrição
+  let stitchedTranscriptParts: string[] = [];
+  let pendingSegmentPromises: Array<Promise<string>> = [];
+  let segmentCounter = 0;
+
   // Estado de calibração VAD & fala
   let calibrationSamples: number[] = [];
-  let noiseFloor = 0.015;
+  let noiseFloor = 0.012;
   let speechCandidateSince = 0;
   let speechDetected = false;
   let speechStartedAt = 0;
   let lastVoiceAt = 0;
+  let inPauseState = false;
+  let lastCountdownEmitAt = 0;
 
   // Estado de barge-in enquanto a Sara fala
   let speakingStartedAt = 0;
   let speakerBaselineSamples: number[] = [];
   let speakerBaselineRms = 0.05;
   let bargeInCandidateSince = 0;
+
+  const resetLongUtteranceState = () => {
+    stitchedTranscriptParts = [];
+    pendingSegmentPromises = [];
+    segmentCounter = 0;
+    inPauseState = false;
+  };
 
   const emitPhase = (next: ConversationLoopPhase) => {
     if (phase === next) return;
@@ -377,11 +406,19 @@ export function createMobileConversationController(
     }
   };
 
-  const stopCurrentRecorder = (discard: boolean) => {
+  const stopCurrentRecorder = (
+    discard: boolean,
+    opts?: { reason?: string; isSegmentRollover?: boolean }
+  ) => {
     const rec = recorder;
     recorder = null;
     if (!rec) return;
     discardNextStop = discard;
+    nextStopReason = opts?.reason || (discard ? 'descartado' : 'silencio_normal');
+    nextStopIsSegmentRollover = Boolean(opts?.isSegmentRollover);
+    if (!opts?.isSegmentRollover) {
+      clearSilenceCountdown();
+    }
     try {
       if (rec.state !== 'inactive') {
         rec.stop();
@@ -401,18 +438,87 @@ export function createMobileConversationController(
     }, delayMs);
   };
 
+  // Transcreve um segmento intermédio de fala longa (>28s) sem interromper a gravação
+  const transcribeBackgroundSegment = async (
+    rawBlob: Blob,
+    recordedMimeType: string,
+    rawDurationMs: number,
+    segIdx: number
+  ): Promise<string> => {
+    try {
+      const prepared = await convertBlobToWavMono16k(rawBlob, rawDurationMs, recordedMimeType);
+      if (!active || prepared.blob.size < 800) return '';
+      const audioBase64 = await blobToCleanBase64(prepared.blob);
+      const resp = await fetch('/api/jarvis', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'transcribe_audio',
+          audioBase64,
+          mimeType: prepared.mimeType,
+          recordedMimeType,
+          durationMs: prepared.durationMs,
+          lang,
+          userIdentity: options.userIdentity,
+        }),
+      });
+      if (!resp.ok) return '';
+      const data = await resp.json().catch(() => ({}));
+      const txt = String(data?.transcript || '').trim();
+      if (txt) {
+        recordListeningLog({
+          kind: 'segment',
+          detail: `Segmento #${segIdx} transcrito (${(prepared.durationMs / 1000).toFixed(1)}s)`,
+          text: txt.slice(0, 120),
+        });
+      }
+      return txt;
+    } catch {
+      return '';
+    }
+  };
+
+  const waitStitchedTranscriptPrefix = async (): Promise<string> => {
+    if (pendingSegmentPromises.length === 0 && stitchedTranscriptParts.length === 0) {
+      return '';
+    }
+    const pending = pendingSegmentPromises.slice();
+    pendingSegmentPromises = [];
+    const resolved = await Promise.all(pending);
+    const merged = [...stitchedTranscriptParts, ...resolved]
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    stitchedTranscriptParts = [];
+    segmentCounter = 0;
+    return merged;
+  };
+
   const sendAudioBlobToTranscribe = async (
     rawBlob: Blob,
     recordedMimeType: string,
     rawDurationMs: number,
-    speechEndedAtMs: number
+    speechEndedAtMs: number,
+    flushReason: string = 'silencio_normal',
+    silenceUsedMs: number = resolveSilenceMs()
   ) => {
     if (!active) return;
-    if (rawBlob.size < MIN_AUDIO_BLOB_BYTES || rawDurationMs < MIN_SPEECH_DURATION_MS) {
+    const hasPendingSegments =
+      pendingSegmentPromises.length > 0 || stitchedTranscriptParts.length > 0;
+    if (
+      !hasPendingSegments &&
+      (rawBlob.size < MIN_AUDIO_BLOB_BYTES || rawDurationMs < MIN_SPEECH_DURATION_MS)
+    ) {
       console.info(
         `[SARA Transcribe] Áudio ignorado por ser curto/silêncio: ${rawBlob.size}B, ${rawDurationMs}ms (${recordedMimeType})`
       );
-      scheduleResumeListening(220);
+      recordListeningLog({
+        kind: 'noise_ignored',
+        detail: `Ruído curto ignorado (${rawDurationMs}ms, ${rawBlob.size}B)`,
+      });
+      scheduleResumeListening(180);
       return;
     }
 
@@ -445,6 +551,25 @@ export function createMobileConversationController(
       const durationSec = Number((durationMs / 1000).toFixed(2));
 
       if (durationMs < MIN_SPEECH_DURATION_MS || prepared.blob.size < 800) {
+        if (hasPendingSegments) {
+          const stitchedOnly = await waitStitchedTranscriptPrefix();
+          isTranscribing = false;
+          if (stitchedOnly) {
+            recordListeningLog({
+              kind: 'flush',
+              silenceMs: silenceUsedMs,
+              reason: `${flushReason}+costura`,
+              text: stitchedOnly,
+              detail: 'Segmentos anteriores enviados após pausa final curta',
+            });
+            const readyMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+            emitPhase('thinking');
+            options.onTranscript(stitchedOnly, { speechEndedAtMs, transcriptReadyAtMs: readyMs });
+            clearResumeTimer();
+            scheduleResumeListening(1400);
+            return;
+          }
+        }
         console.info(
           `[SARA Transcribe] Descartado após trim/descodificação (<0.38s ou silêncio): ${durationSec}s, ${sizeKb}KB`
         );
@@ -457,8 +582,18 @@ export function createMobileConversationController(
       const audioBase64 = await blobToCleanBase64(prepared.blob);
       if (!active || controller.signal.aborted) return;
 
+      const hasStitchedSegments =
+        pendingSegmentPromises.length > 0 || stitchedTranscriptParts.length > 0;
+
       // Fluxo principal em 1 ÚNICA chamada direta (áudio -> streaming de resposta + transcrição paralela)
-      if (options.onDirectAudioUtterance) {
+      // Só salta quando há segmentos anteriores costurados (>28s) para não perder o início da frase
+      if (options.onDirectAudioUtterance && !hasStitchedSegments) {
+        recordListeningLog({
+          kind: 'flush',
+          silenceMs: silenceUsedMs,
+          reason: flushReason,
+          detail: `Áudio direto ${durationSec}s (${sizeKb}KB)`,
+        });
         const directHandled = await options.onDirectAudioUtterance({
           audioBase64,
           mimeType: sentMimeType,
@@ -677,7 +812,15 @@ export function createMobileConversationController(
 
       isTranscribing = false;
 
-      if (!gotTranscript) {
+      const stitchedPrefix = await waitStitchedTranscriptPrefix();
+      const combinedTranscript = [stitchedPrefix, gotTranscript]
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      if (!combinedTranscript) {
         const emptyMsg = `Transcrição vazia após ${maxAttempts} tentativas | POST ${lastFullUrl} | HTTP ${lastHttpStatus ?? '?'} | ${sentMimeType} | ${sizeKb}KB | ${durationSec}s`;
         options.onDiagnostic?.({
           id: `tr_${Date.now()}_empty`,
@@ -702,10 +845,18 @@ export function createMobileConversationController(
         return;
       }
 
+      recordListeningLog({
+        kind: 'flush',
+        silenceMs: silenceUsedMs,
+        reason: stitchedPrefix ? `${flushReason}+costura` : flushReason,
+        text: combinedTranscript,
+        detail: `${durationSec}s (${sizeKb}KB)`,
+      });
+
       // Envia texto transcrito limpo IMEDIATAMENTE para a IA (zero atraso extra)
       const transcriptReadyAtMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       emitPhase('thinking');
-      options.onTranscript(gotTranscript, { speechEndedAtMs, transcriptReadyAtMs });
+      options.onTranscript(combinedTranscript, { speechEndedAtMs, transcriptReadyAtMs });
 
       clearResumeTimer();
       resumeTimer = setTimeout(() => {
@@ -796,17 +947,24 @@ export function createMobileConversationController(
       rec.onerror = (ev: any) => {
         const recErr = String(ev?.error?.message || ev?.error?.name || 'Erro MediaRecorder');
         console.error('[SARA Transcribe] MediaRecorder error:', recErr, recActualMime);
+        recordListeningLog({
+          kind: 'restart',
+          reason: 'mediarecorder_error',
+          detail: `${recErr} — a reiniciar sem perder segmentos`,
+        });
         if (recorder === rec) {
-          stopCurrentRecorder(true);
+          stopCurrentRecorder(true, { reason: 'mediarecorder_error' });
           if (active && !extSpeaking && !extThinking && !isTranscribing) {
             options.onError(`Erro MediaRecorder (${recActualMime}): ${recErr}`, false);
-            scheduleResumeListening(1000);
+            scheduleResumeListening(350);
           }
         }
       };
 
       rec.onstop = () => {
         const shouldDiscard = discardNextStop;
+        const stopReason = nextStopReason;
+        const isSegRollover = nextStopIsSegmentRollover;
         const hadSpeech = speechDetected;
         const stopAt = Date.now();
         const speechDur = hadSpeech ? Math.max(0, stopAt - speechStartedAt) : 0;
@@ -815,11 +973,29 @@ export function createMobileConversationController(
           recorder = null;
         }
         discardNextStop = false;
+        nextStopIsSegmentRollover = false;
 
-        if (!active || shouldDiscard || !hadSpeech || speechDur < MIN_SPEECH_DURATION_MS) {
+        if (!active || shouldDiscard) {
           localChunks.length = 0;
           if (active && !extSpeaking && !extThinking && !isTranscribing) {
-            scheduleResumeListening(180);
+            scheduleResumeListening(140);
+          }
+          return;
+        }
+
+        const hasStitched =
+          pendingSegmentPromises.length > 0 || stitchedTranscriptParts.length > 0;
+
+        if (!hadSpeech || (!hasStitched && speechDur < MIN_SPEECH_DURATION_MS)) {
+          localChunks.length = 0;
+          if (hadSpeech && speechDur > 0 && speechDur < MIN_SPEECH_DURATION_MS) {
+            recordListeningLog({
+              kind: 'noise_ignored',
+              detail: `Som curto ignorado (${speechDur}ms)`,
+            });
+          }
+          if (active && !extSpeaking && !extThinking && !isTranscribing) {
+            scheduleResumeListening(140);
           }
           return;
         }
@@ -827,7 +1003,37 @@ export function createMobileConversationController(
         const blob = new Blob(localChunks, { type: actualMime });
         const endedPerfMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
         localChunks.length = 0;
-        void sendAudioBlobToTranscribe(blob, actualMime, speechDur, endedPerfMs);
+
+        // Fala longa (>28s): guarda segmento em transcrição paralela e reinicia gravação de imediato
+        if (isSegRollover) {
+          segmentCounter += 1;
+          const idx = segmentCounter;
+          recordListeningLog({
+            kind: 'segment',
+            reason: 'fala_longa_28s',
+            detail: `Segmento #${idx} guardado (${(speechDur / 1000).toFixed(1)}s) — escuta contínua`,
+          });
+          pendingSegmentPromises.push(
+            transcribeBackgroundSegment(blob, actualMime, speechDur, idx)
+          );
+          if (active && !extSpeaking && !extThinking) {
+            startListeningSegment();
+            // Mantém indicador de segmento longo visível
+            speechDetected = true;
+            speechStartedAt = Date.now();
+            lastVoiceAt = Date.now();
+          }
+          return;
+        }
+
+        void sendAudioBlobToTranscribe(
+          blob,
+          actualMime,
+          speechDur,
+          endedPerfMs,
+          stopReason,
+          resolveSilenceMs()
+        );
       };
 
       rec.start(250);
@@ -912,41 +1118,96 @@ export function createMobileConversationController(
         return;
       }
 
-      if (!speechDetected && calibrationSamples.length < 10) {
+      if (!speechDetected && calibrationSamples.length < 12) {
         calibrationSamples.push(rms);
         const avg = calibrationSamples.reduce((a, b) => a + b, 0) / calibrationSamples.length;
-        noiseFloor = Math.min(0.045, Math.max(0.009, avg * 1.15));
+        noiseFloor = Math.min(0.032, Math.max(0.006, avg * 1.1));
       }
 
       if (!recorder) return;
 
-      const speechStartThreshold = Math.max(noiseFloor * 2.6, 0.028);
-      const speechKeepThreshold = Math.max(noiseFloor * 1.9, 0.02);
+      // VAD com histerese mais sensível para voz baixa ou afastada (sem tratar como silêncio)
+      const speechStartThreshold = Math.max(noiseFloor * 1.9, 0.015);
+      const speechKeepThreshold = Math.max(noiseFloor * 1.35, 0.01);
+      const targetSilenceMs = resolveSilenceMs();
 
       if (!speechDetected) {
         if (rms >= speechStartThreshold) {
           if (speechCandidateSince === 0) speechCandidateSince = now;
           if (now - speechCandidateSince >= MIN_SPEECH_HOLD_MS) {
             speechDetected = true;
+            inPauseState = false;
             speechStartedAt = speechCandidateSince;
             lastVoiceAt = now;
+            recordListeningLog({
+              kind: 'speech_start',
+              silenceMs: targetSilenceMs,
+              detail: `Início da fala (ruído=${noiseFloor.toFixed(3)}, silêncio=${(targetSilenceMs / 1000).toFixed(1)}s)`,
+            });
             // Pré-aquece a ligação à IA enquanto o utilizador ainda está a falar!
             options.onSpeechStart?.();
           }
         } else {
           speechCandidateSince = 0;
           if (now - recorderStartedAt >= IDLE_ROLLOVER_MS) {
-            stopCurrentRecorder(true);
+            recordListeningLog({
+              kind: 'restart',
+              reason: 'idle_rollover',
+              detail: 'Reinício silencioso para manter escuta ativa',
+            });
+            stopCurrentRecorder(true, { reason: 'idle_rollover' });
           }
         }
       } else {
         if (rms >= speechKeepThreshold) {
+          if (inPauseState) {
+            inPauseState = false;
+            clearSilenceCountdown();
+            recordListeningLog({
+              kind: 'resume',
+              detail: 'Fala retomada — envio cancelado, continua mesma frase',
+            });
+          }
           lastVoiceAt = now;
         }
         const silenceElapsed = now - lastVoiceAt;
         const totalUtteranceElapsed = now - speechStartedAt;
-        if (silenceElapsed >= silenceMs || totalUtteranceElapsed >= MAX_UTTERANCE_MS) {
-          stopCurrentRecorder(false);
+
+        if (silenceElapsed >= PAUSE_LOG_THRESHOLD_MS) {
+          if (!inPauseState) {
+            inPauseState = true;
+            recordListeningLog({
+              kind: 'pause',
+              silenceMs: targetSilenceMs,
+              detail: `Pausa detetada (${(silenceElapsed / 1000).toFixed(1)}s / ${(targetSilenceMs / 1000).toFixed(1)}s)`,
+            });
+          }
+          if (now - lastCountdownEmitAt >= 90) {
+            lastCountdownEmitAt = now;
+            emitSilenceCountdown({
+              active: true,
+              remainingMs: Math.max(0, targetSilenceMs - silenceElapsed),
+              totalMs: targetSilenceMs,
+              reason: 'silencio_normal',
+              previewText: '',
+              isLongSegment: segmentCounter > 0,
+              segmentCount: segmentCounter,
+            });
+          }
+        }
+
+        if (totalUtteranceElapsed >= MAX_UTTERANCE_MS) {
+          stopCurrentRecorder(false, {
+            reason: 'segmento_28s',
+            isSegmentRollover: true,
+          });
+          return;
+        }
+
+        if (silenceElapsed >= targetSilenceMs) {
+          inPauseState = false;
+          clearSilenceCountdown();
+          stopCurrentRecorder(false, { reason: 'silencio_normal' });
         }
       }
     }, 65);
@@ -1100,11 +1361,37 @@ export function createMobileConversationController(
     return true;
   };
 
+  const flushNow = () => {
+    if (!active) return;
+    if (!speechDetected && pendingSegmentPromises.length === 0 && stitchedTranscriptParts.length === 0) {
+      return;
+    }
+    inPauseState = false;
+    clearSilenceCountdown();
+    stopCurrentRecorder(false, { reason: 'toque_enviar_ja' });
+  };
+
+  const cancelUtterance = () => {
+    if (!active) return;
+    resetLongUtteranceState();
+    speechDetected = false;
+    speechCandidateSince = 0;
+    clearSilenceCountdown();
+    recordListeningLog({
+      kind: 'cancel',
+      detail: 'Fala atual apagada pelo utilizador',
+    });
+    stopCurrentRecorder(true, { reason: 'cancelado' });
+  };
+
   const stop = () => {
     active = false;
     isTranscribing = false;
     extSpeaking = false;
     extThinking = false;
+    resetLongUtteranceState();
+    clearSilenceCountdown();
+    registerListeningControls(null);
     cleanupHardware();
     emitPhase('off');
   };
@@ -1119,7 +1406,8 @@ export function createMobileConversationController(
 
     if (extSpeaking) {
       clearResumeTimer();
-      if (recorder) stopCurrentRecorder(true);
+      clearSilenceCountdown();
+      if (recorder) stopCurrentRecorder(true, { reason: 'sara_a_falar' });
       if (!prevSpeaking) {
         speakingStartedAt = Date.now();
         speakerBaselineSamples = [];
@@ -1132,7 +1420,8 @@ export function createMobileConversationController(
 
     if (extThinking || isTranscribing) {
       clearResumeTimer();
-      if (recorder) stopCurrentRecorder(true);
+      clearSilenceCountdown();
+      if (recorder) stopCurrentRecorder(true, { reason: 'a_processar' });
       emitPhase('listening');
       return;
     }
@@ -1152,11 +1441,21 @@ export function createMobileConversationController(
     }
   };
 
+  const wrappedStart = async (): Promise<boolean> => {
+    const ok = await start();
+    if (ok) {
+      registerListeningControls({ flushNow, cancel: cancelUtterance });
+    }
+    return ok;
+  };
+
   return {
-    start,
+    start: wrappedStart,
     stop,
     isActive: () => active,
     setExternalState,
     forceResumeListening,
+    flushNow,
+    cancelUtterance,
   };
 }

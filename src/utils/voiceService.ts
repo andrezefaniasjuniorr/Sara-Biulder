@@ -5,6 +5,14 @@ import {
   pickNonRepeatingOption,
   sanitizeOutgoingFormalText,
 } from '../services/saraPrefsService';
+import {
+  clearSilenceCountdown,
+  computeAdaptiveSilenceMs,
+  emitSilenceCountdown,
+  isIncompletePortugueseUtterance,
+  recordListeningLog,
+  registerListeningControls,
+} from './listeningSettings';
 
 export type VoiceLevel = 'short' | 'medium' | 'full';
 
@@ -5387,32 +5395,10 @@ export function sanitizeTextForSpeech(text: string): string {
  * - silenceThreshold = 800ms (0.8s) para frases completas com sentido completo
  * - Extensão automática (1600ms -> 2.4s total) se frase ainda estiver incompleta (ex: "eu quero que tu me...")
  */
-export const VOICE_SILENCE_THRESHOLD_MS = 800;
-const VOICE_INCOMPLETE_HOLD_EXTENSION_MS = 1600;
+export const VOICE_SILENCE_THRESHOLD_MS = 1400;
 
 export function isVoiceSentenceIncomplete(rawText: string): boolean {
-  const clean = String(rawText || '').trim();
-  if (!clean) return false;
-  if (/(?:\.{2,}|,|;|:|-)$/.test(clean)) return true;
-
-  const norm = clean
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[?!.]+$/g, '')
-    .trim();
-
-  if (
-    /\b(eu\s+quero\s+que(?:\s+tu)?(?:\s+me)?|quero\s+que(?:\s+tu)?(?:\s+me)?|preciso\s+que(?:\s+tu)?(?:\s+me)?|podes\s+(?:me\s+)?fazer|podes\s+(?:me\s+)?explicar|me\s+explica|explica[\s-]+me|cria\s+um|faz\s+um|explica\s+sobre|gostaria\s+de|quero\s+saber)\s*$/i.test(
-      norm
-    )
-  ) {
-    return true;
-  }
-
-  return /\b(que|e|ou|mas|porque|pois|como|se|para|pra|com|sem|em|no|na|nos|nas|do|da|dos|das|de|ao|a|o|os|as|um|uma|uns|umas|tu|voce|me|te|lhe|nos|vos|eu|ele|ela|este|esta|esse|essa|isto|isso|quando|onde|enquanto|entao|portanto)\s*$/i.test(
-    norm
-  );
+  return isIncompletePortugueseUtterance(rawText);
 }
 
 interface VoiceHypothesisCandidate {
@@ -5716,17 +5702,49 @@ export function startContinuousVoiceRecognition(options: {
   let isTtsRecognitionOff = isSaraActivelySpeaking();
   let restartTimer: ReturnType<typeof setTimeout> | null = null;
   let silenceFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  let silenceCountdownTicker: ReturnType<typeof setInterval> | null = null;
+  let silenceDeadlineAt = 0;
+  let silenceTotalMs = VOICE_SILENCE_THRESHOLD_MS;
+  let lastSilenceReason = 'silencio_normal';
+  let lastInterimPreview = '';
+  let utteranceStartedAtMs = 0;
+  let speechStartLogged = false;
+  let longSegmentCount = 0;
 
   let bufferedSegments: Array<VoiceHypothesisCandidate[]> = [];
+
+  const stopSilenceCountdown = () => {
+    if (silenceCountdownTicker) {
+      clearInterval(silenceCountdownTicker);
+      silenceCountdownTicker = null;
+    }
+    silenceDeadlineAt = 0;
+    clearSilenceCountdown();
+  };
 
   const clearSentenceBuffer = () => {
     if (silenceFlushTimer) {
       clearTimeout(silenceFlushTimer);
       silenceFlushTimer = null;
     }
+    stopSilenceCountdown();
     bufferedSegments = [];
+    lastInterimPreview = '';
+    utteranceStartedAtMs = 0;
+    speechStartLogged = false;
+    longSegmentCount = 0;
   };
   clearActiveVoiceBufferFn = clearSentenceBuffer;
+
+  const getCurrentPreviewText = (extraInterim = '') => {
+    const finalized = bufferedSegments
+      .map((seg) => seg[0]?.transcript || '')
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+    const tail = (extraInterim || lastInterimPreview || '').trim();
+    return [finalized, tail].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+  };
 
   const buildCombinedHypotheses = (
     segments: Array<VoiceHypothesisCandidate[]>
@@ -5760,24 +5778,38 @@ export function startContinuousVoiceRecognition(options: {
     return hypotheses.slice(0, 5);
   };
 
-  const flushBufferedSentence = () => {
+  const flushBufferedSentence = (flushReason?: string) => {
     if (silenceFlushTimer) {
       clearTimeout(silenceFlushTimer);
       silenceFlushTimer = null;
     }
+    const usedMs = silenceTotalMs;
+    const reason = flushReason || lastSilenceReason;
+    stopSilenceCountdown();
+
     if (manuallyStopped || isTtsRecognitionOff || !options.shouldKeepListening() || isSaraActivelySpeaking()) {
-      bufferedSegments = [];
+      clearSentenceBuffer();
       return;
     }
     if (lastSaraSpeechEndedAt > 0 && Date.now() - lastSaraSpeechEndedAt < POST_TTS_SILENCE_COOLDOWN_MS) {
-      bufferedSegments = [];
+      clearSentenceBuffer();
       return;
     }
+    // Se o utilizador carregou "Enviar já" enquanto ainda só havia resultado parcial, aproveita-o!
+    if (bufferedSegments.length === 0 && lastInterimPreview.trim()) {
+      bufferedSegments.push([{ transcript: lastInterimPreview.trim(), confidence: 0.75 }]);
+    }
     const segments = bufferedSegments;
+    const segCount = longSegmentCount;
     bufferedSegments = [];
+    lastInterimPreview = '';
+    utteranceStartedAtMs = 0;
+    speechStartLogged = false;
+    longSegmentCount = 0;
+    options.onInterim?.('');
     if (segments.length === 0) return;
 
-    // Feedback visual imediato ("A processar...") em <0.2s assim que deteta fim da frase
+    // Feedback visual imediato ("A processar...") assim que deteta fim da frase
     options.onProcessingStart?.();
 
     const hypotheses = buildCombinedHypotheses(segments);
@@ -5785,10 +5817,21 @@ export function startContinuousVoiceRecognition(options: {
     const outcome = selectBestVoiceHypothesis(hypotheses, parseCtx);
 
     if (outcome.decision === 'ignore') {
+      recordListeningLog({
+        kind: 'noise_ignored',
+        reason: 'baixa_confianca_ou_ruido',
+        detail: hypotheses[0]?.transcript || '',
+      });
       options.onProcessingCancel?.();
       return;
     }
     if (outcome.decision === 'clarify' && outcome.clarifierSpeech) {
+      recordListeningLog({
+        kind: 'flush',
+        silenceMs: usedMs,
+        reason: `${reason}+clarificar`,
+        text: hypotheses[0]?.transcript || '',
+      });
       options.onProcessingCancel?.();
       if (options.onClarify) {
         options.onClarify(outcome.clarifierSpeech);
@@ -5798,32 +5841,103 @@ export function startContinuousVoiceRecognition(options: {
       return;
     }
     if (outcome.decision === 'execute' && outcome.transcript) {
+      recordListeningLog({
+        kind: 'flush',
+        silenceMs: usedMs,
+        reason: segCount > 0 ? `${reason}+costura(${segCount})` : reason,
+        text: outcome.transcript,
+      });
       options.onResult(outcome.transcript);
     } else {
       options.onProcessingCancel?.();
     }
   };
 
-  const scheduleFlushWithVad = () => {
-    if (bufferedSegments.length === 0) return;
+  const scheduleFlushWithVad = (interimTail = '') => {
+    const previewText = getCurrentPreviewText(interimTail);
+    if (!previewText) return;
     if (silenceFlushTimer) {
       clearTimeout(silenceFlushTimer);
       silenceFlushTimer = null;
     }
-    const previewText = bufferedSegments.map((seg) => seg[0]?.transcript || '').join(' ').trim();
-    const incomplete = isVoiceSentenceIncomplete(previewText);
-    const delayMs = incomplete
-      ? VOICE_SILENCE_THRESHOLD_MS + VOICE_INCOMPLETE_HOLD_EXTENSION_MS
-      : VOICE_SILENCE_THRESHOLD_MS;
+    stopSilenceCountdown();
+
+    const adaptive = computeAdaptiveSilenceMs(previewText);
+    silenceTotalMs = adaptive.silenceMs;
+    lastSilenceReason = adaptive.reason;
+    silenceDeadlineAt = Date.now() + adaptive.silenceMs;
+
+    recordListeningLog({
+      kind: 'pause',
+      silenceMs: adaptive.silenceMs,
+      reason: adaptive.reason,
+      detail: `A aguardar ${(adaptive.silenceMs / 1000).toFixed(1)}s (${adaptive.reason})`,
+    });
+
+    emitSilenceCountdown({
+      active: true,
+      remainingMs: adaptive.silenceMs,
+      totalMs: adaptive.silenceMs,
+      reason: adaptive.reason,
+      previewText,
+      isLongSegment: longSegmentCount > 0,
+      segmentCount: longSegmentCount,
+    });
+
+    silenceCountdownTicker = setInterval(() => {
+      const rem = Math.max(0, silenceDeadlineAt - Date.now());
+      emitSilenceCountdown({
+        active: rem > 0,
+        remainingMs: rem,
+        totalMs: silenceTotalMs,
+        reason: lastSilenceReason,
+        previewText: getCurrentPreviewText(),
+        isLongSegment: longSegmentCount > 0,
+        segmentCount: longSegmentCount,
+      });
+      if (rem <= 0 && silenceCountdownTicker) {
+        clearInterval(silenceCountdownTicker);
+        silenceCountdownTicker = null;
+      }
+    }, 85);
+
     silenceFlushTimer = setTimeout(() => {
-      flushBufferedSentence();
-    }, delayMs);
+      flushBufferedSentence(adaptive.reason);
+    }, adaptive.silenceMs);
   };
 
-  const scheduleRestart = (delayMs = 350) => {
+  const cancelCurrentUtterance = () => {
+    clearSentenceBuffer();
+    options.onInterim?.('');
+    options.onProcessingCancel?.();
+    recordListeningLog({
+      kind: 'cancel',
+      detail: 'Transcrição atual apagada pelo utilizador',
+    });
+  };
+
+  const flushNowManual = () => {
+    if (bufferedSegments.length === 0 && !lastInterimPreview.trim()) return;
+    flushBufferedSentence('toque_enviar_ja');
+  };
+
+  registerListeningControls({
+    flushNow: flushNowManual,
+    cancel: cancelCurrentUtterance,
+  });
+
+  const scheduleRestart = (delayMs = 220, reason = 'auto_restart') => {
     if (manuallyStopped || !options.shouldKeepListening()) return;
     if (isTtsRecognitionOff || isSaraActivelySpeaking()) return;
     if (restartTimer) clearTimeout(restartTimer);
+    recordListeningLog({
+      kind: 'restart',
+      reason,
+      detail:
+        bufferedSegments.length > 0
+          ? `Reinício em ${delayMs}ms (texto preservado: ${bufferedSegments.length} seg.)`
+          : `Reinício automático em ${delayMs}ms`,
+    });
     restartTimer = setTimeout(() => {
       restartTimer = null;
       if (!manuallyStopped && !isTtsRecognitionOff && !isSaraActivelySpeaking() && options.shouldKeepListening()) {
@@ -5972,10 +6086,45 @@ export function startContinuousVoiceRecognition(options: {
       }
 
       if (latestInterimText) {
-        options.onInterim?.(latestInterimText);
+        if (!speechStartLogged) {
+          speechStartLogged = true;
+          utteranceStartedAtMs = Date.now();
+          recordListeningLog({
+            kind: 'speech_start',
+            detail: 'Início da fala (SpeechRecognition contínuo)',
+          });
+        }
+        lastInterimPreview = latestInterimText;
+        options.onInterim?.(getCurrentPreviewText(latestInterimText));
+      } else if (addedNewSegment) {
+        if (!speechStartLogged) {
+          speechStartLogged = true;
+          utteranceStartedAtMs = Date.now();
+          recordListeningLog({
+            kind: 'speech_start',
+            detail: 'Segmento de fala confirmado',
+          });
+        }
+        lastInterimPreview = '';
+        options.onInterim?.(getCurrentPreviewText());
       }
 
-      // No celular (continuous=false), envia logo o resultado final e desbloqueia TTS para a resposta
+      // Costura de fala longa (>30s): regista segmento mas nunca corta nem envia antes de pausar
+      if (
+        utteranceStartedAtMs > 0 &&
+        Date.now() - utteranceStartedAtMs >= 30000 &&
+        bufferedSegments.length > 0
+      ) {
+        longSegmentCount += 1;
+        utteranceStartedAtMs = Date.now();
+        recordListeningLog({
+          kind: 'segment',
+          reason: 'fala_longa_30s',
+          detail: `Segmento #${longSegmentCount} costurado — a continuar escuta`,
+        });
+      }
+
+      // No celular (continuous=false fallback direto), envia o resultado final e desbloqueia TTS
       if (isMobileMode && addedNewSegment && bufferedSegments.length > 0) {
         options.onInterim?.('');
         unlockMobileAudio();
@@ -5983,7 +6132,7 @@ export function startContinuousVoiceRecognition(options: {
         manuallyStopped = true;
         micShouldBeActive = false;
         if (shouldSendNow) {
-          flushBufferedSentence();
+          flushBufferedSentence('mobile_final');
         }
         try {
           recognition.stop?.();
@@ -5993,13 +6142,17 @@ export function startContinuousVoiceRecognition(options: {
         return;
       }
 
-      // VAD Inteligente: se o utilizador voltou a falar após pausa de respiração (0.3s-0.7s), adia imediatamente o envio!
-      if (hasActiveInterimSpeech && silenceFlushTimer) {
+      // Se o utilizador retomou a falar durante a espera de silêncio, cancela o envio e continua a mesma frase!
+      if ((hasActiveInterimSpeech || addedNewSegment) && silenceFlushTimer) {
         clearTimeout(silenceFlushTimer);
         silenceFlushTimer = null;
+        stopSilenceCountdown();
+        recordListeningLog({
+          kind: 'resume',
+          detail: 'Fala retomada — envio cancelado, continua mesma frase',
+        });
       }
 
-      // silenceThreshold = 800ms (estendido para ~2.4s se a frase ainda estiver incompleta)
       if (addedNewSegment && bufferedSegments.length > 0 && !hasActiveInterimSpeech) {
         scheduleFlushWithVad();
       } else if (!hasActiveInterimSpeech && bufferedSegments.length > 0 && !silenceFlushTimer) {
@@ -6008,9 +6161,18 @@ export function startContinuousVoiceRecognition(options: {
     };
 
     recognition.onerror = (event: any) => {
-      clearSentenceBuffer();
-      options.onInterim?.('');
       const errCode = String(event?.error || 'unknown');
+      // NUNCA apagar o texto já transcrito em no-speech ou aborted — apenas reiniciar!
+      if (errCode === 'no-speech' || errCode === 'aborted') {
+        if (activeRecognition === recognition) {
+          activeRecognition = null;
+        }
+        if (!manuallyStopped && !isTtsRecognitionOff && !isSaraActivelySpeaking() && options.shouldKeepListening()) {
+          scheduleRestart(180, errCode);
+        }
+        return;
+      }
+
       if (errCode === 'audio-capture' && vadActive) {
         vadDisabledByCaptureConflict = true;
         stopHumanVoiceVad();
@@ -6019,13 +6181,19 @@ export function startContinuousVoiceRecognition(options: {
       const friendlyMap: Record<string, string> = {
         'not-allowed': 'Microfone negado (not-allowed). Permite nas definições do navegador ou escreve por texto.',
         'service-not-allowed': 'Serviço de voz bloqueado (service-not-allowed). Verifica permissões ou escreve por texto.',
-        'no-speech': 'Não detetei voz (no-speech). Toca no microfone e fala mais perto.',
         'audio-capture': 'Falha no microfone (audio-capture). Fecha outras apps que usem áudio e tenta de novo.',
         network: 'Erro de rede no reconhecimento (network). Verifica a internet e tenta de novo.',
       };
       const friendlyMsg = friendlyMap[errCode] || `Erro de voz (${errCode}). Podes continuar por texto.`;
+      recordListeningLog({
+        kind: 'error',
+        reason: errCode,
+        detail: friendlyMsg,
+      });
 
       if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
+        clearSentenceBuffer();
+        options.onInterim?.('');
         manuallyStopped = true;
         micShouldBeActive = false;
         stopHumanVoiceVad();
@@ -6038,10 +6206,9 @@ export function startContinuousVoiceRecognition(options: {
         return;
       }
 
-      if (
-        isMobileMode &&
-        (errCode === 'no-speech' || errCode === 'audio-capture' || errCode === 'network')
-      ) {
+      if (isMobileMode && (errCode === 'audio-capture' || errCode === 'network')) {
+        clearSentenceBuffer();
+        options.onInterim?.('');
         manuallyStopped = true;
         micShouldBeActive = false;
         if (activeRecognition === recognition) {
@@ -6053,28 +6220,32 @@ export function startContinuousVoiceRecognition(options: {
         return;
       }
 
-      if (errCode !== 'aborted') {
-        options.onError(friendlyMsg, false);
-      }
+      options.onError(friendlyMsg, false);
 
       if (activeRecognition === recognition) {
         activeRecognition = null;
       }
       if (!manuallyStopped && !isTtsRecognitionOff && !isSaraActivelySpeaking() && options.shouldKeepListening()) {
-        scheduleRestart(350);
+        scheduleRestart(260, errCode);
       }
     };
 
     recognition.onend = () => {
-      options.onInterim?.('');
+      // Se havia texto parcial pendente antes de o browser encerrar sozinho, promove para o buffer (não perde!)
+      if (lastInterimPreview.trim() && !isTtsRecognitionOff && !isSaraActivelySpeaking()) {
+        bufferedSegments.push([{ transcript: lastInterimPreview.trim(), confidence: 0.72 }]);
+        lastInterimPreview = '';
+      }
+
       if (isMobileMode) {
+        options.onInterim?.('');
         const hadBuffered =
           bufferedSegments.length > 0 &&
           !isTtsRecognitionOff &&
           !isSaraActivelySpeaking();
         if (hadBuffered) {
           unlockMobileAudio();
-          flushBufferedSentence();
+          flushBufferedSentence('mobile_onend');
         }
         manuallyStopped = true;
         micShouldBeActive = false;
@@ -6093,16 +6264,22 @@ export function startContinuousVoiceRecognition(options: {
         !isSaraActivelySpeaking() &&
         options.shouldKeepListening()
       ) {
-        scheduleFlushWithVad();
+        options.onInterim?.(getCurrentPreviewText());
+        if (!silenceFlushTimer) {
+          scheduleFlushWithVad();
+        }
       } else if (isTtsRecognitionOff || isSaraActivelySpeaking()) {
+        options.onInterim?.('');
         clearSentenceBuffer();
+      } else {
+        options.onInterim?.('');
       }
       if (activeRecognition === recognition) {
         activeRecognition = null;
       }
       if (!manuallyStopped && options.shouldKeepListening()) {
         if (!isTtsRecognitionOff && !isSaraActivelySpeaking()) {
-          scheduleRestart(300);
+          scheduleRestart(180, 'onend_auto');
         }
       } else {
         clearSentenceBuffer();
@@ -6240,6 +6417,7 @@ export function startContinuousVoiceRecognition(options: {
     resumeMicFn = null;
     clearActiveVoiceBufferFn = null;
     vigiaModeToggleNotifier = null;
+    registerListeningControls(null);
     clearSentenceBuffer();
     stopHumanVoiceVad();
     clearInterval(watchdogId);

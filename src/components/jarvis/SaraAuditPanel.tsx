@@ -7,6 +7,11 @@ import {
 } from '../../utils/voiceService';
 import { getImageDiagnosticLogs } from '../../services/imageGenService';
 import { getWebActionLogs } from '../../utils/webActionIntent';
+import {
+  getListeningLogs,
+  getListeningSettings,
+  LISTENING_PRESETS,
+} from '../../utils/listeningSettings';
 
 export type AuditItemStatus = 'pass' | 'warn' | 'fail';
 
@@ -52,20 +57,32 @@ export const SaraAuditPanel: React.FC<SaraAuditPanelProps> = ({
         : 'Offline — mensagens claras ativas, música local e voz nativa continuam disponíveis.',
     });
 
-    // 2. Microfone / Transcrição
+    // 2. Microfone / Escuta contínua / Transcrição
     const hasMicApi =
       typeof navigator !== 'undefined' &&
       Boolean(navigator.mediaDevices?.getUserMedia);
     const hasMediaRec = typeof window !== 'undefined' && typeof MediaRecorder !== 'undefined';
+    const hasSpeechRec =
+      typeof window !== 'undefined' &&
+      Boolean((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition);
+    const listenPreset = getListeningSettings().preset;
+    const listenMeta = LISTENING_PRESETS[listenPreset];
+    const listenLogs = getListeningLogs();
+    const restartCount = listenLogs.filter((l) => l.kind === 'restart').length;
+    const segCount = listenLogs.filter((l) => l.kind === 'segment').length;
+    const flushCount = listenLogs.filter((l) => l.kind === 'flush').length;
     items.push({
       id: 'mic',
-      label: 'Ouvir e transcrever (Microfone)',
-      status: hasMicApi && hasMediaRec ? 'pass' : hasMicApi ? 'warn' : 'fail',
-      detail: hasMicApi && hasMediaRec
-        ? 'getUserMedia + MediaRecorder disponíveis (libertação de mic ativa ao parar).'
-        : hasMicApi
-        ? 'Microfone disponível, mas MediaRecorder limitado neste navegador.'
-        : 'Microfone indisponível neste navegador ou sem permissão HTTPS.',
+      label: 'Escuta contínua, silêncio e microfone',
+      status: hasMicApi && (hasMediaRec || hasSpeechRec) ? 'pass' : hasMicApi ? 'warn' : 'fail',
+      detail:
+        hasMicApi && (hasMediaRec || hasSpeechRec)
+          ? `Silêncio=${listenMeta.label} (${listenMeta.shortDesc}) | MediaRec=${
+              hasMediaRec ? 'Sim' : 'Não'
+            } | SR=${hasSpeechRec ? 'Sim' : 'Não'} | VAD baixa voz ativo | envios=${flushCount}, reinícios=${restartCount}, seg>28s=${segCount}.`
+          : hasMicApi
+          ? 'Microfone disponível, mas gravação/reconhecimento limitado neste navegador.'
+          : 'Microfone indisponível neste navegador ou sem permissão HTTPS.',
     });
 
     // 3. Voz Servidor & Nativa (SherpaTTS Dii / RHVoice Letícia)

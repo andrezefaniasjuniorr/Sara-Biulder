@@ -10304,7 +10304,6 @@ Pedido do utilizador: ${activePrompt}`
         userIdentity: session
           ? { isOwner: session.isOwner, callName: session.callName }
           : undefined,
-        silenceMs: 620,
         lang: 'pt-PT',
         onSpeechStart: () => {
           warmupJarvisConnection(false);
