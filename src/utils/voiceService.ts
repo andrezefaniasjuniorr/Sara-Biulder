@@ -3754,9 +3754,88 @@ function playBlobOnSharedAudioElement(
   });
 }
 
+function normalizeVoiceLangTag(lang: string | undefined): string {
+  return String(lang || '').trim().toLowerCase().replace(/_/g, '-');
+}
+
+function getAllSpeechVoicesSafe(): SpeechSynthesisVoice[] {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return [];
+  try {
+    return window.speechSynthesis.getVoices() || [];
+  } catch {
+    return [];
+  }
+}
+
+function formatPtVoicesForLog(voices: SpeechSynthesisVoice[]): string {
+  const ptVoices = voices.filter((v) => normalizeVoiceLangTag(v.lang).startsWith('pt'));
+  if (ptVoices.length > 0) {
+    return ptVoices.map((v) => `${v.name} (${v.lang})`).join(', ');
+  }
+  if (voices.length === 0) {
+    return '0 vozes devolvidas pelo motor';
+  }
+  const sample = voices
+    .slice(0, 8)
+    .map((v) => `${v.name} (${v.lang || 'sem-lang'})`)
+    .join(', ');
+  return `nenhuma voz pt (total=${voices.length}: ${sample}${voices.length > 8 ? ', ...' : ''})`;
+}
+
+function waitForSpeechVoices(timeoutMs = 1500): Promise<SpeechSynthesisVoice[]> {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      resolve([]);
+      return;
+    }
+    const existing = getAllSpeechVoicesSafe();
+    if (existing.length > 0) {
+      resolve(existing);
+      return;
+    }
+
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      try {
+        window.speechSynthesis.removeEventListener?.('voiceschanged', onVoices);
+      } catch {
+        // ignore
+      }
+      resolve(getAllSpeechVoicesSafe());
+    };
+    const onVoices = () => finish();
+
+    try {
+      if (typeof window.speechSynthesis.addEventListener === 'function') {
+        window.speechSynthesis.addEventListener('voiceschanged', onVoices);
+      } else {
+        const prev = window.speechSynthesis.onvoiceschanged;
+        window.speechSynthesis.onvoiceschanged = (ev) => {
+          try {
+            if (typeof prev === 'function') prev.call(window.speechSynthesis, ev);
+          } catch {
+            // ignore
+          }
+          finish();
+        };
+      }
+    } catch {
+      finish();
+      return;
+    }
+
+    timer = setTimeout(finish, timeoutMs);
+  });
+}
+
 /**
- * Fallback nativo (speechSynthesis) usando apenas frase REAL curta e voz padrão do sistema.
- * Nunca bloqueia esperando voz portuguesa perfeita e sempre termina com timeout de segurança.
+ * Fallback/Teste nativo (speechSynthesis) estritamente com lang = "pt-BR".
+ * Prioridade de voz: pt-BR -> pt-PT -> qualquer pt -> null (nunca pt-MZ nem idioma do sistema).
+ * Espera o evento voiceschanged e lista no Log todas as vozes pt encontradas (ou lista do motor em caso de erro).
  */
 function speakRealSentenceNativeFallback(
   phrase: string,
@@ -3776,111 +3855,153 @@ function speakRealSentenceNativeFallback(
       return;
     }
 
-    pushTtsDiagnostic('warn', `Fallback speechSynthesis iniciado: "${cleanText.slice(0, 60)}"`);
-
-    let done = false;
-    let startedNotified = false;
-    let keepAlive: ReturnType<typeof setInterval> | null = null;
-    let safetyTimer: ReturnType<typeof setTimeout> | null = null;
-
-    // Usa voz padrão do sistema (sem esperar voiceschanged nem forçar voz pt se não existir)
-    const utterance = new SpeechSynthesisUtterance(cleanText);
-    utterance.lang = 'pt-PT';
-    utterance.volume = 1;
-    utterance.rate = 1;
-    utterance.pitch = 1.02;
-    anchorUtterance(utterance);
-
-    const finish = (played: boolean, reason: string) => {
-      if (done) return;
-      done = true;
-      if (startedNotified) {
-        startedNotified = false;
-        onPlaybackState?.(false);
+    void (async () => {
+      const voices = await waitForSpeechVoices(1500);
+      if (!isStillActive()) {
+        resolve({ played: false, reason: 'cancelled' });
+        return;
       }
-      if (keepAlive) clearInterval(keepAlive);
-      if (safetyTimer) clearTimeout(safetyTimer);
-      releaseUtterance(utterance);
-      notifyTtsDiagnosticListeners();
-      resolve({ played, reason });
-    };
 
-    utterance.onstart = () => {
-      pushTtsDiagnostic('info', 'Fallback speechSynthesis iniciou (onstart).');
-      if (!done && isStillActive() && !startedNotified) {
-        startedNotified = true;
-        onPlaybackState?.(true);
-        realAudioStartListener?.(
-          typeof performance !== 'undefined' ? performance.now() : Date.now()
-        );
-      }
-    };
-    utterance.onpause = () => {
-      if (startedNotified) {
-        startedNotified = false;
-        onPlaybackState?.(false);
-      }
-      try {
-        if (window.speechSynthesis.paused) window.speechSynthesis.resume();
-      } catch {
-        // ignore
-      }
-    };
-    utterance.onend = () => {
-      pushTtsDiagnostic('info', 'Fallback speechSynthesis concluído (onend).');
-      finish(true, 'ended');
-    };
-    utterance.onerror = (ev: any) => {
-      const errKind = String(ev?.error || 'desconhecido');
-      if (errKind !== 'canceled' && errKind !== 'interrupted') {
-        pushTtsDiagnostic('error', `Fallback speechSynthesis erro: ${errKind}`);
-      }
-      finish(false, errKind);
-    };
+      const ptListLog = formatPtVoicesForLog(voices);
+      const selectedVoice = pickBestFemalePortugueseVoice(voices);
+      const chosenLabel = selectedVoice
+        ? `${selectedVoice.name} (${selectedVoice.lang})`
+        : 'nenhuma voz pt encontrada (default sem lang do sistema)';
 
-    const safetyMs = Math.min(20000, Math.max(5000, cleanText.length * 125));
-    safetyTimer = setTimeout(() => {
-      pushTtsDiagnostic('warn', 'Fallback speechSynthesis: timeout de segurança.');
-      finish(false, 'timeout');
-    }, safetyMs);
+      ttsLastVoiceUsed = selectedVoice ? `${selectedVoice.name} (${selectedVoice.lang})` : 'pt-BR (sem voz)';
+      pushTtsDiagnostic(
+        'info',
+        `Nativo pt-BR | escolhida: ${chosenLabel} | lang=pt-BR | vozes pt: ${ptListLog}`
+      );
 
-    keepAlive = setInterval(() => {
-      if (done || !isStillActive()) {
+      let done = false;
+      let startedNotified = false;
+      let keepAlive: ReturnType<typeof setInterval> | null = null;
+      let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+
+      // SEMPRE lang pt-BR (nunca pt-MZ nem idioma do sistema)
+      const utterance = new SpeechSynthesisUtterance(cleanText);
+      utterance.lang = 'pt-BR';
+      if (selectedVoice) {
+        utterance.voice = selectedVoice;
+      }
+      utterance.volume = 1;
+      utterance.rate = 1;
+      utterance.pitch = 1.02;
+      anchorUtterance(utterance);
+
+      const finish = (played: boolean, reason: string) => {
+        if (done) return;
+        done = true;
+        if (startedNotified) {
+          startedNotified = false;
+          onPlaybackState?.(false);
+        }
         if (keepAlive) clearInterval(keepAlive);
-        return;
-      }
-      try {
-        if (window.speechSynthesis.paused) window.speechSynthesis.resume();
-      } catch {
-        // ignore
-      }
-    }, 700);
+        if (safetyTimer) clearTimeout(safetyTimer);
+        releaseUtterance(utterance);
+        notifyTtsDiagnosticListeners();
+        resolve({ played, reason });
+      };
 
-    const wasBusy = Boolean(window.speechSynthesis.speaking || window.speechSynthesis.pending);
-    const runSpeak = () => {
-      if (done || !isStillActive()) {
-        finish(false, 'cancelled');
-        return;
-      }
-      try {
-        window.speechSynthesis.speak(utterance);
-        if (window.speechSynthesis.paused) window.speechSynthesis.resume();
-      } catch (err: any) {
-        pushTtsDiagnostic('error', `Exceção no fallback speechSynthesis: ${err?.message || String(err)}`);
-        finish(false, err?.message || 'exception');
-      }
-    };
+      utterance.onstart = () => {
+        ttsLastPlayStatus = 'aceite (nativo pt-BR)';
+        pushTtsDiagnostic(
+          'info',
+          `Nativo pt-BR iniciou (onstart) | voz=${chosenLabel} | lang=pt-BR`
+        );
+        if (!done && isStillActive() && !startedNotified) {
+          startedNotified = true;
+          onPlaybackState?.(true);
+          realAudioStartListener?.(
+            typeof performance !== 'undefined' ? performance.now() : Date.now()
+          );
+        }
+      };
+      utterance.onpause = () => {
+        if (startedNotified) {
+          startedNotified = false;
+          onPlaybackState?.(false);
+        }
+        try {
+          if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+        } catch {
+          // ignore
+        }
+      };
+      utterance.onend = () => {
+        pushTtsDiagnostic('info', `Nativo pt-BR concluído (onend) | voz=${chosenLabel}`);
+        finish(true, 'ended');
+      };
+      utterance.onerror = (ev: any) => {
+        const errKind = String(ev?.error || 'desconhecido');
+        const allVoicesNow = getAllSpeechVoicesSafe();
+        const voicesDiag = formatPtVoicesForLog(allVoicesNow);
+        if (errKind !== 'canceled' && errKind !== 'interrupted') {
+          ttsLastPlayStatus = `erro nativo (${errKind})`;
+          pushTtsDiagnostic(
+            'error',
+            `Nativo pt-BR ERRO: ${errKind} | lang=pt-BR | escolhida=${chosenLabel} | vozes (${allVoicesNow.length}): ${voicesDiag}`
+          );
+        }
+        finish(false, errKind);
+      };
 
-    if (wasBusy) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // ignore
+      const safetyMs = Math.min(20000, Math.max(5000, cleanText.length * 125));
+      safetyTimer = setTimeout(() => {
+        const allVoicesNow = getAllSpeechVoicesSafe();
+        ttsLastPlayStatus = 'erro nativo (timeout)';
+        pushTtsDiagnostic(
+          'warn',
+          `Nativo pt-BR timeout | lang=pt-BR | escolhida=${chosenLabel} | vozes (${allVoicesNow.length}): ${formatPtVoicesForLog(allVoicesNow)}`
+        );
+        finish(false, 'timeout');
+      }, safetyMs);
+
+      keepAlive = setInterval(() => {
+        if (done || !isStillActive()) {
+          if (keepAlive) clearInterval(keepAlive);
+          return;
+        }
+        try {
+          if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+        } catch {
+          // ignore
+        }
+      }, 700);
+
+      const wasBusy = Boolean(window.speechSynthesis.speaking || window.speechSynthesis.pending);
+      const runSpeak = () => {
+        if (done || !isStillActive()) {
+          finish(false, 'cancelled');
+          return;
+        }
+        try {
+          window.speechSynthesis.speak(utterance);
+          if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+        } catch (err: any) {
+          const allVoicesNow = getAllSpeechVoicesSafe();
+          const msg = String(err?.message || err || 'exception');
+          ttsLastPlayStatus = `erro nativo (${msg})`;
+          pushTtsDiagnostic(
+            'error',
+            `Exceção nativo pt-BR: ${msg} | vozes (${allVoicesNow.length}): ${formatPtVoicesForLog(allVoicesNow)}`
+          );
+          finish(false, msg);
+        }
+      };
+
+      if (wasBusy) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // ignore
+        }
+        setTimeout(runSpeak, 70);
+      } else {
+        runSpeak();
       }
-      setTimeout(runSpeak, 70);
-    } else {
-      runSpeak();
-    }
+    })();
   });
 }
 
@@ -4255,61 +4376,50 @@ function createServerAudioStreamingSession(
 }
 
 /**
- * Botão "Testar voz": testa PRIMEIRO o caminho novo (TTS do servidor + elemento <audio> reutilizável)
- * e só recorre ao speechSynthesis nativo (frase real curta) se o servidor ou play() falhar.
+ * Botão "Testar voz": testa EXATAMENTE o caminho nativo speechSynthesis com lang pt-BR
+ * (espera voiceschanged, escolhe pt-BR -> pt-PT -> qualquer pt, lista vozes pt no Log e erro completo se falhar).
  */
 export function testSaraVoice(phrase = 'Olá, eu sou a Sara'): void {
   if (typeof window === 'undefined') return;
   const cleanText = String(phrase || 'Olá, eu sou a Sara').trim();
 
-  // Desbloqueia o elemento <audio> reutilizável SINCRONAMENTE dentro do clique antes do fetch assíncrono!
-  unlockMobileAudio(true);
-
   if (sharedTtsTestAbort) {
     stopSharedTtsAudioElement();
   }
+  stopSharedTtsAudioElement();
 
-  const controller = new AbortController();
   let cancelled = false;
   sharedTtsTestAbort = () => {
     cancelled = true;
     try {
-      controller.abort();
+      if ('speechSynthesis' in window) window.speechSynthesis.cancel();
     } catch {
       // ignore
     }
   };
 
-  // Reinicia contador para refletir corretamente o teste atual (0/1 em cache HIT ou 1/1 no servidor)
+  ttsLastEngine = 'native';
   ttsCallsThisTurn = 0;
-
   pushTtsDiagnostic(
     'info',
-    `Teste de voz iniciado (cache → servidor → <audio>): "${cleanText}"${saraSilenciada ? ' (aviso: Sara silenciada)' : ''}`
+    `Teste voz nativa pt-BR iniciado: "${cleanText}"${saraSilenciada ? ' (aviso: Sara silenciada)' : ''}`
   );
 
   void (async () => {
     try {
-      const res = await requestServerTtsAudio(cleanText, controller.signal);
-      if (cancelled) return;
-      if (res.ok && res.blobUrl) {
-        const playRes = await playBlobOnSharedAudioElement(
-          res.blobUrl,
-          res.sizeKb || 0,
-          cleanText,
-          () => !cancelled
-        );
-        if (playRes.played || cancelled) return;
-        pushTtsDiagnostic('warn', `Servidor gerou áudio mas play() falhou (${playRes.reason}); a tentar fallback.`);
-      } else if (res.error === 'aborted') {
-        return;
-      }
-
-      if (!cancelled) {
-        const fbRes = await speakRealSentenceNativeFallback(cleanText, () => !cancelled);
-        if (!fbRes.played && !cancelled) {
-          pushTtsDiagnostic('error', `Teste falhou em ambos os caminhos (servidor + nativo: ${fbRes.reason}).`);
+      const fbRes = await speakRealSentenceNativeFallback(
+        cleanText,
+        () => !cancelled,
+        (playing) => {
+          if (!cancelled) speakingStateListener?.(playing);
         }
+      );
+      if (!fbRes.played && !cancelled) {
+        const allVoices = getAllSpeechVoicesSafe();
+        pushTtsDiagnostic(
+          'error',
+          `Teste voz nativa pt-BR falhou: ${fbRes.reason} | vozes (${allVoices.length}): ${formatPtVoicesForLog(allVoices)}`
+        );
       }
     } finally {
       if (!cancelled) {
@@ -5939,49 +6049,56 @@ export function startContinuousVoiceRecognition(options: {
 let cachedFemaleVoice: SpeechSynthesisVoice | null = null;
 let voicesListenerRegistered = false;
 
-function pickBestFemalePortugueseVoice(): SpeechSynthesisVoice | null {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
-  let voices: SpeechSynthesisVoice[] = [];
-  try {
-    voices = window.speechSynthesis.getVoices() || [];
-  } catch {
-    return cachedFemaleVoice;
-  }
-  if (!voices.length) return cachedFemaleVoice;
-
-  const ptVoices = voices.filter((v) => String(v.lang || '').toLowerCase().startsWith('pt'));
-  if (!ptVoices.length) {
-    // Sem voz em português disponível: devolve null para usar a voz padrão sem travar
-    return null;
-  }
-
-  const googleFemale = ptVoices.find(
+function pickPreferredVoiceFromList(pool: SpeechSynthesisVoice[]): SpeechSynthesisVoice {
+  const googleFemale = pool.find(
     (v) =>
       /google/i.test(v.name) &&
       !/male|duarte|antonio|antónio|daniel|pedro/i.test(v.name)
   );
-  if (googleFemale) {
-    cachedFemaleVoice = googleFemale;
-    return cachedFemaleVoice;
-  }
+  if (googleFemale) return googleFemale;
 
-  const preferredFemale = ptVoices.find((v) =>
+  const preferredFemale = pool.find((v) =>
     /francisca|raquel|maria|joana|luciana|vitoria|vitória|camila|ines|inês|fernanda|helena|female/i.test(
       v.name
     )
   );
-  if (preferredFemale) {
-    cachedFemaleVoice = preferredFemale;
+  if (preferredFemale) return preferredFemale;
+
+  const nonMale = pool.find(
+    (v) => !/duarte|antonio|antónio|daniel|pedro|ricardo|tiago|male/i.test(v.name)
+  );
+  return nonMale || pool[0];
+}
+
+function pickBestFemalePortugueseVoice(
+  providedVoices?: SpeechSynthesisVoice[]
+): SpeechSynthesisVoice | null {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
+  const voices = providedVoices && providedVoices.length > 0
+    ? providedVoices
+    : getAllSpeechVoicesSafe();
+  if (!voices.length) return cachedFemaleVoice;
+
+  const ptBrVoices = voices.filter((v) => normalizeVoiceLangTag(v.lang).startsWith('pt-br'));
+  if (ptBrVoices.length > 0) {
+    cachedFemaleVoice = pickPreferredVoiceFromList(ptBrVoices);
     return cachedFemaleVoice;
   }
 
-  const ptPt = ptVoices.find((v) => String(v.lang || '').toLowerCase().startsWith('pt-pt'));
-  const nonMale = ptVoices.find(
-    (v) => !/duarte|antonio|antónio|daniel|pedro|ricardo|tiago|male/i.test(v.name)
-  );
+  const ptPtVoices = voices.filter((v) => normalizeVoiceLangTag(v.lang).startsWith('pt-pt'));
+  if (ptPtVoices.length > 0) {
+    cachedFemaleVoice = pickPreferredVoiceFromList(ptPtVoices);
+    return cachedFemaleVoice;
+  }
 
-  cachedFemaleVoice = ptPt || nonMale || ptVoices[0];
-  return cachedFemaleVoice;
+  const anyPtVoices = voices.filter((v) => normalizeVoiceLangTag(v.lang).startsWith('pt'));
+  if (anyPtVoices.length > 0) {
+    cachedFemaleVoice = pickPreferredVoiceFromList(anyPtVoices);
+    return cachedFemaleVoice;
+  }
+
+  cachedFemaleVoice = null;
+  return null;
 }
 
 function ensureVoicesLoadedListener(): void {
@@ -5992,8 +6109,14 @@ function ensureVoicesLoadedListener(): void {
   try {
     pickBestFemalePortugueseVoice();
     const onVoices = () => {
-      pickBestFemalePortugueseVoice();
-      pushTtsDiagnostic('info', 'Lista de vozes atualizada (voiceschanged).');
+      const voices = getAllSpeechVoicesSafe();
+      const chosen = pickBestFemalePortugueseVoice(voices);
+      pushTtsDiagnostic(
+        'info',
+        `voiceschanged (${voices.length} vozes) | escolhida: ${
+          chosen ? `${chosen.name} (${chosen.lang})` : 'nenhuma pt'
+        } | pt: ${formatPtVoicesForLog(voices)}`
+      );
     };
     if (typeof window.speechSynthesis.addEventListener === 'function') {
       window.speechSynthesis.addEventListener('voiceschanged', onVoices);
@@ -6470,7 +6593,7 @@ export function speakAsSara(
       const safeBaseRate = isMobile
         ? Math.min(1.12, Math.max(0.95, customBaseRate))
         : customBaseRate;
-      utterance.lang = 'pt-PT';
+      utterance.lang = 'pt-BR';
       utterance.rate =
         period === 'night'
           ? Math.max(0.9, safeBaseRate - 0.03)
@@ -6484,7 +6607,6 @@ export function speakAsSara(
 
       if (voice) {
         utterance.voice = voice;
-        utterance.lang = voice.lang || 'pt-PT';
       }
 
       anchorUtterance(utterance);
@@ -6969,7 +7091,7 @@ export function createStreamingSpeechSession(
     const safeBaseRate = isMobile
       ? Math.min(1.12, Math.max(0.95, customBaseRate))
       : customBaseRate;
-    utterance.lang = 'pt-PT';
+    utterance.lang = 'pt-BR';
     utterance.rate =
       period === 'night'
         ? Math.max(0.9, safeBaseRate - 0.03)
@@ -6982,7 +7104,6 @@ export function createStreamingSpeechSession(
     utterance.volume = 1;
     if (voice) {
       utterance.voice = voice;
-      utterance.lang = voice.lang || 'pt-PT';
     }
     return utterance;
   };
@@ -7321,13 +7442,12 @@ function speakNextReadingChunk(mySeq: number): void {
   currentUtteranceNormalized = normalizeForRepeatCheck(chunk);
   recordSpokenEcho(chunk);
   const utter = new SpeechSynthesisUtterance(chunk);
-  utter.lang = 'pt-PT';
+  utter.lang = 'pt-BR';
   utter.rate = customBaseRate;
   utter.pitch = 1.03;
   const voice = pickBestFemalePortugueseVoice();
   if (voice) {
     utter.voice = voice;
-    utter.lang = voice.lang;
   }
 
   let settled = false;
