@@ -573,7 +573,7 @@ REGRAS ESTRITAS:
 - RESPOSTAS SEMPRE VARIADAS E ZERO REPETIÇÕES: varia o tamanho e as aberturas. Se perguntarem algo parecido 2 vezes, responde SEMPRE diferente.
 - HUMOR HUMANO LEVE: quando apropriado, usa humor leve e educado (nunca em temas sérios como trabalho, dinheiro, saúde ou crises). Se o utilizador estiver cansado ou triste, dá apoio com empatia.
 - PROIBIDO repetir o nome do utilizador em todas as frases e PROIBIDO chamar "chefe".
-- VOZ CURTA vs ECRÃ RICO (NUNCA MODO CRU): o modo de voz curta aplica-se APENAS a <JARVIS_SPEAK> (1 a 3 frases curtas e naturais, começando a 1ª em <= 12 palavras terminada em ".", SEM ler fórmulas, tabelas nem código em voz alta). Já no ecrã (<JARVIS_REPLY> e <JARVIS_ACTIONS>) entrega SEMPRE profundidade profissional completa: painéis/colunas, conceitos, fórmulas, passos, exemplos numéricos, diagramas e imagens quando o tema pedir!
+- VOZ CURTA vs ECRÃ RICO (NUNCA MODO CRU): o modo de voz curta aplica-se APENAS a <JARVIS_SPEAK> (1 a 3 frases curtas e naturais, começando a 1ª em <= 12 palavras terminada em "."). NÃO leias tabelas, código nem painéis inteiros. Quando uma fórmula for CENTRAL para a resposta (ex.: Lei de Ohm, potência, área), LÊ-A integrada na fala com pausa natural e por extenso em português sem símbolos crus ("V igual a R vezes I, onde V é a tensão, R a resistência e I a corrente"; se houver cálculo: "I igual a V sobre R, duzentos e vinte sobre quarenta e quatro, igual a cinco amperes"; usa "sobre", "ao quadrado", "ao cubo", "raiz quadrada de", "ohms", "amperes", "volts", "watts", "delta", "pi", "aproximadamente igual a", "diferente de", "menor ou igual a", "maior ou igual a"). Já no ecrã (<JARVIS_REPLY> e <JARVIS_ACTIONS>) entrega SEMPRE profundidade profissional completa: painéis/colunas, conceitos, fórmulas escritas normalmente, passos, exemplos numéricos, diagramas e imagens quando o tema pedir!
 - LOCALIZAÇÃO E CLIMA APENAS QUANDO PEDIDO: NUNCA menciones Inhambane, clima ou cidade se o utilizador não perguntar. ZERO dados falsos/inventados.
 - ASSISTENTE UNIVERSAL: ajuda em qualquer profissão, negócio, estudos ou dia a dia. NUNCA menciones eletricidade se o utilizador não pedir.
 - 3 níveis de explicação: simples (como para uma criança de 10 anos), médio (claro e prático com exemplo), complexo/técnico (professor universitário, explicando termos técnicos de forma simples).
@@ -599,8 +599,8 @@ REGRAS ESTRITAS:
 
 export const SARA_JARVIS_STREAM_PROTOCOL = `${SARA_JARVIS_SYSTEM_PROMPT}
 
-FORMATO DE STREAMING OBRIGATÓRIO (FALA CURTA + ECRÃ RICO):
-<JARVIS_SPEAK>Resumo falado curto e natural (1 a 3 frases fáceis, 1ª frase <= 12 palavras terminada em ".", SEM ler fórmulas, tabelas nem código em voz alta)</JARVIS_SPEAK>
+FORMATO DE STREAMING OBRIGATÓRIO (FALA CURTA + FÓRMULA CENTRAL POR EXTENSO + ECRÃ RICO):
+<JARVIS_SPEAK>Resumo falado curto e natural (1 a 3 frases fáceis, 1ª frase <= 12 palavras terminada em "."). Se uma fórmula for central, lê-a integrada com pausa natural por extenso sem símbolos crus (ex.: "V igual a R vezes I"; se houver cálculo, fórmula, substituição curta e resultado com unidade). Não leias tabelas, código nem painéis inteiros.</JARVIS_SPEAK>
 <JARVIS_CHAT>Resumo curto de apoio</JARVIS_CHAT>
 <JARVIS_REPLY>Texto humano limpo e completo para o ecrã (NUNCA encurtar perguntas técnicas para 1 linha)</JARVIS_REPLY>
 <JARVIS_ACTIONS>[{"type":"show_explanation|show_math|show_svg|show_3d|generate_image|..."}]</JARVIS_ACTIONS>
@@ -1598,17 +1598,352 @@ export async function transcribeAudioEdge(apiKeysInput, body = {}) {
 }
 
 const EDGE_TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
-const EDGE_MAX_TTS_CHARS = 900;
+const EDGE_MAX_TTS_CHARS = 950;
+const EDGE_TRUSTED_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
+const EDGE_WIN_EPOCH = 11644473600n;
+const EDGE_COPYRIGHT = 'Copyright (C) Microsoft Corporation. All rights reserved.';
+const EDGE_SWAP_FIRST = { swappedWord: 0xEF0569FB, swappedSum: 0x76F50F34, swappedProduct: 0xC3EFEA97 };
+const EDGE_SWAP_SECOND = { swappedWord: 0xC31713DB, swappedSum: 0x1881CE3C, swappedProduct: 0x35BD1EC9 };
+const EDGE_MIX_FIRST = [0xCF98B111, 0x87085B9F, 0x12CEB96D, 0x257E1D83];
+const EDGE_MIX_SECOND = [0xA27416F5, 0xD38396FF, 0x7C932B89, 0xBFA49F69];
+const ALLOWED_EDGE_VOICES = new Set([
+  'pt-BR-FranciscaNeural',
+  'pt-PT-RaquelNeural',
+  'pt-BR-AntonioNeural',
+  'pt-PT-DuarteNeural',
+]);
+const DEFAULT_EDGE_VOICE = 'pt-BR-FranciscaNeural';
+
+function edgeSwapHalves(v) {
+  return ((v << 16) | (v >>> 16)) >>> 0;
+}
+function edgeSwapTerm(word, key, m) {
+  const sum = Math.imul(word, key) + Math.imul(edgeSwapHalves(word), m.swappedWord);
+  const product = Math.imul(edgeSwapHalves(sum), m.swappedSum) >>> 0;
+  return (Math.imul(edgeSwapHalves(product), m.swappedProduct) + product) >>> 0;
+}
+function edgeSwapAndMul(val, ms) {
+  for (const m of ms) {
+    val = Math.imul(edgeSwapHalves(val), m) >>> 0;
+  }
+  return val;
+}
+function edgeToUpperHex(bytes) {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+}
+async function generateEdgeSecMsGecV2() {
+  const ticksBase = BigInt(Math.floor(Date.now() / 1000)) + EDGE_WIN_EPOCH;
+  const ticks = (ticksBase - (ticksBase % 300n)) * 10000000n;
+  const message = new TextEncoder().encode(EDGE_COPYRIGHT + ticks.toString() + EDGE_TRUSTED_TOKEN);
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', message));
+  const dv = new DataView(digest.buffer, digest.byteOffset, digest.byteLength);
+  const firstKey = (dv.getUint32(0, true) | 1) >>> 0;
+  const secondKey = (dv.getUint32(4, true) | 1) >>> 0;
+  const padded = new Uint8Array(Math.ceil(message.length / 8) * 8);
+  padded.set(message);
+  const words = new DataView(padded.buffer);
+  let swapSum = 0;
+  let lastSwap = 0;
+  let mix = 0;
+  let mixSum = 0;
+  for (let offset = 0; offset < padded.length; offset += 8) {
+    const w1 = words.getUint32(offset, true);
+    const w2 = words.getUint32(offset + 4, true);
+    const fs = edgeSwapTerm(w1, firstKey, EDGE_SWAP_FIRST);
+    lastSwap = edgeSwapTerm(w2, secondKey, EDGE_SWAP_SECOND);
+    swapSum = (swapSum + fs + lastSwap) >>> 0;
+    mix = edgeSwapAndMul(Math.imul(mix + w1, firstKey), EDGE_MIX_FIRST);
+    mixSum = (mixSum + mix) >>> 0;
+    mix = edgeSwapAndMul(Math.imul(mix + w2, secondKey), EDGE_MIX_SECOND);
+    mixSum = (mixSum + mix) >>> 0;
+  }
+  const checksum = new Uint8Array(8);
+  const cv = new DataView(checksum.buffer);
+  cv.setUint32(0, lastSwap ^ mix, true);
+  cv.setUint32(4, swapSum ^ mixSum, true);
+  return `${edgeToUpperHex(checksum)}-${edgeToUpperHex(digest)}`;
+}
+
+function escapeEdgeXml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function convertMathForSpeechPtEdge(raw) {
+  let s = String(raw || '');
+  if (!s) return '';
+  s = s.replace(/\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}/g, '$1 sobre $2');
+  s = s.replace(/\\sqrt\s*\{([^{}]+)\}/g, 'raiz quadrada de $1');
+  s = s.replace(/\\times|\\cdot/g, ' vezes ');
+  s = s.replace(/\\div/g, ' dividido por ');
+  s = s.replace(/\\approx/g, ' aproximadamente igual a ');
+  s = s.replace(/\\neq|\\ne/g, ' diferente de ');
+  s = s.replace(/\\leq|\\le/g, ' menor ou igual a ');
+  s = s.replace(/\\geq|\\ge/g, ' maior ou igual a ');
+  s = s.replace(/\\pm/g, ' mais ou menos ');
+  s = s.replace(/\\Delta/g, 'delta ');
+  s = s.replace(/\\pi/g, 'pi ');
+  s = s.replace(/\\Omega/g, 'ohms');
+  s = s.replace(/\\omega/g, 'ómega ');
+  s = s.replace(/\\theta/g, 'teta ');
+  s = s.replace(/\\lambda/g, 'lambda ');
+  s = s.replace(/\\alpha/g, 'alfa ');
+  s = s.replace(/\\beta/g, 'beta ');
+  s = s.replace(/\\mu/g, 'micro ');
+  s = s.replace(/\\rho/g, 'rô ');
+  s = s.replace(/\\phi|\\Phi/g, 'fi ');
+  s = s.replace(/√\s*\(([^)]+)\)/g, 'raiz quadrada de $1');
+  s = s.replace(/√\s*([A-Za-z0-9]+)/g, 'raiz quadrada de $1');
+  s = s.replace(/([A-Za-z0-9\u00C0-\u00FF)])\s*²/g, '$1 ao quadrado');
+  s = s.replace(/([A-Za-z0-9\u00C0-\u00FF)])\s*³/g, '$1 ao cubo');
+  s = s.replace(/([A-Za-z0-9\u00C0-\u00FF)])\s*\^\s*2\b/g, '$1 ao quadrado');
+  s = s.replace(/([A-Za-z0-9\u00C0-\u00FF)])\s*\^\s*3\b/g, '$1 ao cubo');
+  s = s.replace(/([A-Za-z0-9\u00C0-\u00FF)])\s*\^\s*(\{[^}]+\}|[A-Za-z0-9]+)/g, (_, base, exp) => `${base} elevado a ${String(exp).replace(/[{}]/g, '')}`);
+  s = s.replace(/≈/g, ' aproximadamente igual a ');
+  s = s.replace(/≠/g, ' diferente de ');
+  s = s.replace(/≤|<=/g, ' menor ou igual a ');
+  s = s.replace(/≥|>=/g, ' maior ou igual a ');
+  s = s.replace(/±/g, ' mais ou menos ');
+  s = s.replace(/Δ/g, 'delta ');
+  s = s.replace(/π/g, 'pi ');
+  s = s.replace(/ω/g, 'ómega ');
+  s = s.replace(/λ/g, 'lambda ');
+  s = s.replace(/θ/g, 'teta ');
+  s = s.replace(/α/g, 'alfa ');
+  s = s.replace(/β/g, 'beta ');
+  s = s.replace(/ρ/g, 'rô ');
+  s = s.replace(/φ|Φ/g, 'fi ');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*kΩ\b/gi, '$1 quiloohms');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*MΩ\b/g, '$1 megaohms');
+  s = s.replace(/kΩ/gi, 'quiloohms');
+  s = s.replace(/MΩ/g, 'megaohms');
+  s = s.replace(/Ω/g, ' ohms');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*kWh\b/gi, '$1 quilowatts-hora');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*mA\b/g, '$1 miliamperes');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*kV\b/g, '$1 quilovolts');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*mV\b/g, '$1 milivolts');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*kW\b/g, '$1 quilowatts');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*MW\b/g, '$1 megawatts');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*μF\b|\b(\d+(?:[.,]\d+)?)\s*uF\b/g, '$1$2 microfarads');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*kHz\b/gi, '$1 quilo-hertz');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*MHz\b/gi, '$1 mega-hertz');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*Hz\b/gi, '$1 hertz');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*V(?![A-Za-zÀ-ÿ])/g, '$1 volts');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*A(?![A-Za-zÀ-ÿ])/g, '$1 amperes');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*W(?![A-Za-zÀ-ÿ])/g, '$1 watts');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*J(?![A-Za-zÀ-ÿ])/g, '$1 joules');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*N(?![A-Za-zÀ-ÿ])/g, '$1 newtons');
+  s = s.replace(/μ/g, 'micro ');
+  s = s.replace(/\b([A-Za-z0-9]+)\s*\/\s*([A-Za-z0-9]+)\b/g, (full, a, b) => {
+    const low = `${a}/${b}`.toLowerCase();
+    if (low === 'km/h') return `${a} quilómetros por hora`;
+    if (low === 'm/s') return 'metros por segundo';
+    if (low === 's/n' || low === 'e/ou') return full;
+    const isMath =
+      (/^\d+$/.test(a) && /^\d+$/.test(b)) ||
+      (/^[A-Za-z][0-9]?$/.test(a) && /^[A-Za-z0-9][0-9]?$/.test(b)) ||
+      (/^\d+$/.test(a) && /^[A-Z][0-9]?$/.test(b));
+    return isMath ? `${a} sobre ${b}` : full;
+  });
+  s = s.replace(/×|·/g, ' vezes ');
+  s = s.replace(/÷/g, ' dividido por ');
+  s = s.replace(/([A-Za-z0-9)])\s*\*\s*([A-Za-z0-9(])/g, '$1 vezes $2');
+  s = s.replace(/\b([A-Z0-9])\s+[xX]\s+([A-Z0-9])\b/g, '$1 vezes $2');
+  s = s.replace(/\b([a-z])\s+x\s+([a-z])\b/g, '$1 vezes $2');
+  s = s.replace(/=/g, ' igual a ');
+  s = s.replace(/\+/g, ' mais ');
+  s = s.replace(/−/g, ' menos ');
+  return s;
+}
 
 function sanitizeEdgeTtsText(rawText) {
-  return String(rawText || '')
+  let s = String(rawText || '')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/<[^>]+>/g, ' ')
     .replace(/`[^`]*`/g, ' ')
-    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/https?:\/\/\S+/gi, ' ');
+  s = convertMathForSpeechPtEdge(s);
+  return s
+    .replace(/[$\\{}[\]|_*~#]+/g, ' ')
     .replace(/\s+/g, ' ')
+    .replace(/\s+([,.;:!?])/g, '$1')
     .trim()
     .slice(0, EDGE_MAX_TTS_CHARS);
+}
+
+function bytesToBase64Edge(bytes) {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function synthesizeEdgeVoiceWorker(text, voiceName, timeoutMs = 8000) {
+  const safeVoice = ALLOWED_EDGE_VOICES.has(voiceName) ? voiceName : DEFAULT_EDGE_VOICE;
+  const langMatch = /^([a-z]{2}-[A-Z]{2})/.exec(safeVoice);
+  const voiceLang = langMatch ? langMatch[1] : 'pt-BR';
+  const secMsGec = await generateEdgeSecMsGecV2();
+  const connId = crypto.randomUUID().replace(/-/g, '');
+  const reqId = crypto.randomUUID().replace(/-/g, '');
+  const qs = `TrustedClientToken=${EDGE_TRUSTED_TOKEN}&Sec-MS-GEC=${secMsGec}&Sec-MS-GEC-Version=2-143.0.3650.96&ConnectionId=${connId}`;
+  const httpUrl = `https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?${qs}`;
+
+  const t0 = Date.now();
+  const upgradeResp = await fetch(httpUrl, {
+    headers: {
+      Upgrade: 'websocket',
+      Origin: 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0',
+    },
+  });
+  const ws = upgradeResp?.webSocket;
+  if (!ws) {
+    throw new Error(`Edge TTS WS upgrade falhou (HTTP ${upgradeResp?.status || 'ERR'}).`);
+  }
+  ws.accept();
+
+  const audioChunks = [];
+  let totalBytes = 0;
+  const decoder = new TextDecoder();
+  const audioDelim = 'Path:audio\r\n';
+
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+      if (err) reject(err);
+      else resolve();
+    };
+    const timer = setTimeout(() => {
+      finish(new Error(`Edge TTS timeout após ${timeoutMs}ms (${safeVoice})`));
+    }, timeoutMs);
+
+    ws.addEventListener('message', (ev) => {
+      if (typeof ev.data === 'string') {
+        if (ev.data.includes('Path:turn.end')) {
+          finish(null);
+        }
+        return;
+      }
+      const bytes =
+        ev.data instanceof ArrayBuffer
+          ? new Uint8Array(ev.data)
+          : ArrayBuffer.isView(ev.data)
+          ? new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength)
+          : null;
+      if (!bytes || bytes.length < 4) return;
+      const headerLen = (bytes[0] << 8) | bytes[1];
+      const headerEnd = 2 + headerLen;
+      if (headerEnd <= bytes.length) {
+        const hdr = decoder.decode(bytes.subarray(2, headerEnd));
+        if (hdr.includes('Path:audio')) {
+          const payload = bytes.subarray(headerEnd);
+          if (payload.length > 0) {
+            audioChunks.push(payload);
+            totalBytes += payload.length;
+          }
+          return;
+        }
+      }
+      const rawTxt = decoder.decode(bytes.subarray(0, Math.min(bytes.length, 300)));
+      const idx = rawTxt.indexOf(audioDelim);
+      if (idx >= 0) {
+        const start = idx + audioDelim.length;
+        const payload = bytes.subarray(start);
+        if (payload.length > 0) {
+          audioChunks.push(payload);
+          totalBytes += payload.length;
+        }
+      }
+    });
+    ws.addEventListener('close', () => {
+      if (!settled) {
+        if (totalBytes > 512) finish(null);
+        else finish(new Error(`Edge TTS (${safeVoice}) fechou antes de turn.end.`));
+      }
+    });
+    ws.addEventListener('error', () => {
+      finish(new Error(`Edge TTS (${safeVoice}) erro no WebSocket.`));
+    });
+
+    const ts = new Date().toISOString();
+    ws.send(
+      `X-Timestamp:${ts}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}`
+    );
+    const ssml = `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${voiceLang}"><voice name="${safeVoice}">${escapeEdgeXml(text)}</voice></speak>`;
+    ws.send(
+      `X-RequestId:${reqId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${ts}\r\nPath:ssml\r\n\r\n${ssml}`
+    );
+  });
+
+  if (totalBytes < 256) {
+    throw new Error(`Edge TTS (${safeVoice}) devolveu áudio vazio.`);
+  }
+  const merged = new Uint8Array(totalBytes);
+  let pos = 0;
+  for (const c of audioChunks) {
+    merged.set(c, pos);
+    pos += c.length;
+  }
+  return {
+    ok: true,
+    provider: 'edge',
+    audioBase64: bytesToBase64Edge(merged),
+    mimeType: 'audio/mpeg',
+    sizeKb: Number((totalBytes / 1024).toFixed(1)),
+    voice: safeVoice,
+    model: `edge-tts:${safeVoice}`,
+    elapsedMs: Date.now() - t0,
+  };
+}
+
+async function synthesizeEdgeTtsCloudflare(body) {
+  const text = sanitizeEdgeTtsText(body?.text || '');
+  if (!text) {
+    const err = new Error('Texto vazio para síntese de voz.');
+    err.status = 400;
+    err.rawApiError = err.message;
+    throw err;
+  }
+  const requestedVoice = String(body?.voice || '').trim();
+  const preferredVoice = ALLOWED_EDGE_VOICES.has(requestedVoice)
+    ? requestedVoice
+    : DEFAULT_EDGE_VOICE;
+  const altVoice =
+    preferredVoice === 'pt-PT-RaquelNeural' ? 'pt-BR-FranciscaNeural' : 'pt-PT-RaquelNeural';
+  const attempts = [];
+  let lastError = null;
+  for (const [idx, v] of [preferredVoice, altVoice].entries()) {
+    const timeoutMs = v === 'pt-PT-RaquelNeural' && idx === 0 ? 4500 : 8000;
+    try {
+      const res = await synthesizeEdgeVoiceWorker(text, v, timeoutMs);
+      attempts.push({ model: res.model, ok: true, sizeKb: res.sizeKb, elapsedMs: res.elapsedMs });
+      return { ...res, attempts };
+    } catch (err) {
+      const msg = String(err?.message || err || 'Erro Edge TTS');
+      lastError = msg;
+      attempts.push({ model: `edge-tts:${v}`, ok: false, error: msg });
+    }
+  }
+  const err = new Error(lastError || 'Falha no Edge TTS.');
+  err.status = 502;
+  err.rawApiError = err.message;
+  err.modelTried = `edge-tts:${preferredVoice}`;
+  err.diagnostics = { modelTried: err.modelTried, attempts };
+  throw err;
 }
 
 function extractEdgeInteractionAudio(parsed) {
@@ -1643,6 +1978,11 @@ function extractEdgeInteractionAudio(parsed) {
 }
 
 export async function synthesizeSpeechEdge(apiKeys, body) {
+  const provider = String(body?.provider || 'edge').trim().toLowerCase();
+  if (provider !== 'gemini') {
+    return synthesizeEdgeTtsCloudflare(body);
+  }
+
   const text = sanitizeEdgeTtsText(body?.text || '');
   if (!text) {
     const err = new Error('Texto vazio para síntese de voz.');
@@ -1651,7 +1991,7 @@ export async function synthesizeSpeechEdge(apiKeys, body) {
     throw err;
   }
 
-  const requestedVoice = String(body?.voice || 'Kore').trim() || 'Kore';
+  const requestedVoice = String(body?.geminiVoice || body?.voice || 'Kore').trim() || 'Kore';
   const requestedLang = String(body?.lang || 'pt-PT').trim() || 'pt-PT';
   const attempts = [];
   let lastErrorText = '';
@@ -1662,15 +2002,13 @@ export async function synthesizeSpeechEdge(apiKeys, body) {
   const callTtsOnce = async (apiKey, model, minimalConfig) => {
     const url = 'https://generativelanguage.googleapis.com/v1beta/interactions';
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20000);
+    const timer = setTimeout(() => controller.abort(), 12000);
     const payload = minimalConfig
       ? {
           model,
           input: text,
           response_format: { type: 'audio' },
-          generation_config: {
-            speech_config: [{ voice: requestedVoice }],
-          },
+          generation_config: { speech_config: [{ voice: requestedVoice }] },
           store: false,
         }
       : {
@@ -1689,16 +2027,10 @@ export async function synthesizeSpeechEdge(apiKeys, body) {
           ],
           response_format: { type: 'audio' },
           generation_config: {
-            speech_config: [
-              {
-                language: requestedLang,
-                voice: requestedVoice,
-              },
-            ],
+            speech_config: [{ language: requestedLang, voice: requestedVoice }],
           },
           store: false,
         };
-
     try {
       const resp = await fetch(url, {
         method: 'POST',
@@ -1728,23 +2060,12 @@ export async function synthesizeSpeechEdge(apiKeys, body) {
       const parsed = safeParseJson(rawText);
       const audio = extractEdgeInteractionAudio(parsed);
       if (!audio || !audio.data) {
-        return {
-          ok: false,
-          status: 502,
-          error: `Modelo ${model} respondeu sem dados de áudio.`,
-          authErr: false,
-        };
+        return { ok: false, status: 502, error: `Modelo ${model} respondeu sem dados de áudio.`, authErr: false };
       }
       const cleanBase64 = audio.data.replace(/^data:audio\/[^;]+;base64,/i, '').replace(/\s+/g, '');
       const approxBytes = Math.floor((cleanBase64.length * 3) / 4);
       const sizeKb = Number((approxBytes / 1024).toFixed(1));
-      return {
-        ok: true,
-        status: resp.status,
-        audioBase64: cleanBase64,
-        mimeType: audio.mimeType || 'audio/wav',
-        sizeKb,
-      };
+      return { ok: true, status: resp.status, audioBase64: cleanBase64, mimeType: audio.mimeType || 'audio/wav', sizeKb };
     } catch (fetchErr) {
       return {
         ok: false,
@@ -1767,6 +2088,7 @@ export async function synthesizeSpeechEdge(apiKeys, body) {
           attempts.push({ model, minimalConfig, ok: true, sizeKb: res.sizeKb, mimeType: res.mimeType });
           return {
             ok: true,
+            provider: 'gemini',
             audioBase64: res.audioBase64,
             mimeType: res.mimeType,
             sizeKb: res.sizeKb,
@@ -1779,22 +2101,9 @@ export async function synthesizeSpeechEdge(apiKeys, body) {
         lastErrorText = res.error || `HTTP ${lastStatus}`;
         isAuthFailure = Boolean(res.authErr);
         attempts.push({ model, minimalConfig, ok: false, status: lastStatus, error: lastErrorText });
-        if (isAuthFailure) break;
         const lower = lastErrorText.toLowerCase();
-        const isQuotaErr =
-          lastStatus === 429 ||
-          lower.includes('429') ||
-          lower.includes('resource_exhausted') ||
-          lower.includes('quota') ||
-          lower.includes('rate limit');
-        if (isQuotaErr) {
-          const qErr = new Error(lastErrorText || 'Quota TTS esgotada (HTTP 429).');
-          qErr.status = 429;
-          qErr.isQuotaError = true;
-          qErr.rawApiError = qErr.message;
-          qErr.modelTried = model;
-          qErr.diagnostics = { modelTried: model, attempts };
-          throw qErr;
+        if (isAuthFailure || lastStatus === 429 || lower.includes('quota') || lower.includes('resource_exhausted')) {
+          break;
         }
         const isSchemaErr =
           !minimalConfig &&
@@ -1807,17 +2116,29 @@ export async function synthesizeSpeechEdge(apiKeys, body) {
       }
       if (!isAuthFailure) break;
     }
-    if (isAuthFailure) break;
+    if (isAuthFailure || lastStatus === 429) break;
   }
 
-  const err = new Error(lastErrorText || 'Falha ao gerar voz no servidor.');
-  err.status = isAuthFailure ? 401 : lastStatus || 502;
-  err.isAuthError = isAuthFailure;
-  err.isQuotaError = lastStatus === 429;
-  err.rawApiError = err.message;
-  err.modelTried = lastModel;
-  err.diagnostics = { modelTried: lastModel, attempts };
-  throw err;
+  // Fallback imediato para Edge TTS na mesma resposta se Gemini opcional falhar
+  try {
+    const edgeFallback = await synthesizeEdgeTtsCloudflare({
+      text,
+      voice: body?.edgeVoice || DEFAULT_EDGE_VOICE,
+    });
+    return {
+      ...edgeFallback,
+      fallbackFrom: 'gemini',
+      geminiError: lastErrorText || `HTTP ${lastStatus}`,
+      attempts: [...attempts, ...(edgeFallback.attempts || [])],
+    };
+  } catch (edgeErr) {
+    const err = new Error(edgeErr?.message || lastErrorText || 'Falha ao gerar voz.');
+    err.status = 502;
+    err.rawApiError = err.message;
+    err.modelTried = lastModel || 'edge-tts';
+    err.diagnostics = { modelTried: err.modelTried, attempts: [...attempts, ...(edgeErr?.diagnostics?.attempts || [])] };
+    throw err;
+  }
 }
 
 

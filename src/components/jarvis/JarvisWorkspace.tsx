@@ -147,10 +147,13 @@ import {
   pauseSaraSpeech,
   pauseVoiceReading,
   reconstructDistortedVoiceInput,
-  resetTtsQuotaPause,
+  getEdgeTtsVoicePreference,
+  getTtsProviderPreference,
   resumePausedSaraSpeech,
   resumeVoiceReading,
+  setEdgeTtsVoicePreference,
   setRealAudioStartListener,
+  setTtsProviderPreference,
   speakAsSara,
   startVoiceReading,
   stopVoiceReading,
@@ -160,7 +163,9 @@ import {
   isSaraCallMode,
   isSecureContextForMic,
   unlockMobileAudio,
+  type EdgeTtsVoice,
   type TtsDiagnosticEntry,
+  type TtsProvider,
   type TtsStatusSnapshot,
   type VoiceCommandAction,
   type VoiceReadingStatus,
@@ -5697,6 +5702,58 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                         </button>
                       ))}
                     </div>
+                    <div className="pt-2 border-t border-cyan-500/20 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-cyan-200">Motor de Voz</span>
+                        <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/40 text-emerald-300">
+                          {ttsStatus.provider === 'edge' ? 'Sem Quota 429' : 'Gemini Opcional'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(
+                          [
+                            { id: 'pt-BR-FranciscaNeural', label: 'Francisca (Rápida)' },
+                            { id: 'pt-PT-RaquelNeural', label: 'Raquel (PT-PT)' },
+                          ] as Array<{ id: EdgeTtsVoice; label: string }>
+                        ).map((v) => (
+                          <button
+                            key={v.id}
+                            type="button"
+                            onClick={() => {
+                              setTtsProviderPreference('edge');
+                              setEdgeTtsVoicePreference(v.id);
+                              setTtsStatus(getTtsStatusSnapshot());
+                              onNotify(`Voz principal: ${v.label} (Edge TTS sem quota)`);
+                            }}
+                            className={`px-2 py-1.5 rounded-lg border text-[10px] font-semibold transition cursor-pointer ${
+                              ttsStatus.provider === 'edge' && ttsStatus.edgeVoice === v.id
+                                ? 'bg-emerald-500/20 border-emerald-400 text-emerald-100'
+                                : 'bg-[#040916] border-cyan-500/20 text-slate-300 hover:border-cyan-400/50'
+                            }`}
+                          >
+                            {v.label}
+                          </button>
+                        ))}
+                      </div>
+                      <label className="flex items-center gap-2 text-[10px] text-slate-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={ttsStatus.provider === 'gemini'}
+                          onChange={(e) => {
+                            const next: TtsProvider = e.target.checked ? 'gemini' : 'edge';
+                            setTtsProviderPreference(next);
+                            setTtsStatus(getTtsStatusSnapshot());
+                            onNotify(
+                              next === 'gemini'
+                                ? 'Gemini TTS ativado manualmente (com reserva Edge TTS).'
+                                : 'Edge TTS reposto como motor principal (sem quota).'
+                            );
+                          }}
+                          className="accent-cyan-400 rounded"
+                        />
+                        <span>Usar Gemini TTS (opcional — consome quota)</span>
+                      </label>
+                    </div>
                     <div className="pt-1 border-t border-cyan-500/20 space-y-1.5">
                       <label className="block text-[11px] font-semibold text-cyan-200">
                         Em que área trabalhas ou o que queres que eu te ajude?
@@ -7986,14 +8043,13 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     </span>
                   </div>
                   <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-300 break-words">
-                    TTS servidor:{' '}
+                    Servidor TTS:{' '}
                     <span
                       className={
                         ttsStatus.lastServerStatus.startsWith('OK') ||
                         ttsStatus.lastServerStatus.startsWith('CACHE HIT')
                           ? 'text-emerald-300 font-bold'
-                          : ttsStatus.lastServerStatus.startsWith('ERRO') ||
-                            ttsStatus.lastServerStatus.startsWith('QUOTA')
+                          : ttsStatus.lastServerStatus.startsWith('ERRO')
                           ? 'text-rose-300 font-bold'
                           : 'text-slate-200'
                       }
@@ -8006,34 +8062,14 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                   </div>
                   <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-300 tabular-nums flex items-center justify-between gap-2">
                     <span>
-                      Chamadas TTS:{' '}
-                      <span className="text-cyan-200 font-bold">
-                        {ttsStatus.callsLastTurn}/{ttsStatus.maxCallsPerTurn}
-                      </span>{' '}
-                      • Cache:{' '}
+                      Blocos:{' '}
+                      <span className="text-cyan-200 font-bold">{ttsStatus.callsLastTurn}</span> •
+                      Cache:{' '}
                       <span className="text-emerald-300 font-bold">{ttsStatus.cacheHits} hits</span>
                     </span>
-                    <span
-                      className={
-                        ttsStatus.quotaBlocked
-                          ? 'text-rose-300 font-bold flex items-center gap-1'
-                          : 'text-emerald-300 font-bold'
-                      }
-                    >
-                      {ttsStatus.quotaBlocked ? `Pausada 429 (${ttsStatus.quotaRetryInSec}s)` : 'Quota: OK'}
-                      {ttsStatus.quotaBlocked && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            resetTtsQuotaPause();
-                            setTtsStatus(getTtsStatusSnapshot());
-                            setTtsLogs(getTtsDiagnosticLogs());
-                          }}
-                          className="ml-1 px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/50 text-rose-100 hover:bg-rose-500/30 cursor-pointer"
-                        >
-                          Repor
-                        </button>
-                      )}
+                    <span className="text-emerald-300 font-bold">
+                      1.º som:{' '}
+                      {ttsStatus.firstAudioMs !== null ? `${ttsStatus.firstAudioMs}ms` : '—'}
                     </span>
                   </div>
                   <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-300 break-words">
@@ -8053,13 +8089,15 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     <span className="text-cyan-200 font-bold">
                       {ttsStatus.engine === 'cache'
                         ? 'Cache'
-                        : ttsStatus.engine === 'server'
-                        ? 'Servidor'
+                        : ttsStatus.engine === 'edge'
+                        ? 'Edge TTS'
+                        : ttsStatus.engine === 'gemini'
+                        ? 'Gemini TTS'
                         : 'Nativo'}
                     </span>
                   </div>
                   <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-400 tabular-nums">
-                    Fallback: {ttsStatus.voicesCount} vozes • s={String(ttsStatus.speaking)} p={String(ttsStatus.pending)} pa={String(ttsStatus.paused)}
+                    Voz: <span className="text-cyan-200">{ttsStatus.lastVoiceUsed}</span> • Reserva: {ttsStatus.voicesCount} vozes • s={String(ttsStatus.speaking)}
                   </div>
                 </div>
                 {ttsLogs.length > 0 && (

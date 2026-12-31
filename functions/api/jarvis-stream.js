@@ -85,7 +85,7 @@ export async function onRequestPost(context) {
           '\n[ÁUDIO DIRETO DO UTILIZADOR]: Ouve o áudio anexado e responde logo em português (pt-PT). ' +
           'Primeiro emite <JARVIS_TRANSCRIPT>transcrição exata do que foi dito</JARVIS_TRANSCRIPT>. ' +
           'Se for silêncio, ruído ou não tiver sentido, emite <JARVIS_TRANSCRIPT></JARVIS_TRANSCRIPT><JARVIS_REPLY></JARVIS_REPLY> e mais nada. ' +
-          'Se for dirigido a ti: emite primeiro <JARVIS_SPEAK>resumo falado curto e natural (1 a 3 frases fáceis, SEM ler fórmulas nem tabelas)</JARVIS_SPEAK>, depois <JARVIS_CHAT>resumo curto</JARVIS_CHAT>, depois <JARVIS_REPLY>resposta completa e clara para o ecrã</JARVIS_REPLY>, depois <JARVIS_ACTIONS>[ações JSON: show_explanation com 3-5 colunas + fórmula + legenda + exemplo numérico + everydayExample + quickQuestion, show_math, show_svg/show_3d, ou generate_image quando pedir imagem]</JARVIS_ACTIONS> e <JARVIS_MOOD>speaking</JARVIS_MOOD>.';
+          'Se for dirigido a ti: emite primeiro <JARVIS_SPEAK>resumo falado curto e natural (1 a 3 frases fáceis; se houver fórmula central, lê-a por extenso sem símbolos crus com pausa natural e significado curto das variáveis, e se houver cálculo lê substituição curta e resultado com unidade; NÃO leias tabelas nem painéis inteiros)</JARVIS_SPEAK>, depois <JARVIS_CHAT>resumo curto</JARVIS_CHAT>, depois <JARVIS_REPLY>resposta completa e clara para o ecrã</JARVIS_REPLY>, depois <JARVIS_ACTIONS>[ações JSON: show_explanation com 3-5 colunas + fórmula + legenda + exemplo numérico + everydayExample + quickQuestion, show_math, show_svg/show_3d, ou generate_image quando pedir imagem]</JARVIS_ACTIONS> e <JARVIS_MOOD>speaking</JARVIS_MOOD>.';
         streamContents = [
           ...(Array.isArray(contents) ? contents : []),
           {
@@ -102,7 +102,7 @@ export async function onRequestPost(context) {
       const baseSystemText =
         getSaraJarvisStreamPrompt(body?.userIdentity, body) || SARA_JARVIS_STREAM_PROTOCOL;
       const fastBrevityHint =
-        '\n[SEPARAÇÃO FALA vs ECRÃ]: Em <JARVIS_SPEAK> dá sempre um resumo falado curto e natural (1 a 3 frases fáceis, SEM ler fórmulas, tabelas nem código). Em <JARVIS_REPLY> e <JARVIS_ACTIONS> NUNCA encurtes por causa do modo de voz: para qualquer pergunta técnica, científica, matemática, conceitual ou de estudo, entrega SEMPRE painéis/colunas (show_explanation), passos KaTeX (show_math), diagramas (show_svg/show_3d) ou generate_image quando pedirem imagem.';
+        '\n[SEPARAÇÃO FALA vs ECRÃ]: Em <JARVIS_SPEAK> dá sempre um resumo falado curto e natural (1 a 3 frases fáceis, mesmo em modo longo; não leias tabelas, código nem painéis inteiros). Se uma fórmula for CENTRAL (ex.: Lei de Ohm), LÊ-A em <JARVIS_SPEAK> integrada com pausa natural e por extenso sem símbolos crus (ex.: "V igual a R vezes I, onde V é a tensão, R a resistência e I a corrente"; com cálculo: "I igual a V sobre R, duzentos e vinte sobre quarenta e quatro, igual a cinco amperes"). Em <JARVIS_REPLY> e <JARVIS_ACTIONS> NUNCA encurtes por causa do modo de voz: mantém fórmulas normais no painel e entrega SEMPRE painéis/colunas (show_explanation), passos KaTeX (show_math), diagramas (show_svg/show_3d) ou generate_image quando pedirem imagem.';
 
       for (const model of chain) {
         let modelUnavailableGlobally = false;

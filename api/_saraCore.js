@@ -1,4 +1,5 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 
 // Cadeia de modelos prioritária (mantém modelos mais recentes do AI Studio Builder primeiro com failover rápido automático)
 export const MODEL_PRIORITY_CHAIN = [
@@ -1302,7 +1303,7 @@ RESPONDE EXCLUSIVAMENTE EM JSON VÁLIDO:
 {
   "chatSummary": "Resumo curto (máximo 110 chars) para cabeçalho compacto",
   "reply": "Resposta completa, estruturada e rica em português limpo sem asteriscos/markdown (NUNCA encurtar para 1 linha em temas técnicos)",
-  "voiceSummary": "Resumo falado curto e natural (1 a 3 frases fáceis, SEM ler fórmulas, tabelas nem código)",
+  "voiceSummary": "Resumo falado curto e natural (1 a 3 frases fáceis). Quando uma fórmula for central (ex.: Lei de Ohm), lê-a integrada na fala por extenso sem símbolos crus (ex.: V igual a R vezes I, onde V é a tensão, R a resistência e I a corrente), com valores e resultado com unidade se houver cálculo. Não leias tabelas nem código.",
   "mood": "idle | speaking | happy | thinking | focus",
   "actions": []
 }`;
@@ -1311,11 +1312,17 @@ export const SARA_JARVIS_STREAM_PROTOCOL = `${SARA_JARVIS_SYSTEM_PROMPT}
 
 SEPARAÇÃO OBRIGATÓRIA ENTRE FALA E ECRÃ (NUNCA DAR RESPOSTA CRUA A TEMAS TÉCNICOS):
 - O modo de voz curta aplica-se APENAS a <JARVIS_SPEAK> (fala). NUNCA encurtes <JARVIS_REPLY> nem <JARVIS_ACTIONS>!
-- Em <JARVIS_SPEAK>: resumo falado curto e natural (1 a 3 frases fáceis, 1.ª frase <= 12 palavras terminada em "."). NÃO leias fórmulas, tabelas nem código em voz alta.
-- Em <JARVIS_REPLY> e <JARVIS_ACTIONS>: entrega SEMPRE profundidade profissional completa quando o tema é técnico, científico, matemático, conceitual ou escolar (painéis/colunas via "show_explanation", passos e fórmulas KaTeX via "show_math", diagramas via "show_svg"/"show_3d", ou "generate_image" em paralelo quando pedirem imagem).
+- Em <JARVIS_SPEAK>: resumo falado curto e natural (1 a 3 frases fáceis, 1.ª frase <= 12 palavras terminada em "."). NÃO leias tabelas, código nem painéis inteiros.
+- FÓRMULAS NA FALA (<JARVIS_SPEAK>):
+  * Se uma fórmula for CENTRAL para a resposta (ex.: Lei de Ohm, potência, energia, área), LÊ-A em voz alta integrada na fala com pausa natural (vírgula/ponto antes e depois).
+  * NUNCA uses símbolos crus na fala! Escreve por extenso em português falado: "V igual a R vezes I", "P igual a V vezes I", "a sobre b", "x ao quadrado", "x ao cubo", "raiz quadrada de x", "ohms", "amperes", "volts", "watts", "delta", "pi", "aproximadamente igual a", "diferente de", "menor ou igual a", "maior ou igual a".
+  * Diz brevemente o significado das variáveis quando ajudar (ex.: "onde V é a tensão, R a resistência e I a corrente"), sem virar aula longa.
+  * Só a fórmula principal e, se houver cálculo numérico, a substituição curta e o resultado com unidade (ex.: "I igual a V sobre R, duzentos e vinte sobre quarenta e quatro, igual a cinco amperes").
+  * Não leias fórmulas repetidas ou decorativas.
+- Em <JARVIS_REPLY> e <JARVIS_ACTIONS>: entrega SEMPRE profundidade profissional completa quando o tema é técnico, científico, matemático, conceitual ou escolar (fórmulas escritas normalmente no painel, painéis/colunas via "show_explanation", passos KaTeX via "show_math", diagramas via "show_svg"/"show_3d", ou "generate_image" em paralelo quando pedirem imagem).
 
 FORMATO OBRIGATÓRIO DE RESPOSTA EM STREAMING (SIGA ESTA ORDEM EXATA):
-1. Começa IMEDIATAMENTE por <JARVIS_SPEAK> (1 a 3 frases curtas e naturais para a voz arrancar rápido, sem fórmulas nem tabelas lidas em voz alta, ZERO asteriscos, ZERO frases robóticas):
+1. Começa IMEDIATAMENTE por <JARVIS_SPEAK> (resumo falado natural e direto; inclui a fórmula por extenso se for central; ZERO asteriscos, ZERO símbolos matemáticos crus, ZERO frases robóticas):
 <JARVIS_SPEAK>Resumo falado natural e direto.</JARVIS_SPEAK>
 2. Emite uma linha curta de resumo de apoio:
 <JARVIS_CHAT>Resumo curto do assunto mostrado no ecrã.</JARVIS_CHAT>
@@ -2483,17 +2490,250 @@ export async function transcribeAudioNode(body = {}, overrideKey) {
 }
 
 const TTS_MODEL_CHAIN = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
-const MAX_TTS_TEXT_CHARS = 900;
+const MAX_TTS_TEXT_CHARS = 950;
+const ALLOWED_EDGE_VOICES = new Set([
+  'pt-BR-FranciscaNeural',
+  'pt-PT-RaquelNeural',
+  'pt-BR-AntonioNeural',
+  'pt-PT-DuarteNeural',
+]);
+const DEFAULT_EDGE_VOICE = 'pt-BR-FranciscaNeural';
+
+function escapeXmlForSsml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function convertMathForSpeechPtServer(raw) {
+  let s = String(raw || '');
+  if (!s) return '';
+
+  // LaTeX common expressions
+  s = s.replace(/\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}/g, '$1 sobre $2');
+  s = s.replace(/\\sqrt\s*\{([^{}]+)\}/g, 'raiz quadrada de $1');
+  s = s.replace(/\\times|\\cdot/g, ' vezes ');
+  s = s.replace(/\\div/g, ' dividido por ');
+  s = s.replace(/\\approx/g, ' aproximadamente igual a ');
+  s = s.replace(/\\neq|\\ne/g, ' diferente de ');
+  s = s.replace(/\\leq|\\le/g, ' menor ou igual a ');
+  s = s.replace(/\\geq|\\ge/g, ' maior ou igual a ');
+  s = s.replace(/\\pm/g, ' mais ou menos ');
+  s = s.replace(/\\Delta/g, 'delta ');
+  s = s.replace(/\\pi/g, 'pi ');
+  s = s.replace(/\\Omega/g, 'ohms');
+  s = s.replace(/\\omega/g, 'ómega ');
+  s = s.replace(/\\theta/g, 'teta ');
+  s = s.replace(/\\lambda/g, 'lambda ');
+  s = s.replace(/\\alpha/g, 'alfa ');
+  s = s.replace(/\\beta/g, 'beta ');
+  s = s.replace(/\\mu/g, 'micro ');
+  s = s.replace(/\\rho/g, 'rô ');
+  s = s.replace(/\\phi|\\Phi/g, 'fi ');
+
+  // Powers & roots
+  s = s.replace(/√\s*\(([^)]+)\)/g, 'raiz quadrada de $1');
+  s = s.replace(/√\s*([A-Za-z0-9]+)/g, 'raiz quadrada de $1');
+  s = s.replace(/([A-Za-z0-9\u00C0-\u00FF)])\s*²/g, '$1 ao quadrado');
+  s = s.replace(/([A-Za-z0-9\u00C0-\u00FF)])\s*³/g, '$1 ao cubo');
+  s = s.replace(/([A-Za-z0-9\u00C0-\u00FF)])\s*\^\s*2\b/g, '$1 ao quadrado');
+  s = s.replace(/([A-Za-z0-9\u00C0-\u00FF)])\s*\^\s*3\b/g, '$1 ao cubo');
+  s = s.replace(/([A-Za-z0-9\u00C0-\u00FF)])\s*\^\s*(\{[^}]+\}|[A-Za-z0-9]+)/g, (_, base, exp) => {
+    const cleanExp = String(exp).replace(/[{}]/g, '');
+    return `${base} elevado a ${cleanExp}`;
+  });
+
+  // Greek symbols & comparisons
+  s = s.replace(/≈/g, ' aproximadamente igual a ');
+  s = s.replace(/≠/g, ' diferente de ');
+  s = s.replace(/≤|<=/g, ' menor ou igual a ');
+  s = s.replace(/≥|>=/g, ' maior ou igual a ');
+  s = s.replace(/±/g, ' mais ou menos ');
+  s = s.replace(/Δ/g, 'delta ');
+  s = s.replace(/π/g, 'pi ');
+  s = s.replace(/ω/g, 'ómega ');
+  s = s.replace(/λ/g, 'lambda ');
+  s = s.replace(/θ/g, 'teta ');
+  s = s.replace(/α/g, 'alfa ');
+  s = s.replace(/β/g, 'beta ');
+  s = s.replace(/ρ/g, 'rô ');
+  s = s.replace(/φ|Φ/g, 'fi ');
+
+  // Units (multi-letter & Ω always safe; single-letter only after numbers)
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*kΩ\b/gi, '$1 quiloohms');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*MΩ\b/g, '$1 megaohms');
+  s = s.replace(/kΩ/gi, 'quiloohms');
+  s = s.replace(/MΩ/g, 'megaohms');
+  s = s.replace(/Ω/g, ' ohms');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*kWh\b/gi, '$1 quilowatts-hora');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*mA\b/g, '$1 miliamperes');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*kV\b/g, '$1 quilovolts');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*mV\b/g, '$1 milivolts');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*kW\b/g, '$1 quilowatts');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*MW\b/g, '$1 megawatts');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*μF\b|\b(\d+(?:[.,]\d+)?)\s*uF\b/g, '$1$2 microfarads');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*kHz\b/gi, '$1 quilo-hertz');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*MHz\b/gi, '$1 mega-hertz');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*Hz\b/gi, '$1 hertz');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*V(?![A-Za-zÀ-ÿ])/g, '$1 volts');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*A(?![A-Za-zÀ-ÿ])/g, '$1 amperes');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*W(?![A-Za-zÀ-ÿ])/g, '$1 watts');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*J(?![A-Za-zÀ-ÿ])/g, '$1 joules');
+  s = s.replace(/(\d+(?:[.,]\d+)?)\s*N(?![A-Za-zÀ-ÿ])/g, '$1 newtons');
+  s = s.replace(/μ/g, 'micro ');
+
+  // Fractions like V/R, a/b, 220/44 (skip URLs which are removed beforehand)
+  s = s.replace(/\b([A-Za-z0-9]+)\s*\/\s*([A-Za-z0-9]+)\b/g, (full, a, b) => {
+    const low = `${a}/${b}`.toLowerCase();
+    if (low === 'km/h') return `${a} quilómetros por hora`;
+    if (low === 'm/s') return 'metros por segundo';
+    if (low === 's/n' || low === 'e/ou') return full;
+    const aIsNum = /^\d+$/.test(a);
+    const bIsNum = /^\d+$/.test(b);
+    const aIsSym = /^[A-Z][a-z0-9]?$/.test(a);
+    const bIsSym = /^[A-Z][a-z0-9]?$/.test(b);
+    const aIsSingle = /^[a-z]$/.test(a);
+    const bIsSingle = /^[a-z]$/.test(b);
+    if ((aIsNum && bIsNum) || (aIsSym && bIsSym) || (aIsSingle && bIsSingle) || (aIsSym && bIsNum) || (aIsNum && bIsSym)) {
+      return `${a} sobre ${b}`;
+    }
+    return full;
+  });
+
+  // Operators (multiplication: ×, ·, *, or letter/digit x letter/digit)
+  s = s.replace(/×|·/g, ' vezes ');
+  s = s.replace(/÷/g, ' dividido por ');
+  s = s.replace(/([A-Za-z0-9)])\s*\*\s*([A-Za-z0-9(])/g, '$1 vezes $2');
+  s = s.replace(/\b([A-Z0-9])\s+[xX]\s+([A-Z0-9])\b/g, '$1 vezes $2');
+  s = s.replace(/\b([a-z])\s+x\s+([a-z])\b/g, '$1 vezes $2');
+  s = s.replace(/=/g, ' igual a ');
+  s = s.replace(/\+/g, ' mais ');
+  s = s.replace(/−/g, ' menos ');
+
+  return s;
+}
 
 function sanitizeTtsServerText(rawText) {
-  return String(rawText || '')
+  let s = String(rawText || '')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/<[^>]+>/g, ' ')
     .replace(/`[^`]*`/g, ' ')
-    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/https?:\/\/\S+/gi, ' ');
+  s = convertMathForSpeechPtServer(s);
+  return s
+    .replace(/[$\\{}[\]|_*~#]+/g, ' ')
     .replace(/\s+/g, ' ')
+    .replace(/\s+([,.;:!?])/g, '$1')
     .trim()
     .slice(0, MAX_TTS_TEXT_CHARS);
+}
+
+async function synthesizeWithSingleEdgeVoice(text, voiceName, timeoutMs = 8000) {
+  const safeVoice = ALLOWED_EDGE_VOICES.has(voiceName) ? voiceName : DEFAULT_EDGE_VOICE;
+  const safeText = escapeXmlForSsml(text);
+  const inst = new MsEdgeTTS({
+    connectionTimeoutMs: Math.min(5000, timeoutMs),
+    synthesisTimeoutMs: timeoutMs,
+  });
+
+  const t0 = Date.now();
+  try {
+    await inst.setMetadata(safeVoice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+    const { audioStream } = inst.toStream(safeText);
+    const chunks = [];
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Edge TTS timeout após ${timeoutMs}ms (${safeVoice})`));
+      }, timeoutMs);
+      audioStream.on('data', (chunk) => chunks.push(chunk));
+      audioStream.on('end', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      audioStream.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    const buffer = Buffer.concat(chunks);
+    if (!buffer || buffer.length < 256) {
+      throw new Error(`Edge TTS (${safeVoice}) devolveu áudio vazio (${buffer?.length || 0} bytes).`);
+    }
+    return {
+      ok: true,
+      audioBase64: buffer.toString('base64'),
+      mimeType: 'audio/mpeg',
+      sizeKb: Number((buffer.length / 1024).toFixed(1)),
+      voice: safeVoice,
+      model: `edge-tts:${safeVoice}`,
+      elapsedMs: Date.now() - t0,
+    };
+  } finally {
+    try {
+      inst.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function synthesizeEdgeTtsNode(body) {
+  const text = sanitizeTtsServerText(body?.text || '');
+  if (!text) {
+    const err = new Error('Texto vazio para síntese de voz.');
+    err.status = 400;
+    err.rawApiError = err.message;
+    throw err;
+  }
+
+  const requestedVoiceRaw = String(body?.voice || '').trim();
+  const preferredVoice = ALLOWED_EDGE_VOICES.has(requestedVoiceRaw)
+    ? requestedVoiceRaw
+    : DEFAULT_EDGE_VOICE;
+
+  // Ordem rápida e fiável: voz preferida -> voz feminina portuguesa alternativa
+  const voiceChain = [preferredVoice];
+  const altVoice =
+    preferredVoice === 'pt-PT-RaquelNeural' ? 'pt-BR-FranciscaNeural' : 'pt-PT-RaquelNeural';
+  voiceChain.push(altVoice);
+
+  const attempts = [];
+  let lastError = null;
+  for (let i = 0; i < voiceChain.length; i++) {
+    const v = voiceChain[i];
+    // Primeiro timeout curto em pt-PT-RaquelNeural para cair rápido em pt-BR-FranciscaNeural se oscilar
+    const timeoutMs = v === 'pt-PT-RaquelNeural' && i === 0 ? 4500 : 8000;
+    try {
+      const res = await synthesizeWithSingleEdgeVoice(text, v, timeoutMs);
+      attempts.push({ model: res.model, ok: true, sizeKb: res.sizeKb, elapsedMs: res.elapsedMs });
+      return {
+        ok: true,
+        provider: 'edge',
+        audioBase64: res.audioBase64,
+        mimeType: res.mimeType,
+        sizeKb: res.sizeKb,
+        model: res.model,
+        voice: res.voice,
+        elapsedMs: res.elapsedMs,
+        attempts,
+      };
+    } catch (err) {
+      const msg = String(err?.message || err || 'Erro Edge TTS');
+      lastError = msg;
+      attempts.push({ model: `edge-tts:${v}`, ok: false, error: msg });
+      console.warn(`[/api/jarvis edge-tts] Falha em ${v}: ${msg}`);
+    }
+  }
+
+  const finalErr = new Error(lastError || 'Falha no Edge TTS.');
+  finalErr.status = 502;
+  finalErr.rawApiError = finalErr.message;
+  finalErr.modelTried = `edge-tts:${preferredVoice}`;
+  finalErr.diagnostics = { modelTried: finalErr.modelTried, attempts };
+  throw finalErr;
 }
 
 function extractInteractionAudioData(interaction) {
@@ -2528,6 +2768,14 @@ function extractInteractionAudioData(interaction) {
 }
 
 export async function synthesizeSpeechNode(body, overrideKey) {
+  const provider = String(body?.provider || 'edge').trim().toLowerCase();
+
+  // Motor principal por defeito: Edge TTS (sem chave Gemini, sem quota 429)
+  if (provider !== 'gemini') {
+    return synthesizeEdgeTtsNode(body);
+  }
+
+  // Gemini TTS apenas se o utilizador ativar manualmente nas definições
   const text = sanitizeTtsServerText(body?.text || '');
   if (!text) {
     const err = new Error('Texto vazio para síntese de voz.');
@@ -2536,151 +2784,138 @@ export async function synthesizeSpeechNode(body, overrideKey) {
     throw err;
   }
 
-  const requestedVoice = String(body?.voice || 'Kore').trim() || 'Kore';
+  const requestedVoice = String(body?.geminiVoice || body?.voice || 'Kore').trim() || 'Kore';
   const requestedLang = String(body?.lang || 'pt-PT').trim() || 'pt-PT';
-  const audioAi = getAudioGeminiClient(overrideKey);
   const attempts = [];
   let lastError = null;
   let lastStatus = null;
   let lastModel = '';
 
-  const invokeModel = async (model, minimalConfig) => {
-    const payload = minimalConfig
-      ? {
-          model,
-          input: text,
-          response_format: { type: 'audio' },
-          generation_config: {
-            speech_config: [{ voice: requestedVoice }],
-          },
-          store: false,
-        }
-      : {
-          model,
-          input: [
-            {
-              type: 'text',
-              text,
-              annotations: [
+  try {
+    const audioAi = getAudioGeminiClient(overrideKey);
+    const invokeModel = async (model, minimalConfig) => {
+      const payload = minimalConfig
+        ? {
+            model,
+            input: text,
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: [{ voice: requestedVoice }],
+            },
+            store: false,
+          }
+        : {
+            model,
+            input: [
+              {
+                type: 'text',
+                text,
+                annotations: [
+                  {
+                    type: 'speech_metadata',
+                    style: 'Clear, natural, warm European Portuguese female assistant voice',
+                  },
+                ],
+              },
+            ],
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: [
                 {
-                  type: 'speech_metadata',
-                  style: 'Clear, natural, warm European Portuguese female assistant voice',
+                  language: requestedLang,
+                  voice: requestedVoice,
                 },
               ],
             },
-          ],
-          response_format: { type: 'audio' },
-          generation_config: {
-            speech_config: [
-              {
-                language: requestedLang,
-                voice: requestedVoice,
-              },
-            ],
-          },
-          store: false,
-        };
+            store: false,
+          };
 
-    return withTimeout(audioAi.interactions.create(payload), 20000, model);
-  };
+      return withTimeout(audioAi.interactions.create(payload), 12000, model);
+    };
 
-  for (const model of TTS_MODEL_CHAIN) {
-    lastModel = model;
-    for (const minimalConfig of [false, true]) {
-      try {
-        const interaction = await invokeModel(model, minimalConfig);
-        const extracted = extractInteractionAudioData(interaction);
-        if (!extracted || !extracted.data) {
-          const emptyErr = new Error(`Modelo ${model} respondeu sem dados de áudio.`);
-          emptyErr.status = 502;
-          throw emptyErr;
-        }
-        const cleanBase64 = extracted.data.replace(/^data:audio\/[^;]+;base64,/i, '').replace(/\s+/g, '');
-        const approxBytes = Math.floor((cleanBase64.length * 3) / 4);
-        const sizeKb = Number((approxBytes / 1024).toFixed(1));
-        attempts.push({ model, minimalConfig, ok: true, sizeKb, mimeType: extracted.mimeType });
-        return {
-          ok: true,
-          audioBase64: cleanBase64,
-          mimeType: extracted.mimeType || 'audio/wav',
-          sizeKb,
-          model,
-          voice: requestedVoice,
-          attempts,
-        };
-      } catch (err) {
-        const detail = extractApiErrorDetail(err);
-        lastError = err;
-        lastStatus = detail.status;
-        attempts.push({
-          model,
-          minimalConfig,
-          ok: false,
-          status: detail.status,
-          error: detail.message,
-        });
-        console.error(
-          `[/api/jarvis tts_speak] Falha em ${model} (minimal=${minimalConfig}) | HTTP ${detail.status || 'ERR'}:`,
-          detail.message
-        );
-        if (isAuthCredentialError(err)) {
-          break;
-        }
-        // Se for 429/quota, PARAR imediatamente sem insistir no segundo modelo nem repetir config
-        const lower = String(detail.message || '').toLowerCase();
-        const isQuotaErr =
-          detail.status === 429 ||
-          lower.includes('429') ||
-          lower.includes('resource_exhausted') ||
-          lower.includes('quota') ||
-          lower.includes('rate limit');
-        if (isQuotaErr) {
-          const qErr = new Error(detail.message || 'Quota TTS esgotada (HTTP 429).');
-          qErr.status = 429;
-          qErr.isQuotaError = true;
-          qErr.rawApiError = qErr.message;
-          qErr.modelTried = model;
-          qErr.diagnostics = { modelTried: model, attempts };
-          throw qErr;
-        }
-        // Só repete no mesmo modelo em modo minimal se o erro parecer de schema/parâmetro
-        const isSchemaErr =
-          !minimalConfig &&
-          (detail.status === 400 ||
-            lower.includes('language') ||
-            lower.includes('speech_metadata') ||
-            lower.includes('annotations') ||
-            lower.includes('invalid'));
-        if (!isSchemaErr) {
-          break;
+    for (const model of TTS_MODEL_CHAIN) {
+      lastModel = model;
+      for (const minimalConfig of [false, true]) {
+        try {
+          const interaction = await invokeModel(model, minimalConfig);
+          const extracted = extractInteractionAudioData(interaction);
+          if (!extracted || !extracted.data) {
+            const emptyErr = new Error(`Modelo ${model} respondeu sem dados de áudio.`);
+            emptyErr.status = 502;
+            throw emptyErr;
+          }
+          const cleanBase64 = extracted.data.replace(/^data:audio\/[^;]+;base64,/i, '').replace(/\s+/g, '');
+          const approxBytes = Math.floor((cleanBase64.length * 3) / 4);
+          const sizeKb = Number((approxBytes / 1024).toFixed(1));
+          attempts.push({ model, minimalConfig, ok: true, sizeKb, mimeType: extracted.mimeType });
+          return {
+            ok: true,
+            provider: 'gemini',
+            audioBase64: cleanBase64,
+            mimeType: extracted.mimeType || 'audio/wav',
+            sizeKb,
+            model,
+            voice: requestedVoice,
+            attempts,
+          };
+        } catch (err) {
+          const detail = extractApiErrorDetail(err);
+          lastError = err;
+          lastStatus = detail.status;
+          attempts.push({
+            model,
+            minimalConfig,
+            ok: false,
+            status: detail.status,
+            error: detail.message,
+          });
+          const lower = String(detail.message || '').toLowerCase();
+          if (
+            isAuthCredentialError(err) ||
+            detail.status === 429 ||
+            lower.includes('429') ||
+            lower.includes('resource_exhausted') ||
+            lower.includes('quota')
+          ) {
+            throw err;
+          }
+          const isSchemaErr =
+            !minimalConfig &&
+            (detail.status === 400 ||
+              lower.includes('language') ||
+              lower.includes('speech_metadata') ||
+              lower.includes('annotations') ||
+              lower.includes('invalid'));
+          if (!isSchemaErr) break;
         }
       }
+      if (lastError && isAuthCredentialError(lastError)) break;
     }
-    if (lastError && isAuthCredentialError(lastError)) {
-      break;
-    }
+  } catch (geminiErr) {
+    const detail = extractApiErrorDetail(geminiErr);
+    lastError = geminiErr;
+    lastStatus = detail.status;
+    console.warn('[/api/jarvis tts_speak] Gemini opcional falhou; failover imediato para Edge TTS:', detail.message);
   }
 
-  const detail = extractApiErrorDetail(lastError);
-  const lowerDetail = String(detail.message || '').toLowerCase();
-  const isQuotaFinal =
-    lastStatus === 429 ||
-    lowerDetail.includes('429') ||
-    lowerDetail.includes('resource_exhausted') ||
-    lowerDetail.includes('quota');
-  const enriched = new Error(detail.message || 'Falha ao gerar voz no servidor.');
-  enriched.status =
-    lastStatus === 401 || isAuthCredentialError(lastError)
-      ? 401
-      : isQuotaFinal
-      ? 429
-      : lastStatus || 502;
-  enriched.isAuthError = isAuthCredentialError(lastError);
-  enriched.isQuotaError = isQuotaFinal;
-  enriched.rawApiError = enriched.message;
-  enriched.modelTried = lastModel;
-  enriched.diagnostics = { modelTried: lastModel, attempts };
-  throw enriched;
+  // Se o Gemini opcional falhar (ex.: 429/quota), cai imediatamente para Edge TTS na MESMA resposta (nunca silêncio!)
+  try {
+    const edgeFallback = await synthesizeEdgeTtsNode({ text, voice: body?.edgeVoice || DEFAULT_EDGE_VOICE });
+    return {
+      ...edgeFallback,
+      fallbackFrom: 'gemini',
+      geminiError: lastError ? extractApiErrorDetail(lastError).message : `HTTP ${lastStatus || 502}`,
+      attempts: [...attempts, ...(edgeFallback.attempts || [])],
+    };
+  } catch (edgeErr) {
+    const detail = extractApiErrorDetail(edgeErr);
+    const enriched = new Error(detail.message || 'Falha ao gerar voz (Gemini + Edge TTS).');
+    enriched.status = 502;
+    enriched.rawApiError = enriched.message;
+    enriched.modelTried = lastModel || 'edge-tts';
+    enriched.diagnostics = { modelTried: enriched.modelTried, attempts: [...attempts, ...(edgeErr?.diagnostics?.attempts || [])] };
+    throw enriched;
+  }
 }
 
 
