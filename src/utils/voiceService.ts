@@ -3201,12 +3201,13 @@ function readRawTtsFlags(): {
       // ignore
     }
   }
-  const selected = cachedFemaleVoice
-    ? `${cachedFemaleVoice.name} (${cachedFemaleVoice.lang})`
-    : 'padrão (sistema)';
+  const fresh = hasSpeech ? selectFreshNativeVoice() : null;
+  const selected = fresh?.voice
+    ? `${fresh.voice.name} (${fresh.voice.lang})`
+    : 'sem voz pt no sistema';
   return {
     supported: hasSpeech || typeof Audio !== 'undefined',
-    voicesCount,
+    voicesCount: fresh?.voices.length || voicesCount,
     selectedVoice: selected,
     speaking,
     pending,
@@ -3767,19 +3768,103 @@ function getAllSpeechVoicesSafe(): SpeechSynthesisVoice[] {
   }
 }
 
+function pickPreferredVoiceFromList(pool: SpeechSynthesisVoice[]): SpeechSynthesisVoice {
+  const googleFemale = pool.find(
+    (v) =>
+      /google/i.test(v.name) &&
+      !/male|duarte|antonio|antónio|daniel|pedro/i.test(v.name)
+  );
+  if (googleFemale) return googleFemale;
+
+  const preferredFemale = pool.find((v) =>
+    /leticia|letícia|francisca|raquel|maria|joana|luciana|vitoria|vitória|camila|ines|inês|fernanda|helena|female|rhvoice/i.test(
+      v.name
+    )
+  );
+  if (preferredFemale) return preferredFemale;
+
+  const nonMale = pool.find(
+    (v) => !/duarte|antonio|antónio|daniel|pedro|ricardo|tiago|male/i.test(v.name)
+  );
+  return nonMale || pool[0];
+}
+
+function selectFreshNativeVoice(providedVoices?: SpeechSynthesisVoice[]): {
+  voices: SpeechSynthesisVoice[];
+  ptVoices: SpeechSynthesisVoice[];
+  voice: SpeechSynthesisVoice | null;
+  tier: 'pt-BR' | 'pt-PT' | 'pt' | 'other' | 'none';
+  hasPt: boolean;
+} {
+  // Relê sempre getVoices() fresco — zero cache de lista antiga
+  const voices = providedVoices ?? getAllSpeechVoicesSafe();
+  const ptVoices = voices.filter((v) => normalizeVoiceLangTag(v.lang).startsWith('pt'));
+
+  const ptBrVoices = ptVoices.filter((v) => normalizeVoiceLangTag(v.lang).startsWith('pt-br'));
+  if (ptBrVoices.length > 0) {
+    return {
+      voices,
+      ptVoices,
+      voice: pickPreferredVoiceFromList(ptBrVoices),
+      tier: 'pt-BR',
+      hasPt: true,
+    };
+  }
+
+  const ptPtVoices = ptVoices.filter((v) => normalizeVoiceLangTag(v.lang).startsWith('pt-pt'));
+  if (ptPtVoices.length > 0) {
+    return {
+      voices,
+      ptVoices,
+      voice: pickPreferredVoiceFromList(ptPtVoices),
+      tier: 'pt-PT',
+      hasPt: true,
+    };
+  }
+
+  if (ptVoices.length > 0) {
+    return {
+      voices,
+      ptVoices,
+      voice: pickPreferredVoiceFromList(ptVoices),
+      tier: 'pt',
+      hasPt: true,
+    };
+  }
+
+  // Sem voz pt: ordem explícita -> só depois outras vozes do sistema
+  if (voices.length > 0) {
+    return {
+      voices,
+      ptVoices: [],
+      voice: voices[0],
+      tier: 'other',
+      hasPt: false,
+    };
+  }
+
+  return {
+    voices: [],
+    ptVoices: [],
+    voice: null,
+    tier: 'none',
+    hasPt: false,
+  };
+}
+
 function formatPtVoicesForLog(voices: SpeechSynthesisVoice[]): string {
   const ptVoices = voices.filter((v) => normalizeVoiceLangTag(v.lang).startsWith('pt'));
   if (ptVoices.length > 0) {
     return ptVoices.map((v) => `${v.name} (${v.lang})`).join(', ');
   }
   if (voices.length === 0) {
-    return '0 vozes devolvidas pelo motor';
+    return 'sem voz pt no sistema (0 vozes no motor)';
   }
   const sample = voices
     .slice(0, 8)
     .map((v) => `${v.name} (${v.lang || 'sem-lang'})`)
     .join(', ');
-  return `nenhuma voz pt (total=${voices.length}: ${sample}${voices.length > 8 ? ', ...' : ''})`;
+  return `sem voz pt no sistema (outras=${voices.length}: ${sample}${voices.length > 8 ? ', ...' : ''})`;
 }
 
 function waitForSpeechVoices(timeoutMs = 1500): Promise<SpeechSynthesisVoice[]> {
@@ -3788,6 +3873,7 @@ function waitForSpeechVoices(timeoutMs = 1500): Promise<SpeechSynthesisVoice[]> 
       resolve([]);
       return;
     }
+    // Relê sempre fresco primeiro
     const existing = getAllSpeechVoicesSafe();
     if (existing.length > 0) {
       resolve(existing);
@@ -3833,9 +3919,10 @@ function waitForSpeechVoices(timeoutMs = 1500): Promise<SpeechSynthesisVoice[]> 
 }
 
 /**
- * Fallback/Teste nativo (speechSynthesis) estritamente com lang = "pt-BR".
- * Prioridade de voz: pt-BR -> pt-PT -> qualquer pt -> null (nunca pt-MZ nem idioma do sistema).
- * Espera o evento voiceschanged e lista no Log todas as vozes pt encontradas (ou lista do motor em caso de erro).
+ * Reserva/Teste nativo (speechSynthesis) sem cache de vozes.
+ * Relê getVoices() a cada chamada, espera voiceschanged se vier vazio,
+ * escolhe por ordem pt-BR -> pt-PT -> qualquer pt -> outras, sempre com lang = "pt-BR".
+ * Se não houver voz pt, comunica claramente "sem voz pt no sistema" em vez de timeout silencioso.
  */
 function speakRealSentenceNativeFallback(
   phrase: string,
@@ -3862,16 +3949,31 @@ function speakRealSentenceNativeFallback(
         return;
       }
 
-      const ptListLog = formatPtVoicesForLog(voices);
-      const selectedVoice = pickBestFemalePortugueseVoice(voices);
-      const chosenLabel = selectedVoice
-        ? `${selectedVoice.name} (${selectedVoice.lang})`
-        : 'nenhuma voz pt encontrada (default sem lang do sistema)';
+      const selection = selectFreshNativeVoice(voices);
+      const ptListLog = formatPtVoicesForLog(selection.voices);
+      const totalCount = selection.voices.length;
+      const ptCount = selection.ptVoices.length;
 
-      ttsLastVoiceUsed = selectedVoice ? `${selectedVoice.name} (${selectedVoice.lang})` : 'pt-BR (sem voz)';
+      if (!selection.hasPt) {
+        const fallbackNote = selection.voice
+          ? ` | outra disponível: ${selection.voice.name} (${selection.voice.lang})`
+          : '';
+        ttsLastVoiceUsed = 'sem voz pt no sistema';
+        ttsLastPlayStatus = 'sem voz pt no sistema';
+        pushTtsDiagnostic(
+          'warn',
+          `sem voz pt no sistema | total=${totalCount} vozes | pt=${ptCount} | lista: ${ptListLog}${fallbackNote}`
+        );
+        resolve({ played: false, reason: 'sem voz pt no sistema' });
+        return;
+      }
+
+      const selectedVoice = selection.voice!;
+      const chosenLabel = `${selectedVoice.name} (${selectedVoice.lang})`;
+      ttsLastVoiceUsed = chosenLabel;
       pushTtsDiagnostic(
         'info',
-        `Nativo pt-BR | escolhida: ${chosenLabel} | lang=pt-BR | vozes pt: ${ptListLog}`
+        `Nativo válido | total=${totalCount} vozes | pt=${ptCount}: ${ptListLog} | escolhida [${selection.tier}]: ${chosenLabel} | lang=pt-BR`
       );
 
       let done = false;
@@ -3882,9 +3984,7 @@ function speakRealSentenceNativeFallback(
       // SEMPRE lang pt-BR (nunca pt-MZ nem idioma do sistema)
       const utterance = new SpeechSynthesisUtterance(cleanText);
       utterance.lang = 'pt-BR';
-      if (selectedVoice) {
-        utterance.voice = selectedVoice;
-      }
+      utterance.voice = selectedVoice;
       utterance.volume = 1;
       utterance.rate = 1;
       utterance.pitch = 1.02;
@@ -6046,59 +6146,14 @@ export function startContinuousVoiceRecognition(options: {
   };
 }
 
-let cachedFemaleVoice: SpeechSynthesisVoice | null = null;
 let voicesListenerRegistered = false;
-
-function pickPreferredVoiceFromList(pool: SpeechSynthesisVoice[]): SpeechSynthesisVoice {
-  const googleFemale = pool.find(
-    (v) =>
-      /google/i.test(v.name) &&
-      !/male|duarte|antonio|antónio|daniel|pedro/i.test(v.name)
-  );
-  if (googleFemale) return googleFemale;
-
-  const preferredFemale = pool.find((v) =>
-    /francisca|raquel|maria|joana|luciana|vitoria|vitória|camila|ines|inês|fernanda|helena|female/i.test(
-      v.name
-    )
-  );
-  if (preferredFemale) return preferredFemale;
-
-  const nonMale = pool.find(
-    (v) => !/duarte|antonio|antónio|daniel|pedro|ricardo|tiago|male/i.test(v.name)
-  );
-  return nonMale || pool[0];
-}
 
 function pickBestFemalePortugueseVoice(
   providedVoices?: SpeechSynthesisVoice[]
 ): SpeechSynthesisVoice | null {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
-  const voices = providedVoices && providedVoices.length > 0
-    ? providedVoices
-    : getAllSpeechVoicesSafe();
-  if (!voices.length) return cachedFemaleVoice;
-
-  const ptBrVoices = voices.filter((v) => normalizeVoiceLangTag(v.lang).startsWith('pt-br'));
-  if (ptBrVoices.length > 0) {
-    cachedFemaleVoice = pickPreferredVoiceFromList(ptBrVoices);
-    return cachedFemaleVoice;
-  }
-
-  const ptPtVoices = voices.filter((v) => normalizeVoiceLangTag(v.lang).startsWith('pt-pt'));
-  if (ptPtVoices.length > 0) {
-    cachedFemaleVoice = pickPreferredVoiceFromList(ptPtVoices);
-    return cachedFemaleVoice;
-  }
-
-  const anyPtVoices = voices.filter((v) => normalizeVoiceLangTag(v.lang).startsWith('pt'));
-  if (anyPtVoices.length > 0) {
-    cachedFemaleVoice = pickPreferredVoiceFromList(anyPtVoices);
-    return cachedFemaleVoice;
-  }
-
-  cachedFemaleVoice = null;
-  return null;
+  // Nunca devolve cache antigo: relê sempre getVoices()
+  return selectFreshNativeVoice(providedVoices).voice;
 }
 
 function ensureVoicesLoadedListener(): void {
@@ -6107,15 +6162,13 @@ function ensureVoicesLoadedListener(): void {
   }
   voicesListenerRegistered = true;
   try {
-    pickBestFemalePortugueseVoice();
     const onVoices = () => {
-      const voices = getAllSpeechVoicesSafe();
-      const chosen = pickBestFemalePortugueseVoice(voices);
+      const sel = selectFreshNativeVoice();
       pushTtsDiagnostic(
         'info',
-        `voiceschanged (${voices.length} vozes) | escolhida: ${
-          chosen ? `${chosen.name} (${chosen.lang})` : 'nenhuma pt'
-        } | pt: ${formatPtVoicesForLog(voices)}`
+        `voiceschanged | total=${sel.voices.length} | pt=${sel.ptVoices.length}: ${formatPtVoicesForLog(sel.voices)} | escolhida [${sel.tier}]: ${
+          sel.voice ? `${sel.voice.name} (${sel.voice.lang})` : 'sem voz pt no sistema'
+        }`
       );
     };
     if (typeof window.speechSynthesis.addEventListener === 'function') {
