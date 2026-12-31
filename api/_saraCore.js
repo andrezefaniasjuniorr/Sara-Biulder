@@ -1264,6 +1264,7 @@ AÇÕES SUPORTADAS:
 - Teste Interativo (corrige na hora quando o utilizador clica): {"type":"show_quiz","title":"...","subtitle":"...","questions":[{"question":"...","options":["...","...","...","..."],"correctIndex":0,"explanation":"Explica porque esta é a certa e o erro das outras"}]}
 - Flashcards Interativos (Frente/Verso com áudio de pronúncia): {"type":"show_flashcards","title":"...","subtitle":"...","cards":[{"front":"...","back":"...","hint":"...","lang":"pt-PT|en-US|fr-FR"}]}
 - Leitura em Voz Alta em 2º plano (textos longos, PDFs, notícias): {"type":"read_aloud","title":"...","text":"Texto completo limpo para a SARA ler continuamente enquanto o utilizador trabalha"}
+- Gerar imagem em segundo plano (quando pedirem imagem, foto, ilustração, cena visual ou desenho realista): {"type":"generate_image","prompt":"descrição visual detalhada em português ou inglês","style":"realistic|3d|art"}
 - Guardar facto na memória permanente: {"type":"remember_fact","fact":"..."}
 - Abrir módulo lateral: {"type":"open_module","module":"voz|sistema|agenda|musica|documentos|tarefas"}
 - Abrir ou fechar menu/painel lateral: {"type":"open_panel"} ou {"type":"close_panel"}
@@ -1299,25 +1300,30 @@ export const SARA_JARVIS_JSON_PROTOCOL = `${SARA_JARVIS_SYSTEM_PROMPT}
 
 RESPONDE EXCLUSIVAMENTE EM JSON VÁLIDO:
 {
-  "chatSummary": "1 frase curta (máximo 90 chars) de resumo para o chat lateral sem asteriscos",
-  "reply": "Texto humano completo sem asteriscos/markdown (usado só se o utilizador pedir texto no chat)",
-  "voiceSummary": "Explicação ou resposta viva, espontânea e natural para falar por voz alta (com exemplos se for explicação, ZERO frases robóticas)",
+  "chatSummary": "Resumo curto (máximo 110 chars) para cabeçalho compacto",
+  "reply": "Resposta completa, estruturada e rica em português limpo sem asteriscos/markdown (NUNCA encurtar para 1 linha em temas técnicos)",
+  "voiceSummary": "Resumo falado curto e natural (1 a 3 frases fáceis, SEM ler fórmulas, tabelas nem código)",
   "mood": "idle | speaking | happy | thinking | focus",
   "actions": []
 }`;
 
 export const SARA_JARVIS_STREAM_PROTOCOL = `${SARA_JARVIS_SYSTEM_PROMPT}
 
+SEPARAÇÃO OBRIGATÓRIA ENTRE FALA E ECRÃ (NUNCA DAR RESPOSTA CRUA A TEMAS TÉCNICOS):
+- O modo de voz curta aplica-se APENAS a <JARVIS_SPEAK> (fala). NUNCA encurtes <JARVIS_REPLY> nem <JARVIS_ACTIONS>!
+- Em <JARVIS_SPEAK>: resumo falado curto e natural (1 a 3 frases fáceis, 1.ª frase <= 12 palavras terminada em "."). NÃO leias fórmulas, tabelas nem código em voz alta.
+- Em <JARVIS_REPLY> e <JARVIS_ACTIONS>: entrega SEMPRE profundidade profissional completa quando o tema é técnico, científico, matemático, conceitual ou escolar (painéis/colunas via "show_explanation", passos e fórmulas KaTeX via "show_math", diagramas via "show_svg"/"show_3d", ou "generate_image" em paralelo quando pedirem imagem).
+
 FORMATO OBRIGATÓRIO DE RESPOSTA EM STREAMING (SIGA ESTA ORDEM EXATA):
-1. Começa IMEDIATAMENTE por <JARVIS_SPEAK> com uma 1ª frase curta (<= 12 palavras) terminada em ponto final "." para a voz arrancar em < 1 segundo (sem "Hmm" nem esperar). Explica como professora natural ("Olha, imagina...", "Repara nisto...", conceito + exemplo simples + detalhe importante + exemplo prático/fórmula por completo + "Ficou claro ou explico de outra forma?"), ZERO "Segundo o texto", ZERO "Resumo:", ZERO frases robóticas, ZERO asteriscos, ZERO código:
-<JARVIS_SPEAK>Olha, imagina uma explicação simples aqui. Resposta falada natural e completa como professora.</JARVIS_SPEAK>
-2. Emite uma única linha ultra-curta de resumo para o chat lateral (máximo 90 caracteres, sem asteriscos):
-<JARVIS_CHAT>Resumo em 1 linha do que foi feito ou falado.</JARVIS_CHAT>
-3. Emite o texto completo limpo (só mostrado no chat se o utilizador pedir em texto; PROIBIDO asteriscos *, #, \` ou markdown):
+1. Começa IMEDIATAMENTE por <JARVIS_SPEAK> (1 a 3 frases curtas e naturais para a voz arrancar rápido, sem fórmulas nem tabelas lidas em voz alta, ZERO asteriscos, ZERO frases robóticas):
+<JARVIS_SPEAK>Resumo falado natural e direto.</JARVIS_SPEAK>
+2. Emite uma linha curta de resumo de apoio:
+<JARVIS_CHAT>Resumo curto do assunto mostrado no ecrã.</JARVIS_CHAT>
+3. Emite o texto rico e completo para o ecrã (limpo, sem asteriscos *, #, \` ou markdown):
 <JARVIS_REPLY>
-Texto humano limpo.
+Explicação completa e clara para o ecrã.
 </JARVIS_REPLY>
-4. Emite as ações em JSON válido (para mostrar no Preview 3D/SVG/Math/Chart ou controlar o sistema):
+4. Emite as ações em JSON válido (show_explanation com 3-5 colunas + fórmula + legenda + exemplo resolvido + everydayExample + quickQuestion; show_math com passos; show_svg/show_3d; ou generate_image quando o pedido pedir imagem):
 <JARVIS_ACTIONS>[{"type":"..."}]</JARVIS_ACTIONS>
 5. Finaliza com o estado emocional:
 <JARVIS_MOOD>speaking</JARVIS_MOOD>`;

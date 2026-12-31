@@ -28,14 +28,16 @@ export interface DirectAudioUtterancePayload {
   convertedToWav: boolean;
   sizeKb: number;
   durationSec: number;
+  speechEndedAtMs?: number;
 }
 
 export interface MobileConversationOptions {
   userIdentity?: { isOwner?: boolean; callName?: string };
-  silenceMs?: number; // padrão 700ms (entre 600ms e 800ms)
+  silenceMs?: number; // padrão 620ms (mínimo fiável sem cortar frases a meio)
   lang?: string;
   onPhaseChange?: (phase: ConversationLoopPhase) => void;
-  onTranscript: (text: string) => void;
+  onSpeechStart?: () => void;
+  onTranscript: (text: string, timings?: { speechEndedAtMs: number; transcriptReadyAtMs: number }) => void;
   onDirectAudioUtterance?: (
     payload: DirectAudioUtterancePayload
   ) => boolean | void | Promise<boolean | void>;
@@ -91,7 +93,7 @@ export function isNaturalStopPhrase(text: string): boolean {
   );
 }
 
-const DEFAULT_SILENCE_MS = 750; // 750ms (resposta rápida entre 600ms e 800ms)
+const DEFAULT_SILENCE_MS = 620; // mínimo fiável sem cortar pausas naturais no meio da frase
 const MIN_SPEECH_HOLD_MS = 160; // ignora toques/cliques curtos
 const MIN_SPEECH_DURATION_MS = 420; // nunca envia áudios demasiado curtos
 const MAX_UTTERANCE_MS = 26000; // segurança contra ruído contínuo
@@ -402,7 +404,8 @@ export function createMobileConversationController(
   const sendAudioBlobToTranscribe = async (
     rawBlob: Blob,
     recordedMimeType: string,
-    rawDurationMs: number
+    rawDurationMs: number,
+    speechEndedAtMs: number
   ) => {
     if (!active) return;
     if (rawBlob.size < MIN_AUDIO_BLOB_BYTES || rawDurationMs < MIN_SPEECH_DURATION_MS) {
@@ -414,8 +417,7 @@ export function createMobileConversationController(
     }
 
     isTranscribing = true;
-    // Processamento invisível: não mostra "A transcrever..." nem "A pensar..." na interface
-    emitPhase(extSpeaking ? 'speaking' : 'listening');
+    emitPhase(extSpeaking ? 'speaking' : 'transcribing');
 
     if (transcribeAbort) {
       try {
@@ -464,6 +466,7 @@ export function createMobileConversationController(
           convertedToWav,
           sizeKb,
           durationSec,
+          speechEndedAtMs,
         });
         if (directHandled !== false) {
           options.onDiagnostic?.({
@@ -489,7 +492,7 @@ export function createMobileConversationController(
             if (active && !extSpeaking && !extThinking && !isTranscribing && !recorder) {
               startListeningSegment();
             }
-          }, 1200);
+          }, 650);
           return;
         }
       }
@@ -699,9 +702,10 @@ export function createMobileConversationController(
         return;
       }
 
-      // Envia texto transcrito limpo para o fluxo normal de resposta da Sara
+      // Envia texto transcrito limpo IMEDIATAMENTE para a IA (zero atraso extra)
+      const transcriptReadyAtMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       emitPhase('thinking');
-      options.onTranscript(gotTranscript);
+      options.onTranscript(gotTranscript, { speechEndedAtMs, transcriptReadyAtMs });
 
       clearResumeTimer();
       resumeTimer = setTimeout(() => {
@@ -709,7 +713,7 @@ export function createMobileConversationController(
         if (active && !extSpeaking && !extThinking && !isTranscribing && !recorder) {
           startListeningSegment();
         }
-      }, 2200);
+      }, 1500);
     } catch (err: any) {
       if (controller.signal.aborted || !active) return;
       isTranscribing = false;
@@ -821,8 +825,9 @@ export function createMobileConversationController(
         }
 
         const blob = new Blob(localChunks, { type: actualMime });
+        const endedPerfMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
         localChunks.length = 0;
-        void sendAudioBlobToTranscribe(blob, actualMime, speechDur);
+        void sendAudioBlobToTranscribe(blob, actualMime, speechDur, endedPerfMs);
       };
 
       rec.start(250);
@@ -925,6 +930,8 @@ export function createMobileConversationController(
             speechDetected = true;
             speechStartedAt = speechCandidateSince;
             lastVoiceAt = now;
+            // Pré-aquece a ligação à IA enquanto o utilizador ainda está a falar!
+            options.onSpeechStart?.();
           }
         } else {
           speechCandidateSince = 0;

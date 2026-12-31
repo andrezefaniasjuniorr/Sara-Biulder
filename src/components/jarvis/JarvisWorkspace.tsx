@@ -103,6 +103,7 @@ import {
   searchYouTubeTrack,
   subscribeTurnLatencyLogs,
   updateLatestImageLatency,
+  updateLatestRealAudioLatency,
   warmupJarvisConnection,
   type TurnLatencyEntry,
 } from '../../services/jarvisService';
@@ -149,6 +150,7 @@ import {
   resetTtsQuotaPause,
   resumePausedSaraSpeech,
   resumeVoiceReading,
+  setRealAudioStartListener,
   speakAsSara,
   startVoiceReading,
   stopVoiceReading,
@@ -258,6 +260,7 @@ interface JarvisWorkspaceProps {
   voiceEnabled: boolean;
   isListening: boolean;
   isSaraSpeaking: boolean;
+  isPreparingVoice?: boolean;
   isSaraSilenced: boolean;
   isVoiceProcessing?: boolean;
   isCallMode?: boolean;
@@ -840,6 +843,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   voiceEnabled,
   isListening,
   isSaraSpeaking,
+  isPreparingVoice = false,
   isSaraSilenced,
   isVoiceProcessing: _isVoiceProcessing = false,
   isCallMode = false,
@@ -925,6 +929,17 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   const [ttsStatus, setTtsStatus] = useState<TtsStatusSnapshot>(() => getTtsStatusSnapshot());
   const [ttsLogs, setTtsLogs] = useState<TtsDiagnosticEntry[]>(() => getTtsDiagnosticLogs());
   const [latencyLogs, setLatencyLogs] = useState<TurnLatencyEntry[]>(() => getTurnLatencyLogs());
+  const activeLatencyTimingRef = useRef<{
+    id: string | null;
+    speechEndedAtMs: number | null;
+    firstWordAtMs: number | null;
+    realAudioRecorded: boolean;
+  }>({
+    id: null,
+    speechEndedAtMs: null,
+    firstWordAtMs: null,
+    realAudioRecorded: false,
+  });
   useEffect(() => {
     const refreshTts = () => {
       setTtsStatus(getTtsStatusSnapshot());
@@ -933,10 +948,23 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
     refreshTts();
     const unsubTts = subscribeTtsDiagnostics(refreshTts);
     const unsubLatency = subscribeTurnLatencyLogs(setLatencyLogs);
+    setRealAudioStartListener((atPerfMs) => {
+      const ref = activeLatencyTimingRef.current;
+      if (ref.realAudioRecorded) return;
+      if (!ref.id && ref.firstWordAtMs === null && ref.speechEndedAtMs === null) return;
+      ref.realAudioRecorded = true;
+      updateLatestRealAudioLatency(ref.id, {
+        firstWordToRealAudioMs:
+          ref.firstWordAtMs !== null ? Math.max(0, atPerfMs - ref.firstWordAtMs) : null,
+        speechEndToRealAudioMs:
+          ref.speechEndedAtMs !== null ? Math.max(0, atPerfMs - ref.speechEndedAtMs) : null,
+      });
+    });
     warmupJarvisConnection(true);
     return () => {
       unsubTts();
       unsubLatency();
+      setRealAudioStartListener(null);
     };
   }, []);
   const [musicElapsedSec, setMusicElapsedSec] = useState(0);
@@ -3114,7 +3142,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
 
   // Executa ações estruturadas retornadas pela SARA JARVIS
   const applyJarvisActions = useCallback(
-    async (actions: JarvisActionPayload[] = [], uploadedDoc?: JarvisDocumentItem | null) => {
+    async (
+      actions: JarvisActionPayload[] = [],
+      uploadedDoc?: JarvisDocumentItem | null,
+      opts?: { skipGenerateImage?: boolean; latencyRecordIdRef?: { current: string | null } }
+    ) => {
       for (const act of actions) {
         switch (act.type) {
           case 'open_panel': {
@@ -3616,6 +3648,22 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             }
             break;
           }
+          case 'generate_image': {
+            const imgPrompt = String(act.prompt || act.query || act.title || '').trim();
+            if (imgPrompt && !opts?.skipGenerateImage) {
+              const rawStyle = String(act.style || 'realistic').toLowerCase();
+              const chosenStyle: SaraImageStyle =
+                rawStyle === '3d' || rawStyle === 'art' ? (rawStyle as SaraImageStyle) : 'realistic';
+              // Em paralelo, sem await — nunca bloqueia fala nem painéis
+              void runJarvisImageGeneration(imgPrompt, {
+                style: chosenStyle,
+                skipParallelSpeech: true,
+                skipFinishSpeak: true,
+                latencyRecordIdRef: opts?.latencyRecordIdRef,
+              });
+            }
+            break;
+          }
         }
       }
     },
@@ -3634,6 +3682,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       stageContent,
       playlist,
       currentTrackIndex,
+      runJarvisImageGeneration,
     ]
   );
 
@@ -4204,9 +4253,29 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       }
 
       const turnStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const rawVoiceTiming =
+        source === 'voice' && typeof window !== 'undefined'
+          ? (window as any).__saraLastVoiceTiming
+          : null;
+      if (source === 'voice' && typeof window !== 'undefined') {
+        (window as any).__saraLastVoiceTiming = null;
+      }
+      const speechEndedAtMs: number | null =
+        typeof rawVoiceTiming?.speechEndedAtMs === 'number' ? rawVoiceTiming.speechEndedAtMs : null;
+      const transcriptReadyAtMs: number | null =
+        typeof rawVoiceTiming?.transcriptReadyAtMs === 'number'
+          ? rawVoiceTiming.transcriptReadyAtMs
+          : null;
       let firstWordMs: number | null = null;
+      let firstWordPerfMs: number | null = null;
       let firstSpeechMs: number | null = null;
       let turnModelUsed = 'flash';
+      activeLatencyTimingRef.current = {
+        id: null,
+        speechEndedAtMs,
+        firstWordAtMs: null,
+        realAudioRecorded: false,
+      };
       const parallelImgReq = pendingParallelImageRef.current;
       pendingParallelImageRef.current = null;
       const parallelLatencyRef: { current: string | null } = { current: null };
@@ -4267,7 +4336,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       const res = await askJarvisAssistantStream(
         {
           prompt: parallelImgReq
-            ? `${userLabel}\n[A imagem já está a ser gerada em segundo plano. Responde de forma curta e natural agora sem esperar pela imagem e sem dizer que está a processar.]`
+            ? `${userLabel}\n[A imagem já está a ser gerada em segundo plano em paralelo. Em <JARVIS_SPEAK> dá um resumo curto e natural agora sem esperar pela imagem e sem dizer que está a processar; em <JARVIS_REPLY> e <JARVIS_ACTIONS> podes incluir normalmente explicação estruturada, conceitos ou fórmulas se o tema pedir.]`
             : userLabel,
           history: aiHistoryRef.current.slice(-6),
           memory,
@@ -4299,7 +4368,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             if (m) turnModelUsed = m;
           },
           onFirstWord: (ms, m) => {
-            if (firstWordMs === null) firstWordMs = ms;
+            if (firstWordMs === null) {
+              firstWordMs = ms;
+              firstWordPerfMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+              activeLatencyTimingRef.current.firstWordAtMs = firstWordPerfMs;
+            }
             if (m) turnModelUsed = m;
           },
           onSpeakSentence: (sentence) => {
@@ -4307,7 +4380,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             recordFirstSpeech();
             streamedSentences += 1;
             spokenDuringStream = true;
-            setMood('speaking');
+            // Mantém boca parada até o áudio real começar a tocar (onplaying)
+            setMood('thinking');
             speechSession?.pushSentence(sentence);
           },
           onSpeakReady: (speakText) => {
@@ -4316,7 +4390,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             }
             recordFirstSpeech();
             spokenDuringStream = true;
-            setMood('speaking');
+            setMood('thinking');
             if (speechSession) {
               speechSession.finish(speakText);
             } else {
@@ -4339,9 +4413,19 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         }
       );
 
-      parallelLatencyRef.current = recordTurnLatency({
+      const hasActionImg = Boolean(res.actions?.some((a) => a.type === 'generate_image' && (a.prompt || a.query || a.title)));
+      const newLatId = recordTurnLatency({
         source,
         model: res.modelUsed || turnModelUsed,
+        speechEndToTranscriptMs:
+          speechEndedAtMs !== null && transcriptReadyAtMs !== null
+            ? Math.max(0, Math.round(transcriptReadyAtMs - speechEndedAtMs))
+            : null,
+        transcriptToAiSendMs:
+          transcriptReadyAtMs !== null ? Math.max(0, Math.round(turnStartMs - transcriptReadyAtMs)) : null,
+        aiToFirstWordMs: firstWordMs,
+        firstWordToRealAudioMs: null,
+        speechEndToRealAudioMs: null,
         promptToFirstWordMs: firstWordMs,
         firstWordToFirstSpeechMs:
           firstWordMs !== null && firstSpeechMs !== null
@@ -4349,8 +4433,10 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             : null,
         promptToFirstSpeechMs: firstSpeechMs,
         imageBgMs: null,
-        imageStatus: parallelImgReq ? 'running' : 'none',
+        imageStatus: parallelImgReq || hasActionImg ? 'running' : 'none',
       });
+      parallelLatencyRef.current = newLatId;
+      activeLatencyTimingRef.current.id = newLatId;
 
       if (activeJarvisAbortRef.current === jarvisAbortController) {
         activeJarvisAbortRef.current = null;
@@ -4396,6 +4482,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         ? richPreview.summary
         : extractedFigure
         ? figureExplainFallback
+        : cleanFinalReply.length > 90
+        ? cleanFinalReply
         : buildCompactChatSummary({
             chatSummary: res.chatSummary,
             reply: cleanFinalReply,
@@ -4459,7 +4547,10 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       if (startedLongReading) {
         speechSession?.abort();
       }
-      await applyJarvisActions(res.actions, docToSend);
+      await applyJarvisActions(res.actions, docToSend, {
+        skipGenerateImage: Boolean(parallelImgReq),
+        latencyRecordIdRef: parallelLatencyRef,
+      });
 
       if (pendingResearchAction) {
         void (async () => {
@@ -4697,14 +4788,26 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
     externalDirectAudioRef.current = async (payload: DirectAudioUtterancePayload): Promise<boolean> => {
       if (isCallMode || isSaraSilenced) return true;
       const turnStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const speechEndedAtMs =
+        typeof payload.speechEndedAtMs === 'number' ? payload.speechEndedAtMs : null;
+      let transcriptReadyAtMs: number | null = null;
       let firstWordMs: number | null = null;
       let firstSpeechMs: number | null = null;
       let turnModelUsed = 'stream-direct-audio';
       let spokenDuringStream = false;
       let streamedSentences = 0;
       let transcriptCommitted = false;
+      let committedTranscript = '';
       let wakeRejected = false;
       let userMsgId = '';
+      let parallelImgLaunched = false;
+      const parallelLatencyRef: { current: string | null } = { current: null };
+      activeLatencyTimingRef.current = {
+        id: null,
+        speechEndedAtMs,
+        firstWordAtMs: null,
+        realAudioRecorded: false,
+      };
 
       if (activeJarvisAbortRef.current) {
         try {
@@ -4735,9 +4838,29 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         }
       };
 
+      const upsertUserTranscriptBubble = (partialText: string) => {
+        const cleanPartial = partialText.trim();
+        if (!cleanPartial || wakeRejected) return;
+        const nowT = new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' });
+        if (!userMsgId) {
+          userMsgId = `usr_v_${Date.now()}`;
+          setConversation((prev) => [
+            ...prev,
+            { id: userMsgId, sender: 'user', text: cleanPartial, timestamp: nowT },
+          ]);
+        } else {
+          setConversation((prev) =>
+            prev.map((e) => (e.id === userMsgId ? { ...e, text: cleanPartial } : e))
+          );
+        }
+      };
+
       const checkTranscriptGate = (trText: string) => {
         const cleanTr = trText.trim();
         if (!cleanTr) return;
+        if (transcriptReadyAtMs === null) {
+          transcriptReadyAtMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        }
         if (isNaturalStopPhrase(cleanTr)) {
           wakeRejected = true;
           abortCtrl.abort();
@@ -4756,21 +4879,51 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           speechSession?.abort();
           setStreamingReply(null);
           setMood('idle');
+          if (userMsgId) {
+            setConversation((prev) => prev.filter((e) => e.id !== userMsgId));
+          }
           return;
         }
         conversationActiveUntilRef.current = Date.now() + 25000;
+        committedTranscript = cleanTr;
         if (!transcriptCommitted) {
           transcriptCommitted = true;
           const nowT = new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' });
-          userMsgId = `usr_v_${Date.now()}`;
-          const entry: JarvisConversationEntry = {
-            id: userMsgId,
-            sender: 'user',
-            text: cleanTr,
-            timestamp: nowT,
-          };
-          aiHistoryRef.current = [...aiHistoryRef.current.slice(-18), entry];
-          setConversation((prev) => [...prev, entry]);
+          if (!userMsgId) {
+            userMsgId = `usr_v_${Date.now()}`;
+            const entry: JarvisConversationEntry = {
+              id: userMsgId,
+              sender: 'user',
+              text: cleanTr,
+              timestamp: nowT,
+            };
+            aiHistoryRef.current = [...aiHistoryRef.current.slice(-18), entry];
+            setConversation((prev) => [...prev, entry]);
+          } else {
+            const entry: JarvisConversationEntry = {
+              id: userMsgId,
+              sender: 'user',
+              text: cleanTr,
+              timestamp: nowT,
+            };
+            aiHistoryRef.current = [...aiHistoryRef.current.slice(-18), entry];
+            setConversation((prev) =>
+              prev.map((e) => (e.id === userMsgId ? { ...e, text: cleanTr } : e))
+            );
+          }
+
+          // Lança geração de imagem EM PARALELO assim que a transcrição final fecha!
+          const imgReq = extractImageGenRequest(wakeInfo.remainder || cleanTr);
+          if (imgReq && !parallelImgLaunched) {
+            parallelImgLaunched = true;
+            void runJarvisImageGeneration(imgReq.prompt, {
+              style: imgReq.style || 'realistic',
+              qualityTop: imgReq.qualityTop,
+              skipParallelSpeech: true,
+              skipFinishSpeak: true,
+              latencyRecordIdRef: parallelLatencyRef,
+            });
+          }
         } else if (userMsgId) {
           setConversation((prev) =>
             prev.map((e) => (e.id === userMsgId ? { ...e, text: cleanTr } : e))
@@ -4797,6 +4950,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           signal: abortCtrl.signal,
         },
         {
+          onTranscriptPartial: (partial) => {
+            if (!abortCtrl.signal.aborted && !transcriptCommitted) {
+              upsertUserTranscriptBubble(partial);
+            }
+          },
           onTranscript: (tr) => {
             if (!abortCtrl.signal.aborted) checkTranscriptGate(tr);
           },
@@ -4804,7 +4962,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             if (m) turnModelUsed = m;
           },
           onFirstWord: (ms, m) => {
-            if (firstWordMs === null) firstWordMs = ms;
+            if (firstWordMs === null) {
+              firstWordMs = ms;
+              activeLatencyTimingRef.current.firstWordAtMs =
+                typeof performance !== 'undefined' ? performance.now() : Date.now();
+            }
             if (m) turnModelUsed = m;
           },
           onSpeakSentence: (sentence) => {
@@ -4812,7 +4974,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             recordFirstSpeech();
             streamedSentences += 1;
             spokenDuringStream = true;
-            setMood('speaking');
+            // Boca permanece parada até o som real começar (onplaying)
+            setMood('thinking');
             speechSession?.pushSentence(sentence);
           },
           onSpeakReady: (speakText) => {
@@ -4827,7 +4990,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             }
             recordFirstSpeech();
             spokenDuringStream = true;
-            setMood('speaking');
+            setMood('thinking');
             if (speechSession) {
               speechSession.finish(speakText);
             } else {
@@ -4882,9 +5045,20 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         }
       }
 
-      recordTurnLatency({
+      const hasActionImg = Boolean(
+        res.actions?.some((a) => a.type === 'generate_image' && (a.prompt || a.query || a.title))
+      );
+      const newLatId = recordTurnLatency({
         source: 'voice',
         model: res.modelUsed || turnModelUsed,
+        speechEndToTranscriptMs:
+          speechEndedAtMs !== null && transcriptReadyAtMs !== null
+            ? Math.max(0, Math.round(transcriptReadyAtMs - speechEndedAtMs))
+            : null,
+        transcriptToAiSendMs: 0, // chamada única direta áudio → IA
+        aiToFirstWordMs: firstWordMs,
+        firstWordToRealAudioMs: null,
+        speechEndToRealAudioMs: null,
         promptToFirstWordMs: firstWordMs,
         firstWordToFirstSpeechMs:
           firstWordMs !== null && firstSpeechMs !== null
@@ -4892,20 +5066,126 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             : null,
         promptToFirstSpeechMs: firstSpeechMs,
         imageBgMs: null,
-        imageStatus: 'none',
+        imageStatus: parallelImgLaunched || hasActionImg ? 'running' : 'none',
+      });
+      parallelLatencyRef.current = newLatId;
+      activeLatencyTimingRef.current.id = newLatId;
+
+      const userLabel = committedTranscript || res.transcript || '';
+      const cleanFinalReply = sanitizeAssistantPlainText(res.reply) || 'Feito.';
+      const extractedFigure = extractChatVisualFigure(res.actions, userLabel);
+      const richPreview = extractRichExplanationPreview(res.actions);
+      const pendingResearchAction = !extractedFigure
+        ? res.actions?.find(
+            (a) => a.needsResearch && (a.type === 'show_explanation' || a.type === 'show_svg')
+          )
+        : undefined;
+      const chatEntryText = richPreview?.summary
+        ? richPreview.summary
+        : extractedFigure
+        ? extractedFigure.description || cleanFinalReply
+        : cleanFinalReply;
+
+      const saraTime = new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' });
+      const saraEntryId = `sara_v_${Date.now()}`;
+      const saraEntry: JarvisConversationEntry = {
+        id: saraEntryId,
+        sender: 'sara',
+        text: chatEntryText,
+        timestamp: saraTime,
+        isResearchingFigure: Boolean(pendingResearchAction),
+        ...(extractedFigure
+          ? {
+              figureSvg: extractedFigure.svgMarkup || undefined,
+              figureImageDataUrl: extractedFigure.imageDataUrl,
+              figureTitle: extractedFigure.title,
+              figureSubtitle: extractedFigure.subtitle,
+              figureDescription: extractedFigure.description || cleanFinalReply,
+            }
+          : {}),
+        ...(richPreview
+          ? {
+              previewSummary: richPreview.summary,
+              previewColumns: richPreview.columns,
+              previewFormula: richPreview.formula,
+              previewSimplifiedFormula: richPreview.simplifiedFormula,
+              previewSimplifiedFormulaNote: richPreview.simplifiedFormulaNote,
+              previewFormulaLegend: richPreview.formulaLegend,
+              previewSolvedExample: richPreview.solvedExample,
+              previewEverydayExample: richPreview.everydayExample,
+              previewQuickQuestion: richPreview.quickQuestion,
+            }
+          : {}),
+      };
+      aiHistoryRef.current = [...aiHistoryRef.current.slice(-18), saraEntry];
+      setConversation((prev) => [...prev, saraEntry]);
+
+      // Aplica painéis/colunas/fórmulas/SVG/3D/imagem em paralelo sem bloquear o áudio
+      await applyJarvisActions(res.actions, undefined, {
+        skipGenerateImage: parallelImgLaunched,
+        latencyRecordIdRef: parallelLatencyRef,
       });
 
-      const cleanFinalReply = sanitizeAssistantPlainText(res.reply) || '';
-      if (cleanFinalReply) {
-        const saraTime = new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' });
-        const saraEntry: JarvisConversationEntry = {
-          id: `sara_v_${Date.now()}`,
-          sender: 'sara',
-          text: cleanFinalReply,
-          timestamp: saraTime,
-        };
-        aiHistoryRef.current = [...aiHistoryRef.current.slice(-18), saraEntry];
-        setConversation((prev) => [...prev, saraEntry]);
+      if (pendingResearchAction) {
+        void (async () => {
+          const { researchRealDiagramOnline } = await import('../../services/diagramResearchService');
+          const researched = await researchRealDiagramOnline({
+            topic: pendingResearchAction.researchTopic || pendingResearchAction.title || userLabel,
+            prompt: userLabel,
+            userIdentity,
+          });
+          setConversation((prev) =>
+            prev.map((item) =>
+              item.id !== saraEntryId
+                ? item
+                : {
+                    ...item,
+                    isResearchingFigure: false,
+                    ...(researched?.svgCode || researched?.imageDataUrl
+                      ? {
+                          figureSvg: researched?.svgCode || item.figureSvg,
+                          figureImageDataUrl: researched?.imageDataUrl || item.figureImageDataUrl,
+                          figureTitle: researched?.title || item.figureTitle || pendingResearchAction.title,
+                          figureSubtitle: researched?.summary || item.figureSubtitle,
+                          figureDescription: researched?.summary || item.figureDescription || item.text,
+                        }
+                      : {}),
+                    ...(researched?.summary && !item.previewSummary
+                      ? { previewSummary: researched.summary }
+                      : {}),
+                    ...(researched?.sections && researched.sections.length >= 3
+                      ? { previewColumns: researched.sections }
+                      : researched?.sections?.length && (!item.previewColumns || item.previewColumns.length < 3)
+                      ? { previewColumns: researched.sections }
+                      : {}),
+                    ...(researched?.formula ? { previewFormula: researched.formula } : {}),
+                    ...(researched?.simplifiedFormula
+                      ? { previewSimplifiedFormula: researched.simplifiedFormula }
+                      : {}),
+                    ...(researched?.simplifiedFormulaNote
+                      ? { previewSimplifiedFormulaNote: researched.simplifiedFormulaNote }
+                      : {}),
+                    ...(researched?.formulaLegend?.length
+                      ? { previewFormulaLegend: researched.formulaLegend }
+                      : {}),
+                    ...(researched?.exampleBody
+                      ? {
+                          previewSolvedExample: {
+                            title: researched.exampleTitle || 'Exemplo Numérico Resolvido Passo a Passo',
+                            body: researched.exampleBody,
+                          },
+                        }
+                      : {}),
+                    ...(researched?.everydayExample
+                      ? { previewEverydayExample: researched.everydayExample }
+                      : {}),
+                    ...(researched?.quickQuestion
+                      ? { previewQuickQuestion: researched.quickQuestion }
+                      : {}),
+                  }
+            )
+          );
+        })();
       }
 
       // CRÍTICO: finalizar sempre a sessão de fala para fechar a fila WAV e voltar a ouvir automaticamente
@@ -4942,6 +5222,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
     tasks,
     alarms,
     userIdentity,
+    applyJarvisActions,
+    runJarvisImageGeneration,
   ]);
 
   useEffect(() => {
@@ -5292,6 +5574,12 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                             ? 'bg-rose-500/20 text-rose-200 border border-rose-400/40'
                             : isSaraSpeaking
                             ? 'bg-rose-500/20 text-rose-300 border border-rose-400/40'
+                            : isPreparingVoice
+                            ? 'bg-amber-500/20 text-amber-200 border border-amber-400/40'
+                            : isThinking || conversationPhase === 'thinking'
+                            ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/40'
+                            : conversationPhase === 'transcribing'
+                            ? 'bg-indigo-500/20 text-indigo-200 border border-indigo-400/40'
                             : isListening
                             ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
                             : 'bg-slate-800 text-slate-400'
@@ -5303,6 +5591,12 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                           ? 'SILENCIADA'
                           : isSaraSpeaking
                           ? 'A FALAR'
+                          : isPreparingVoice
+                          ? 'A PREPARAR VOZ'
+                          : isThinking || conversationPhase === 'thinking'
+                          ? 'A PENSAR'
+                          : conversationPhase === 'transcribing'
+                          ? 'A TRANSCREVER'
                           : isListening
                           ? 'MICROFONE ATIVO'
                           : 'EM ESPERA'}
@@ -7106,8 +7400,14 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                           ? 'MODO CHAMADA'
                           : isSaraSilenced
                           ? 'SILENCIADA'
-                          : conversationPhase === 'speaking' || isSaraSpeaking
+                          : isSaraSpeaking
                           ? 'A FALAR'
+                          : isPreparingVoice
+                          ? 'A PREPARAR VOZ'
+                          : isThinking || conversationPhase === 'thinking'
+                          ? 'A PENSAR'
+                          : conversationPhase === 'transcribing'
+                          ? 'A TRANSCREVER'
                           : conversationPhase === 'listening' || isListening
                           ? 'A OUVIR'
                           : 'DESLIGADO'}
@@ -7592,20 +7892,36 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                           </span>
                           <span>{lat.timestamp}</span>
                         </div>
+                        {lat.source === 'voice' && (
+                          <div>
+                            Fim fala→Tr.:{' '}
+                            <span className="text-cyan-200 font-bold">
+                              {lat.speechEndToTranscriptMs != null ? `${lat.speechEndToTranscriptMs}ms` : '--'}
+                            </span>{' '}
+                            • Tr.→IA:{' '}
+                            <span className="text-cyan-200 font-bold">
+                              {lat.transcriptToAiSendMs != null ? `${lat.transcriptToAiSendMs}ms` : '--'}
+                            </span>
+                          </div>
+                        )}
                         <div>
-                          1.ª palavra:{' '}
+                          IA→1.ª pal.:{' '}
                           <span className="text-emerald-300 font-bold">
                             {lat.promptToFirstWordMs !== null ? `${lat.promptToFirstWordMs}ms` : '--'}
                           </span>{' '}
-                          • 1.ª fala:{' '}
+                          • 1.ª pal.→Som:{' '}
                           <span className="text-cyan-300 font-bold">
-                            {lat.firstWordToFirstSpeechMs !== null ? `${lat.firstWordToFirstSpeechMs}ms` : '--'}
+                            {lat.firstWordToRealAudioMs != null ? `${lat.firstWordToRealAudioMs}ms` : '--'}
                           </span>
                         </div>
                         <div>
-                          Total → 1.ª fala:{' '}
+                          Total→Som:{' '}
                           <span className="text-amber-300 font-bold">
-                            {lat.promptToFirstSpeechMs !== null ? `${lat.promptToFirstSpeechMs}ms` : '--'}
+                            {lat.speechEndToRealAudioMs != null
+                              ? `${lat.speechEndToRealAudioMs}ms`
+                              : lat.promptToFirstSpeechMs !== null
+                              ? `${lat.promptToFirstSpeechMs}ms (pedido)`
+                              : '--'}
                           </span>
                           {lat.imageStatus !== 'none' && (
                             <span className="text-rose-300">

@@ -317,7 +317,7 @@ async function startServer() {
           '\n[ÁUDIO DIRETO DO UTILIZADOR]: Ouve o áudio anexado e responde logo em português (pt-PT). ' +
           'Primeiro emite <JARVIS_TRANSCRIPT>transcrição exata do que foi dito</JARVIS_TRANSCRIPT>. ' +
           'Se for silêncio, ruído ou não tiver sentido, emite <JARVIS_TRANSCRIPT></JARVIS_TRANSCRIPT><JARVIS_REPLY></JARVIS_REPLY> e mais nada. ' +
-          'Se for dirigido a ti, responde logo de forma curta, direta e natural com <JARVIS_SPEAK>...</JARVIS_SPEAK> e <JARVIS_REPLY>...</JARVIS_REPLY>.';
+          'Se for dirigido a ti: emite primeiro <JARVIS_SPEAK>resumo falado curto e natural (1 a 3 frases fáceis, SEM ler fórmulas nem tabelas)</JARVIS_SPEAK>, depois <JARVIS_CHAT>resumo curto</JARVIS_CHAT>, depois <JARVIS_REPLY>resposta completa e clara para o ecrã</JARVIS_REPLY>, depois <JARVIS_ACTIONS>[ações JSON: show_explanation com 3-5 colunas + fórmula + legenda + exemplo numérico + everydayExample + quickQuestion, show_math, show_svg/show_3d, ou generate_image quando pedir imagem]</JARVIS_ACTIONS> e <JARVIS_MOOD>speaking</JARVIS_MOOD>.';
         if (Array.isArray(contents)) {
           streamContents = [
             ...contents,
@@ -347,9 +347,8 @@ async function startServer() {
       const chain = isComplexPrompt ? MODEL_PRIORITY_CHAIN : FAST_VOICE_MODEL_CHAIN;
       const baseSystemInstr =
         getSaraJarvisStreamPrompt(req.body?.userIdentity) || SARA_JARVIS_STREAM_PROTOCOL;
-      const fastBrevityHint = isComplexPrompt
-        ? ''
-        : '\n[VELOCIDADE E NATURALIDADE]: Responde de forma curta, direta e humana (1 a 2 frases curtas por padrão). Só alonga se pedirem explicação completa. Nunca uses frases padrão repetidas.';
+      const fastBrevityHint =
+        '\n[SEPARAÇÃO FALA vs ECRÃ]: Em <JARVIS_SPEAK> dá sempre um resumo falado curto e natural (1 a 3 frases fáceis, SEM ler fórmulas, tabelas nem código). Em <JARVIS_REPLY> e <JARVIS_ACTIONS> NUNCA encurtes por causa do modo de voz: para qualquer pergunta técnica, científica, matemática, conceitual ou de estudo, entrega SEMPRE painéis/colunas (show_explanation), passos KaTeX (show_math), diagramas (show_svg/show_3d) ou generate_image quando pedirem imagem.';
 
       for (const model of chain) {
         const streamStart = Date.now();

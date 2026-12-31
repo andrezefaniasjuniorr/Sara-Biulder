@@ -249,6 +249,7 @@ import {
   setSaraSilenced,
   setSpeakingStateListener,
   setTtsApiKeyProvider,
+  setVoicePreparingListener,
   setVoiceVigiaMode,
   speakAsSara,
   speakAsSaraAndWait,
@@ -915,6 +916,8 @@ export default function App() {
   const [isListeningAfterBargeIn, setIsListeningAfterBargeIn] = useState(false);
   const [isVoiceProcessing, setIsVoiceProcessing] = useState(false);
   const [isSaraSpeaking, setIsSaraSpeaking] = useState(false);
+  const [isPreparingVoice, setIsPreparingVoice] = useState(false);
+  const isPreparingVoiceRef = useRef(false);
   const [isMicAllowedSaved, setIsMicAllowedSaved] = useState<boolean>(() => {
     try {
       return localStorage.getItem(MIC_PERMISSION_GRANTED_KEY) === 'true';
@@ -1232,10 +1235,20 @@ export default function App() {
     setSpeakingStateListener((speaking) => {
       isSaraSpeakingRef.current = speaking;
       setIsSaraSpeaking(speaking);
-      mobileConvRef.current?.setExternalState({ speaking });
+      mobileConvRef.current?.setExternalState({
+        speaking: speaking || isPreparingVoiceRef.current,
+      });
+    });
+    setVoicePreparingListener((preparing) => {
+      isPreparingVoiceRef.current = preparing;
+      setIsPreparingVoice(preparing);
+      mobileConvRef.current?.setExternalState({
+        speaking: isSaraSpeakingRef.current || preparing,
+      });
     });
     return () => {
       setSpeakingStateListener(null);
+      setVoicePreparingListener(null);
       mobileConvRef.current?.stop();
       mobileConvRef.current = null;
     };
@@ -10291,14 +10304,25 @@ Pedido do utilizador: ${activePrompt}`
         userIdentity: session
           ? { isOwner: session.isOwner, callName: session.callName }
           : undefined,
-        silenceMs: 750,
+        silenceMs: 620,
         lang: 'pt-PT',
+        onSpeechStart: () => {
+          warmupJarvisConnection(false);
+        },
         onPhaseChange: (phase) => {
           const uiPhase: ConversationLoopPhase =
-            phase === 'speaking' ? 'speaking' : phase === 'off' ? 'off' : 'listening';
+            phase === 'speaking'
+              ? 'speaking'
+              : phase === 'off'
+              ? 'off'
+              : phase === 'transcribing'
+              ? 'transcribing'
+              : phase === 'thinking'
+              ? 'thinking'
+              : 'listening';
           setConversationPhase(uiPhase);
           setIsListening(uiPhase === 'listening');
-          setIsVoiceProcessing(false);
+          setIsVoiceProcessing(uiPhase === 'transcribing');
         },
         onDirectAudioUtterance: async (payload) => {
           if (workspaceModeRef.current === 'jarvis' && jarvisDirectAudioRef.current) {
@@ -10307,9 +10331,12 @@ Pedido do utilizador: ${activePrompt}`
           }
           return false;
         },
-        onTranscript: (transcript) => {
+        onTranscript: (transcript, timings) => {
           unlockMobileAudio();
           setMicErrorMsg(null);
+          if (timings) {
+            (window as any).__saraLastVoiceTiming = timings;
+          }
           dispatchVoiceTranscriptForMobile(transcript);
         },
         onDiagnostic: (entry) => {
@@ -10694,6 +10721,7 @@ Pedido do utilizador: ${activePrompt}`
           isListening={isListening}
           isVoiceProcessing={isVoiceProcessing}
           isSaraSpeaking={isSaraSpeaking}
+          isPreparingVoice={isPreparingVoice}
           isSaraSilenced={isSaraSilenced}
           isCallMode={isCallMode}
           firebaseUserUid={effectiveStorageUid || undefined}

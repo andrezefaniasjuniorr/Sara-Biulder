@@ -401,7 +401,10 @@ export interface JarvisActionPayload {
     | 'remember_fact'
     | 'toggle_focus'
     | 'switch_mode'
-    | 'build_in_builder';
+    | 'build_in_builder'
+    | 'generate_image';
+  prompt?: string;
+  style?: string;
   goal?: string;
   title?: string;
   subtitle?: string;

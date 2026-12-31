@@ -416,6 +416,10 @@ function normalizeJarvisAction(act: any): JarvisActionPayload {
       normalized.dimensions = cleanDims;
     }
   }
+  if (normalized.type === 'generate_image') {
+    normalized.prompt = String(act?.prompt || act?.query || act?.title || '').trim();
+    normalized.style = String(act?.style || 'realistic').trim();
+  }
   if (normalized.type === 'show_explanation') {
     normalized.summary = act?.summary ? sanitizeAssistantPlainText(String(act.summary)) : undefined;
     normalized.visualImageDataUrl =
@@ -1853,6 +1857,11 @@ export interface TurnLatencyEntry {
   timestamp: string;
   source: 'voice' | 'text';
   model: string;
+  speechEndToTranscriptMs?: number | null;
+  transcriptToAiSendMs?: number | null;
+  aiToFirstWordMs?: number | null;
+  firstWordToRealAudioMs?: number | null;
+  speechEndToRealAudioMs?: number | null;
   promptToFirstWordMs: number | null;
   firstWordToFirstSpeechMs: number | null;
   promptToFirstSpeechMs: number | null;
@@ -1932,6 +1941,22 @@ export function updateLatestImageLatency(
   }
 }
 
+export function updateLatestRealAudioLatency(
+  id: string | null,
+  metrics: { firstWordToRealAudioMs?: number | null; speechEndToRealAudioMs?: number | null }
+): void {
+  const target = id ? latencyEntries.find((e) => e.id === id) : latencyEntries[0];
+  if (!target) return;
+  if (target.firstWordToRealAudioMs != null && target.speechEndToRealAudioMs != null) return;
+  if (typeof metrics.firstWordToRealAudioMs === 'number' && metrics.firstWordToRealAudioMs >= 0) {
+    target.firstWordToRealAudioMs = Math.round(metrics.firstWordToRealAudioMs);
+  }
+  if (typeof metrics.speechEndToRealAudioMs === 'number' && metrics.speechEndToRealAudioMs >= 0) {
+    target.speechEndToRealAudioMs = Math.round(metrics.speechEndToRealAudioMs);
+  }
+  notifyLatencyListeners();
+}
+
 let lastWarmupAt = 0;
 export function warmupJarvisConnection(force = false): void {
   if (typeof window === 'undefined' || (typeof navigator !== 'undefined' && !navigator.onLine)) {
@@ -1954,6 +1979,7 @@ export function warmupJarvisConnection(force = false): void {
 }
 
 export interface JarvisStreamCallbacks {
+  onTranscriptPartial?: (partial: string) => void;
   onTranscript?: (transcript: string) => void;
   onFirstWord?: (ms: number, model: string) => void;
   onSpeakSentence?: (sentence: string) => void;
@@ -2039,9 +2065,12 @@ async function runSingleJarvisAttempt(
               rawAccum += evt.text;
               const parsed = parseStreamingJarvisTags(rawAccum);
 
-              if (parsed.transcriptComplete && parsed.transcript && parsed.transcript !== lastTranscript) {
-                lastTranscript = parsed.transcript;
-                callbacks?.onTranscript?.(parsed.transcript);
+              if (parsed.transcript && parsed.transcript !== lastTranscript) {
+                callbacks?.onTranscriptPartial?.(parsed.transcript);
+                if (parsed.transcriptComplete) {
+                  lastTranscript = parsed.transcript;
+                  callbacks?.onTranscript?.(parsed.transcript);
+                }
               }
 
               if (!firstWordSent && (parsed.speak || parsed.reply)) {

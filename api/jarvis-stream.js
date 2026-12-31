@@ -58,6 +58,38 @@ export default async function handler(req, res) {
     let streamed = false;
     let lastError = null;
 
+    const hasDirectAudio = Boolean(body?.audioBase64 && String(body.audioBase64).length > 100);
+    let streamContents = contents;
+    if (hasDirectAudio) {
+      const cleanB64 = String(body.audioBase64)
+        .replace(/^data:audio\/[^;]+;base64,/i, '')
+        .replace(/\s+/g, '');
+      const audioMime = String(body?.audioMimeType || 'audio/wav')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      const audioInstr =
+        '\n[ÁUDIO DIRETO DO UTILIZADOR]: Ouve o áudio anexado e responde logo em português (pt-PT). ' +
+        'Primeiro emite <JARVIS_TRANSCRIPT>transcrição exata do que foi dito</JARVIS_TRANSCRIPT>. ' +
+        'Se for silêncio, ruído ou não tiver sentido, emite <JARVIS_TRANSCRIPT></JARVIS_TRANSCRIPT><JARVIS_REPLY></JARVIS_REPLY> e mais nada. ' +
+        'Se for dirigido a ti: emite primeiro <JARVIS_SPEAK>resumo falado curto e natural (1 a 3 frases fáceis, SEM ler fórmulas nem tabelas)</JARVIS_SPEAK>, depois <JARVIS_CHAT>resumo curto</JARVIS_CHAT>, depois <JARVIS_REPLY>resposta completa e clara para o ecrã</JARVIS_REPLY>, depois <JARVIS_ACTIONS>[ações JSON: show_explanation com 3-5 colunas + fórmula + legenda + exemplo numérico + everydayExample + quickQuestion, show_math, show_svg/show_3d, ou generate_image quando pedir imagem]</JARVIS_ACTIONS> e <JARVIS_MOOD>speaking</JARVIS_MOOD>.';
+      streamContents = [
+        ...(Array.isArray(contents) ? contents : []),
+        {
+          role: 'user',
+          parts: [
+            { inlineData: { mimeType: audioMime || 'audio/wav', data: cleanB64 } },
+            { text: audioInstr },
+          ],
+        },
+      ];
+    }
+
+    const baseSystemText =
+      getSaraJarvisStreamPrompt(body?.userIdentity, body) || SARA_JARVIS_STREAM_PROTOCOL;
+    const screenRichHint =
+      '\n[SEPARAÇÃO FALA vs ECRÃ]: Em <JARVIS_SPEAK> dá sempre um resumo falado curto e natural (1 a 3 frases fáceis, SEM ler fórmulas, tabelas nem código). Em <JARVIS_REPLY> e <JARVIS_ACTIONS> NUNCA encurtes por causa do modo de voz: para qualquer pergunta técnica, científica, matemática, conceitual ou de estudo, entrega SEMPRE painéis/colunas (show_explanation), passos KaTeX (show_math), diagramas (show_svg/show_3d) ou generate_image quando pedirem imagem.';
+
     const chain = preparedBody?.documentAttachment ? MODEL_PRIORITY_CHAIN : FAST_VOICE_MODEL_CHAIN;
     for (const model of chain) {
       let modelUnavailableGlobally = false;
@@ -67,13 +99,13 @@ export default async function handler(req, res) {
         let chunkWatchdog;
         try {
           sendEvent({ type: 'status', model });
-          const useGoogleSearch = shouldEnableGoogleSearchForPrompt(body?.prompt);
+          const useGoogleSearch = !hasDirectAudio && shouldEnableGoogleSearchForPrompt(body?.prompt);
           const streamResp = await withTimeout(
             client.models.generateContentStream({
               model,
-              contents,
+              contents: streamContents,
               config: {
-                systemInstruction: getSaraJarvisStreamPrompt(body?.userIdentity, body) || SARA_JARVIS_STREAM_PROTOCOL,
+                systemInstruction: `${baseSystemText}${screenRichHint}`,
                 ...(useGoogleSearch ? { tools: [{ googleSearch: {} }] } : {}),
                 ...(model.startsWith('gemini-4')
                   ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
@@ -82,7 +114,7 @@ export default async function handler(req, res) {
                   : { temperature: 0.9 }),
               },
             }),
-            9000,
+            hasDirectAudio ? 14000 : 9000,
             model
           );
 

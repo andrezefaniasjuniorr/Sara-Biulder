@@ -3554,7 +3554,8 @@ function playBlobOnSharedAudioElement(
   blobUrl: string,
   sizeKb: number,
   textForTimeout: string,
-  isStillActive: () => boolean
+  isStillActive: () => boolean,
+  onPlaybackState?: (playing: boolean) => void
 ): Promise<{ played: boolean; reason: string }> {
   return new Promise((resolve) => {
     const audioEl = ensureSharedTtsAudioElement();
@@ -3574,10 +3575,29 @@ function playBlobOnSharedAudioElement(
     sharedTtsAudioBusy = true;
 
     let done = false;
+    let playingNotified = false;
+    let lastCheckedTime = 0;
     let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const notifyPlaying = (playing: boolean) => {
+      if (playing) {
+        if (!playingNotified && !done && isStillActive()) {
+          playingNotified = true;
+          onPlaybackState?.(true);
+          realAudioStartListener?.(
+            typeof performance !== 'undefined' ? performance.now() : Date.now()
+          );
+        }
+      } else if (playingNotified) {
+        playingNotified = false;
+        onPlaybackState?.(false);
+      }
+    };
+
     const finish = (played: boolean, reason: string) => {
       if (done) return;
       done = true;
+      notifyPlaying(false);
       if (safetyTimer) {
         clearTimeout(safetyTimer);
         safetyTimer = null;
@@ -3586,6 +3606,9 @@ function playBlobOnSharedAudioElement(
         audioEl.onended = null;
         audioEl.onerror = null;
         audioEl.onloadedmetadata = null;
+        audioEl.onplaying = null;
+        audioEl.onpause = null;
+        audioEl.ontimeupdate = null;
       }
       sharedTtsAudioBusy = false;
       if (sharedTtsCurrentBlobUrl === blobUrl) {
@@ -3629,6 +3652,24 @@ function playBlobOnSharedAudioElement(
       }
     };
 
+    audioEl.onplaying = () => {
+      if (done || !isStillActive()) return;
+      if (!audioEl.paused) {
+        notifyPlaying(true);
+      }
+    };
+    audioEl.ontimeupdate = () => {
+      if (done || !isStillActive()) return;
+      if (!audioEl.paused && audioEl.currentTime > 0.02 && audioEl.currentTime >= lastCheckedTime) {
+        lastCheckedTime = audioEl.currentTime;
+        notifyPlaying(true);
+      }
+    };
+    audioEl.onpause = () => {
+      if (!done) {
+        notifyPlaying(false);
+      }
+    };
     audioEl.onended = () => {
       pushTtsDiagnostic('info', `Áudio servidor concluído (${sizeKb} KB).`);
       finish(true, 'ended');
@@ -3682,7 +3723,8 @@ function playBlobOnSharedAudioElement(
  */
 function speakRealSentenceNativeFallback(
   phrase: string,
-  isStillActive: () => boolean
+  isStillActive: () => boolean,
+  onPlaybackState?: (playing: boolean) => void
 ): Promise<{ played: boolean; reason: string }> {
   return new Promise((resolve) => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window) || !isStillActive()) {
@@ -3700,6 +3742,7 @@ function speakRealSentenceNativeFallback(
     pushTtsDiagnostic('warn', `Fallback speechSynthesis iniciado: "${cleanText.slice(0, 60)}"`);
 
     let done = false;
+    let startedNotified = false;
     let keepAlive: ReturnType<typeof setInterval> | null = null;
     let safetyTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -3714,6 +3757,10 @@ function speakRealSentenceNativeFallback(
     const finish = (played: boolean, reason: string) => {
       if (done) return;
       done = true;
+      if (startedNotified) {
+        startedNotified = false;
+        onPlaybackState?.(false);
+      }
       if (keepAlive) clearInterval(keepAlive);
       if (safetyTimer) clearTimeout(safetyTimer);
       releaseUtterance(utterance);
@@ -3723,8 +3770,19 @@ function speakRealSentenceNativeFallback(
 
     utterance.onstart = () => {
       pushTtsDiagnostic('info', 'Fallback speechSynthesis iniciou (onstart).');
+      if (!done && isStillActive() && !startedNotified) {
+        startedNotified = true;
+        onPlaybackState?.(true);
+        realAudioStartListener?.(
+          typeof performance !== 'undefined' ? performance.now() : Date.now()
+        );
+      }
     };
     utterance.onpause = () => {
+      if (startedNotified) {
+        startedNotified = false;
+        onPlaybackState?.(false);
+      }
       try {
         if (window.speechSynthesis.paused) window.speechSynthesis.resume();
       } catch {
@@ -3885,6 +3943,8 @@ function createServerAudioStreamingSession(
       activeStreamingAbortFn = null;
     }
     activeStreamingPauseFn = null;
+    setTtsPreparingState(false);
+    speakingStateListener?.(false);
   };
   activeStreamingAbortFn = abortThisSession;
 
@@ -3906,7 +3966,8 @@ function createServerAudioStreamingSession(
     bargeInAckActive = false;
     bargeInAckNormalized = '';
     startSpeechKeepAlive();
-    speakingStateListener?.(true);
+    // NÃO ativa speakingStateListener(true) antes do som real! Mostra apenas A PREPARAR VOZ.
+    setTtsPreparingState(true);
   };
 
   const finalizeSession = () => {
@@ -3927,6 +3988,7 @@ function createServerAudioStreamingSession(
     }
     activeStreamingPauseFn = null;
     clearActiveVoiceBufferFn?.();
+    setTtsPreparingState(false);
 
     if (mySeq === currentSpeechSeq && !aborted) {
       speakingStateListener?.(false);
@@ -3957,6 +4019,20 @@ function createServerAudioStreamingSession(
 
   const isStillActive = () => !aborted && !finalized && mySeq === currentSpeechSeq;
 
+  const handleRealPlaybackState = (playing: boolean) => {
+    if (!isStillActive()) {
+      setTtsPreparingState(false);
+      speakingStateListener?.(false);
+      return;
+    }
+    if (playing) {
+      setTtsPreparingState(false);
+      speakingStateListener?.(true);
+    } else {
+      speakingStateListener?.(false);
+    }
+  };
+
   const runPump = async () => {
     if (pumpRunning) return;
     pumpRunning = true;
@@ -3966,16 +4042,21 @@ function createServerAudioStreamingSession(
         lockSpeechMode();
         currentUtteranceNormalized = normalizeForRepeatCheck(item.text);
         recordSpokenEcho(item.text);
-        speakingStateListener?.(true);
 
         if (item.mode === 'native' || !item.fetchPromise) {
-          const fbRes = await speakRealSentenceNativeFallback(item.text, isStillActive);
+          setTtsPreparingState(true);
+          const fbRes = await speakRealSentenceNativeFallback(
+            item.text,
+            isStillActive,
+            handleRealPlaybackState
+          );
           if (!fbRes.played && isStillActive()) {
             pushTtsDiagnostic('error', `Voz nativa (cauda) falhou: ${fbRes.reason}`);
           }
           continue;
         }
 
+        setTtsPreparingState(true);
         const ttsRes = await item.fetchPromise;
         if (!isStillActive()) {
           if (ttsRes.blobUrl) {
@@ -3994,13 +4075,19 @@ function createServerAudioStreamingSession(
             ttsRes.blobUrl,
             ttsRes.sizeKb || 0,
             item.text,
-            isStillActive
+            isStillActive,
+            handleRealPlaybackState
           );
           spokenOk = playRes.played;
         }
 
         if (!spokenOk && isStillActive()) {
-          const fbRes = await speakRealSentenceNativeFallback(item.text, isStillActive);
+          setTtsPreparingState(true);
+          const fbRes = await speakRealSentenceNativeFallback(
+            item.text,
+            isStillActive,
+            handleRealPlaybackState
+          );
           if (!fbRes.played && isStillActive()) {
             pushTtsDiagnostic('error', `Voz falhou (servidor + fallback): ${fbRes.reason}`);
           }
@@ -4008,6 +4095,7 @@ function createServerAudioStreamingSession(
       }
     } finally {
       pumpRunning = false;
+      setTtsPreparingState(false);
       if (isStillActive() && streamEnded && queue.length === 0) {
         finalizeSession();
       }
@@ -5723,9 +5811,26 @@ function ensureVoicesLoadedListener(): void {
 ensureVoicesLoadedListener();
 
 let speakingStateListener: ((speaking: boolean) => void) | null = null;
+let voicePreparingListener: ((preparing: boolean) => void) | null = null;
+let realAudioStartListener: ((atPerfMs: number) => void) | null = null;
+let ttsPreparingFlag = false;
+
+function setTtsPreparingState(preparing: boolean): void {
+  if (ttsPreparingFlag === preparing) return;
+  ttsPreparingFlag = preparing;
+  voicePreparingListener?.(preparing);
+}
 
 export function setSpeakingStateListener(cb: ((speaking: boolean) => void) | null): void {
   speakingStateListener = cb;
+}
+
+export function setVoicePreparingListener(cb: ((preparing: boolean) => void) | null): void {
+  voicePreparingListener = cb;
+}
+
+export function setRealAudioStartListener(cb: ((atPerfMs: number) => void) | null): void {
+  realAudioStartListener = cb;
 }
 
 const queuedSpeeches: Array<{ text: string; enabled: boolean; options?: SpeakOptions }> = [];
@@ -5750,6 +5855,7 @@ export function stopSaraSpeech(preservePaused = false): void {
   bargeInAckActive = false;
   bargeInAckNormalized = '';
   currentUtteranceNormalized = '';
+  setTtsPreparingState(false);
   speakingStateListener?.(false);
   if (restartAfterSpeechTimer) {
     clearTimeout(restartAfterSpeechTimer);
