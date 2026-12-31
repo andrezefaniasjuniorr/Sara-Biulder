@@ -3067,10 +3067,122 @@ export function setTtsApiKeyProvider(fn: (() => string) | null): void {
 const TTS_PROVIDER_STORAGE_KEY = 'sara_tts_provider_v1';
 const EDGE_VOICE_STORAGE_KEY = 'sara_edge_tts_voice_v1';
 const DEFAULT_EDGE_VOICE_ID: EdgeTtsVoice = 'pt-BR-FranciscaNeural';
-const MAX_TTS_BLOCKS_PER_TURN = 6;
+const MAX_TTS_BLOCKS_PER_TURN = 24;
 const TTS_FIRST_BLOCK_MAX_CHARS = 220;
-const TTS_NEXT_BLOCK_MAX_CHARS = 320;
+const TTS_NEXT_BLOCK_MAX_CHARS = 340;
 const TTS_CACHE_MAX_ENTRIES = 40;
+
+const VOICE_TUNING_STORAGE_KEY = 'sara_voice_tuning_v1';
+
+export interface VoiceTuningSettings {
+  rate: number; // default 0.95
+  pitch: number; // auto default 1.0 (Dii) / 1.05 (Letícia)
+  pitchManuallySet: boolean;
+  duckMusicOnSpeak: boolean;
+  bargeInMusicAction: 'duck' | 'pause';
+}
+
+export function getAutoPitchForVoiceName(voiceName?: string | null): number {
+  const name = String(voiceName || '');
+  if (/let[ií]cia|rhvoice/i.test(name)) return 1.05;
+  if (/\bdii\b|sherpa/i.test(name)) return 1.0;
+  return 1.0;
+}
+
+export function getVoiceTuningSettings(): VoiceTuningSettings {
+  const fallback: VoiceTuningSettings = {
+    rate: 0.95,
+    pitch: 1.0,
+    pitchManuallySet: false,
+    duckMusicOnSpeak: true,
+    bargeInMusicAction: 'duck',
+  };
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const raw = window.localStorage.getItem(VOICE_TUNING_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<VoiceTuningSettings>;
+    return {
+      rate:
+        typeof parsed.rate === 'number' && Number.isFinite(parsed.rate)
+          ? Math.max(0.7, Math.min(1.3, parsed.rate))
+          : 0.95,
+      pitch:
+        typeof parsed.pitch === 'number' && Number.isFinite(parsed.pitch)
+          ? Math.max(0.75, Math.min(1.35, parsed.pitch))
+          : 1.0,
+      pitchManuallySet: Boolean(parsed.pitchManuallySet),
+      duckMusicOnSpeak: parsed.duckMusicOnSpeak !== false,
+      bargeInMusicAction: parsed.bargeInMusicAction === 'pause' ? 'pause' : 'duck',
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveVoiceTuningSettings(patch: Partial<VoiceTuningSettings>): VoiceTuningSettings {
+  const prev = getVoiceTuningSettings();
+  const next: VoiceTuningSettings = {
+    rate:
+      typeof patch.rate === 'number' && Number.isFinite(patch.rate)
+        ? Math.max(0.7, Math.min(1.3, Number(patch.rate.toFixed(2))))
+        : prev.rate,
+    pitch:
+      typeof patch.pitch === 'number' && Number.isFinite(patch.pitch)
+        ? Math.max(0.75, Math.min(1.35, Number(patch.pitch.toFixed(2))))
+        : prev.pitch,
+    pitchManuallySet:
+      typeof patch.pitchManuallySet === 'boolean'
+        ? patch.pitchManuallySet
+        : typeof patch.pitch === 'number'
+        ? true
+        : prev.pitchManuallySet,
+    duckMusicOnSpeak:
+      typeof patch.duckMusicOnSpeak === 'boolean' ? patch.duckMusicOnSpeak : prev.duckMusicOnSpeak,
+    bargeInMusicAction:
+      patch.bargeInMusicAction === 'pause' || patch.bargeInMusicAction === 'duck'
+        ? patch.bargeInMusicAction
+        : prev.bargeInMusicAction,
+  };
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(VOICE_TUNING_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  }
+  return next;
+}
+
+export function resetVoiceTuningSettings(): VoiceTuningSettings {
+  const sel = selectFreshNativeVoice();
+  const autoPitch = getAutoPitchForVoiceName(sel.voice?.name);
+  return saveVoiceTuningSettings({
+    rate: 0.95,
+    pitch: autoPitch,
+    pitchManuallySet: false,
+    duckMusicOnSpeak: true,
+    bargeInMusicAction: 'duck',
+  });
+}
+
+export function resolveEffectiveVoiceParams(voiceName?: string | null): { rate: number; pitch: number } {
+  const tuning = getVoiceTuningSettings();
+  const pitch = tuning.pitchManuallySet ? tuning.pitch : getAutoPitchForVoiceName(voiceName);
+  return { rate: tuning.rate, pitch };
+}
+
+export function listDetectedPortugueseVoices(): Array<{ name: string; lang: string; tag: string }> {
+  const sel = selectFreshNativeVoice();
+  return sel.ptVoices.map((v) => {
+    const tag = /let[ií]cia|rhvoice/i.test(v.name)
+      ? 'RHVoice'
+      : /\bdii\b|sherpa/i.test(v.name)
+      ? 'SherpaTTS'
+      : v.lang;
+    return { name: v.name, lang: v.lang, tag };
+  });
+}
 
 interface CachedTtsAudioEntry {
   base64: string;
@@ -3769,6 +3881,12 @@ function getAllSpeechVoicesSafe(): SpeechSynthesisVoice[] {
 }
 
 function pickPreferredVoiceFromList(pool: SpeechSynthesisVoice[]): SpeechSynthesisVoice {
+  // Prioriza vozes naturais em português instaladas localmente (RHVoice Letícia / SherpaTTS Dii) e Google feminina
+  const installedNatural = pool.find((v) =>
+    /\bdii\b|sherpa|let[ií]cia|rhvoice/i.test(v.name)
+  );
+  if (installedNatural) return installedNatural;
+
   const googleFemale = pool.find(
     (v) =>
       /google/i.test(v.name) &&
@@ -3777,7 +3895,7 @@ function pickPreferredVoiceFromList(pool: SpeechSynthesisVoice[]): SpeechSynthes
   if (googleFemale) return googleFemale;
 
   const preferredFemale = pool.find((v) =>
-    /leticia|letícia|francisca|raquel|maria|joana|luciana|vitoria|vitória|camila|ines|inês|fernanda|helena|female|rhvoice/i.test(
+    /francisca|raquel|maria|joana|luciana|vitoria|vitória|camila|ines|inês|fernanda|helena|female/i.test(
       v.name
     )
   );
@@ -3970,10 +4088,11 @@ function speakRealSentenceNativeFallback(
 
       const selectedVoice = selection.voice!;
       const chosenLabel = `${selectedVoice.name} (${selectedVoice.lang})`;
+      const effectiveParams = resolveEffectiveVoiceParams(selectedVoice.name);
       ttsLastVoiceUsed = chosenLabel;
       pushTtsDiagnostic(
         'info',
-        `Nativo válido | total=${totalCount} vozes | pt=${ptCount}: ${ptListLog} | escolhida [${selection.tier}]: ${chosenLabel} | lang=pt-BR`
+        `Nativo válido | total=${totalCount} vozes | pt=${ptCount}: ${ptListLog} | escolhida [${selection.tier}]: ${chosenLabel} | lang=pt-BR | vel=${effectiveParams.rate} | tom=${effectiveParams.pitch}`
       );
 
       let done = false;
@@ -3981,13 +4100,13 @@ function speakRealSentenceNativeFallback(
       let keepAlive: ReturnType<typeof setInterval> | null = null;
       let safetyTimer: ReturnType<typeof setTimeout> | null = null;
 
-      // SEMPRE lang pt-BR (nunca pt-MZ nem idioma do sistema)
+      // SEMPRE lang pt-BR (nunca pt-MZ nem idioma do sistema) com parâmetros suaves dos sliders
       const utterance = new SpeechSynthesisUtterance(cleanText);
       utterance.lang = 'pt-BR';
       utterance.voice = selectedVoice;
       utterance.volume = 1;
-      utterance.rate = 1;
-      utterance.pitch = 1.02;
+      utterance.rate = effectiveParams.rate;
+      utterance.pitch = effectiveParams.pitch;
       anchorUtterance(utterance);
 
       const finish = (played: boolean, reason: string) => {
@@ -6643,19 +6762,10 @@ export function speakAsSara(
       const hasExcitement = chunkText.includes('!');
       const hasQuestion = chunkText.includes('?');
       const utterance = new SpeechSynthesisUtterance(chunkText);
-      const safeBaseRate = isMobile
-        ? Math.min(1.12, Math.max(0.95, customBaseRate))
-        : customBaseRate;
+      const eff = resolveEffectiveVoiceParams(voice?.name);
       utterance.lang = 'pt-BR';
-      utterance.rate =
-        period === 'night'
-          ? Math.max(0.9, safeBaseRate - 0.03)
-          : hasExcitement
-          ? Math.min(1.22, safeBaseRate + 0.03)
-          : safeBaseRate;
-      utterance.pitch =
-        (period === 'night' ? 1.0 : period === 'morning' ? 1.06 : 1.04) +
-        (hasExcitement ? 0.04 : hasQuestion ? 0.03 : 0);
+      utterance.rate = eff.rate;
+      utterance.pitch = eff.pitch;
       utterance.volume = 1;
 
       if (voice) {
@@ -7141,19 +7251,10 @@ export function createStreamingSpeechSession(
     const hasExcitement = cleanText.includes('!');
     const hasQuestion = cleanText.includes('?');
     const utterance = new SpeechSynthesisUtterance(cleanText);
-    const safeBaseRate = isMobile
-      ? Math.min(1.12, Math.max(0.95, customBaseRate))
-      : customBaseRate;
+    const eff = resolveEffectiveVoiceParams(voice?.name);
     utterance.lang = 'pt-BR';
-    utterance.rate =
-      period === 'night'
-        ? Math.max(0.9, safeBaseRate - 0.03)
-        : hasExcitement
-        ? Math.min(1.22, safeBaseRate + 0.03)
-        : safeBaseRate;
-    utterance.pitch =
-      (period === 'night' ? 1.0 : period === 'morning' ? 1.06 : 1.04) +
-      (hasExcitement ? 0.04 : hasQuestion ? 0.03 : 0);
+    utterance.rate = eff.rate;
+    utterance.pitch = eff.pitch;
     utterance.volume = 1;
     if (voice) {
       utterance.voice = voice;

@@ -177,12 +177,70 @@ async function translatePromptToEnglish(rawPrompt) {
   return clean;
 }
 
-async function tryGeneratePollinations(fullPrompt, seed, styleKey) {
-  const modelLabel = `pollinations.ai/flux (${styleKey})`;
-  const pollinationsUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(fullPrompt)}?width=1280&height=1280&seed=${seed}&model=flux&enhance=true&nologo=true&safe=false`;
+function parsePollinationsError(status, rawBody, headers) {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(rawBody);
+  } catch {
+    parsed = null;
+  }
+  const errMsg = String(parsed?.error?.message || parsed?.message || rawBody || '').trim();
+  const errCode = String(parsed?.error?.code || '').trim().toUpperCase();
+  const retryHdr = Number(headers?.get?.('retry-after'));
+  const retryMatch = errMsg.match(/retry\s+after\s+(\d+)\s*s/i);
+  const retryAfterSec =
+    Number.isFinite(retryHdr) && retryHdr > 0
+      ? Math.ceil(retryHdr)
+      : retryMatch
+      ? Number(retryMatch[1])
+      : null;
+
+  if (status === 402 || errCode === 'FREE_LIMIT' || /free\s+limit\s+reached|payment/i.test(errMsg)) {
+    return {
+      code: 'QUOTA_LIMIT',
+      retryAfterSec,
+      userMessage: retryAfterSec
+        ? `Limite gratuito de imagens atingido neste momento (HTTP 402). Aguarda ${retryAfterSec}s e toca em Tentar outra vez.`
+        : 'Limite gratuito de imagens atingido neste momento (HTTP 402). Aguarda alguns segundos e tenta outra vez.',
+      detail: `HTTP ${status} (${errCode || 'FREE_LIMIT'}) — ${errMsg.slice(0, 220)}`,
+    };
+  }
+  if (status === 429) {
+    return {
+      code: 'RATE_LIMIT',
+      retryAfterSec,
+      userMessage: retryAfterSec
+        ? `Muitos pedidos de imagem seguidos (HTTP 429). Aguarda ${retryAfterSec}s e tenta outra vez.`
+        : 'Muitos pedidos de imagem seguidos (HTTP 429). Tenta outra vez em breve.',
+      detail: `HTTP 429 — ${errMsg.slice(0, 220)}`,
+    };
+  }
+  if (status === 401 || status === 403) {
+    return {
+      code: 'AUTH_BLOCKED',
+      retryAfterSec: null,
+      userMessage: `Serviço de imagem bloqueou o pedido ou exige chave (HTTP ${status}).`,
+      detail: `HTTP ${status} — ${errMsg.slice(0, 220)}`,
+    };
+  }
+  return {
+    code: status === 504 ? 'TIMEOUT' : 'UPSTREAM_ERROR',
+    retryAfterSec: null,
+    userMessage: `Não foi possível gerar a imagem agora (HTTP ${status}). Tenta outra vez.`,
+    detail: `HTTP ${status}${errMsg ? ` — ${errMsg.slice(0, 220)}` : ' — Resposta sem imagem.'}`,
+  };
+}
+
+async function tryGeneratePollinations(fullPrompt, seed, styleKey, opts = {}) {
+  const pModel = opts.model || 'flux';
+  const w = opts.width || 1024;
+  const h = opts.height || 1024;
+  const timeoutMs = opts.timeoutMs || 20000;
+  const modelLabel = `pollinations.ai/${pModel} (${styleKey}, ${w}x${h})`;
+  const pollinationsUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(fullPrompt)}?width=${w}&height=${h}&seed=${seed}&model=${pModel}&nologo=true`;
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 45000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const upstream = await fetch(pollinationsUrl, {
       method: 'GET',
@@ -194,21 +252,36 @@ async function tryGeneratePollinations(fullPrompt, seed, styleKey) {
 
     const detectedMime = detectImageMimeFromBuffer(buf, upstream.headers.get('content-type'));
     if (detectedMime) {
-      return { ok: true, buffer: buf, mime: detectedMime, modelLabel };
+      const usedModel = upstream.headers.get('x-model-used') || pModel;
+      return { ok: true, buffer: buf, mime: detectedMime, modelLabel: `pollinations.ai/${usedModel} (${w}x${h})` };
     }
-    const detail = new TextDecoder().decode(buf).trim().slice(0, 220);
     const status = upstream.status || 503;
+    const rawErr = new TextDecoder().decode(buf).trim().slice(0, 500);
+    const parsedErr = parsePollinationsError(status, rawErr, upstream.headers);
     return {
       ok: false,
       status,
-      detail: `HTTP ${status}${detail ? ` — ${detail}` : ' — Resposta inválida sem imagem.'}`,
+      code: parsedErr.code,
+      retryAfterSec: parsedErr.retryAfterSec,
+      userMessage: parsedErr.userMessage,
+      detail: parsedErr.detail,
       modelLabel,
     };
   } catch (err) {
     clearTimeout(timer);
-    const status = err?.name === 'AbortError' ? 504 : 503;
-    const errMsg = err?.name === 'AbortError' ? 'Timeout após 45s' : err?.message || 'Erro de rede';
-    return { ok: false, status, detail: errMsg, modelLabel };
+    const isTimeout = err?.name === 'AbortError';
+    const status = isTimeout ? 504 : 503;
+    return {
+      ok: false,
+      status,
+      code: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
+      retryAfterSec: null,
+      userMessage: isTimeout
+        ? `Tempo esgotado ao gerar imagem (${Math.round(timeoutMs / 1000)}s). Tenta outra vez.`
+        : `Erro de ligação ao serviço de imagem: ${err?.message || 'falha de rede'}.`,
+      detail: isTimeout ? `Timeout após ${Math.round(timeoutMs / 1000)}s` : err?.message || 'Erro de rede',
+      modelLabel,
+    };
   }
 }
 
@@ -234,7 +307,7 @@ async function tryGenerateHuggingFaceTop(fullPrompt, seed) {
 
     for (let i = 0; i < payloads.length; i += 1) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 60000);
+      const timer = setTimeout(() => controller.abort(), 25000);
       try {
         const upstream = await fetch(provider.url, {
           method: 'POST',
@@ -344,6 +417,42 @@ export async function onRequestPost(context) {
     });
   }
 
+  const reqStartMs = Date.now();
+  const sendSuccess = async (buffer, mime, modelLabel, fallbackUsed) => {
+    await clearBackendImageError(modelLabel);
+    return new Response(buffer, {
+      status: 200,
+      headers: {
+        'Content-Type': mime,
+        'Cache-Control': 'no-store',
+        'X-Image-Model': modelLabel,
+        'X-Image-Elapsed-Ms': String(Date.now() - reqStartMs),
+        'X-Image-Fallback-Used': fallbackUsed ? '1' : '0',
+      },
+    });
+  };
+  const sendErrorJson = async (payload) => {
+    await recordBackendImageError(payload.detail, payload.status, payload.modelLabel);
+    const httpStatus = payload.status >= 400 && payload.status < 600 ? payload.status : 503;
+    return new Response(
+      JSON.stringify({
+        ok: false,
+        code: payload.code,
+        status: payload.status,
+        error: payload.userMessage,
+        detail: payload.detail,
+        model: payload.modelLabel,
+        stage: payload.stage,
+        retryAfterSec: payload.retryAfterSec ?? null,
+        elapsedMs: Date.now() - reqStartMs,
+      }),
+      {
+        status: httpStatus,
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+      }
+    );
+  };
+
   const englishPrompt = await translatePromptToEnglish(prompt);
   const styleSuffix = IMAGE_STYLE_SUFFIXES[styleKey] || IMAGE_STYLE_SUFFIXES.realistic;
   const fullPrompt = `${englishPrompt}, ${styleSuffix}, ${QUALITY_PROMPT_SUFFIX}`;
@@ -351,60 +460,87 @@ export async function onRequestPost(context) {
   if (mode === 'top') {
     const topResult = await tryGenerateHuggingFaceTop(fullPrompt, seed);
     if (topResult.ok) {
-      await clearBackendImageError(topResult.modelLabel);
-      return new Response(topResult.buffer, {
-        status: 200,
-        headers: {
-          'Content-Type': topResult.mime,
-          'Cache-Control': 'no-store',
-        },
-      });
+      return sendSuccess(topResult.buffer, topResult.mime, topResult.modelLabel, false);
     }
-    await recordBackendImageError(topResult.detail, topResult.status, topResult.modelLabel);
-    return new Response(USER_GENERIC_ERROR, {
-      status: 503,
-      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    const isMissingKey = topResult.status === 401;
+    return sendErrorJson({
+      status: topResult.status || 503,
+      code: isMissingKey ? 'MISSING_KEY' : 'TOP_ERROR',
+      userMessage: isMissingKey
+        ? 'Qualidade Top requer a Chave de Imagem configurada no painel Admin.'
+        : `Qualidade Top falhou (${topResult.detail}). Tenta outra vez.`,
+      detail: topResult.detail,
+      modelLabel: topResult.modelLabel,
+      stage: 'top_provider',
     });
   }
 
-  const fastResult = await tryGeneratePollinations(fullPrompt, seed, styleKey);
+  const fastResult = await tryGeneratePollinations(fullPrompt, seed, styleKey, {
+    model: 'flux',
+    width: 1024,
+    height: 1024,
+    timeoutMs: 20000,
+  });
   if (fastResult.ok) {
-    await clearBackendImageError(fastResult.modelLabel);
-    return new Response(fastResult.buffer, {
-      status: 200,
-      headers: {
-        'Content-Type': fastResult.mime,
-        'Cache-Control': 'no-store',
-      },
+    return sendSuccess(fastResult.buffer, fastResult.mime, fastResult.modelLabel, false);
+  }
+
+  if (
+    mode === 'auto' &&
+    fastResult.code !== 'QUOTA_LIMIT' &&
+    fastResult.code !== 'RATE_LIMIT' &&
+    fastResult.code !== 'AUTH_BLOCKED'
+  ) {
+    const altResult = await tryGeneratePollinations(fullPrompt, seed, styleKey, {
+      model: 'sana',
+      width: 768,
+      height: 768,
+      timeoutMs: 16000,
+    });
+    if (altResult.ok) {
+      return sendSuccess(altResult.buffer, altResult.mime, altResult.modelLabel, true);
+    }
+    const topFallback = await tryGenerateHuggingFaceTop(fullPrompt, seed);
+    if (topFallback.ok) {
+      return sendSuccess(topFallback.buffer, topFallback.mime, topFallback.modelLabel, true);
+    }
+    return sendErrorJson({
+      status: altResult.status || fastResult.status,
+      code: altResult.code || fastResult.code,
+      userMessage: altResult.userMessage || fastResult.userMessage || USER_GENERIC_ERROR,
+      detail: `Flux: ${fastResult.detail} | Sana: ${altResult.detail} | Top: ${topFallback.detail}`,
+      modelLabel: `${fastResult.modelLabel} -> ${altResult.modelLabel}`,
+      retryAfterSec: altResult.retryAfterSec ?? fastResult.retryAfterSec,
+      stage: 'fallback',
     });
   }
 
   if (mode === 'auto') {
-    const topFallback = await tryGenerateHuggingFaceTop(fullPrompt, seed);
-    if (topFallback.ok) {
-      await clearBackendImageError(topFallback.modelLabel);
-      return new Response(topFallback.buffer, {
-        status: 200,
-        headers: {
-          'Content-Type': topFallback.mime,
-          'Cache-Control': 'no-store',
-        },
+    const vault = await getBackendImageKey();
+    if (String(vault?.imageKey || '').trim()) {
+      const topFallback = await tryGenerateHuggingFaceTop(fullPrompt, seed);
+      if (topFallback.ok) {
+        return sendSuccess(topFallback.buffer, topFallback.mime, topFallback.modelLabel, true);
+      }
+      return sendErrorJson({
+        status: topFallback.status || fastResult.status,
+        code: fastResult.code,
+        userMessage: `${fastResult.userMessage} (Alternativo falhou: HTTP ${topFallback.status}.)`,
+        detail: `Pollinations: ${fastResult.detail} | Qualidade Top: ${topFallback.detail}`,
+        modelLabel: `${fastResult.modelLabel} -> ${topFallback.modelLabel}`,
+        retryAfterSec: fastResult.retryAfterSec,
+        stage: 'fallback',
       });
     }
-    await recordBackendImageError(
-      `Pollinations: ${fastResult.detail} | Qualidade Top: ${topFallback.detail}`,
-      topFallback.status || fastResult.status,
-      `${fastResult.modelLabel} -> ${topFallback.modelLabel}`
-    );
-    return new Response(USER_GENERIC_ERROR, {
-      status: 503,
-      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-    });
   }
 
-  await recordBackendImageError(fastResult.detail, fastResult.status, fastResult.modelLabel);
-  return new Response(USER_GENERIC_ERROR, {
-    status: 503,
-    headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+  return sendErrorJson({
+    status: fastResult.status || 503,
+    code: fastResult.code || 'IMAGE_ERROR',
+    userMessage: fastResult.userMessage || USER_GENERIC_ERROR,
+    detail: fastResult.detail,
+    modelLabel: fastResult.modelLabel,
+    retryAfterSec: fastResult.retryAfterSec,
+    stage: 'primary',
   });
 }

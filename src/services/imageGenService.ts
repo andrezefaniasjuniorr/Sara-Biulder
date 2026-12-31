@@ -349,42 +349,80 @@ export function buildParallelImageExplanationSpeech(
   );
 }
 
-export type GenerateSaraImageResult =
-  | { ok: true; dataUrl: string; seed: number; style: SaraImageStyle; isTopQuality: boolean }
-  | { ok: false; error: string };
+export type SaraImageStage = 'preparing' | 'generating' | 'fallback' | 'loading';
 
-async function translatePromptToEnglishClient(rawPrompt: string): Promise<string> {
-  const clean = String(rawPrompt || '').trim();
-  if (!clean) return '';
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4500);
-  try {
-    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=${encodeURIComponent(clean)}`;
-    const res = await fetch(url, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: controller.signal,
-    });
-    if (res.ok) {
-      const text = await res.text();
-      const data = JSON.parse(text) as unknown;
-      if (Array.isArray(data) && Array.isArray(data[0])) {
-        const translated = (data[0] as unknown[])
-          .map((part) => (Array.isArray(part) && typeof part[0] === 'string' ? part[0] : ''))
-          .join('')
-          .trim();
-        if (translated) return translated;
-      }
-    }
-  } catch {
-    // fallback para o prompt original
-  } finally {
-    clearTimeout(timer);
-  }
-
-  return clean;
+export interface ImageDiagnosticLogEntry {
+  id: string;
+  timestamp: string;
+  stage: string;
+  model: string;
+  elapsedMs: number;
+  status: string;
+  error?: string;
 }
+
+const MAX_IMAGE_LOGS = 20;
+let imageDiagnosticLogs: ImageDiagnosticLogEntry[] = [];
+const imageLogListeners = new Set<() => void>();
+
+function emitImageLogs() {
+  for (const fn of imageLogListeners) {
+    try {
+      fn();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function subscribeImageDiagnosticLogs(listener: () => void): () => void {
+  imageLogListeners.add(listener);
+  return () => imageLogListeners.delete(listener);
+}
+
+export function getImageDiagnosticLogs(): ImageDiagnosticLogEntry[] {
+  return [...imageDiagnosticLogs];
+}
+
+export function clearImageDiagnosticLogs(): void {
+  imageDiagnosticLogs = [];
+  emitImageLogs();
+}
+
+export function pushImageDiagnosticLog(entry: Omit<ImageDiagnosticLogEntry, 'id' | 'timestamp'>): void {
+  const full: ImageDiagnosticLogEntry = {
+    id: `imglog_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: new Date().toLocaleTimeString('pt-PT', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    }),
+    ...entry,
+  };
+  imageDiagnosticLogs = [full, ...imageDiagnosticLogs].slice(0, MAX_IMAGE_LOGS);
+  emitImageLogs();
+}
+
+export type GenerateSaraImageResult =
+  | {
+      ok: true;
+      dataUrl: string;
+      seed: number;
+      style: SaraImageStyle;
+      isTopQuality: boolean;
+      modelUsed?: string;
+      elapsedMs?: number;
+    }
+  | {
+      ok: false;
+      error: string;
+      code?: string;
+      status?: number;
+      modelUsed?: string;
+      elapsedMs?: number;
+      cancelled?: boolean;
+      retryAfterSec?: number | null;
+    };
 
 async function detectImageMimeFromBlob(
   blob: Blob,
@@ -443,6 +481,21 @@ async function detectImageMimeFromBlob(
   return null;
 }
 
+function blobToPersistentDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve) => {
+    try {
+      const reader = new FileReader();
+      reader.onload = () => {
+        resolve(typeof reader.result === 'string' ? reader.result : '');
+      };
+      reader.onerror = () => resolve('');
+      reader.readAsDataURL(blob);
+    } catch {
+      resolve('');
+    }
+  });
+}
+
 export async function generateSaraImage(
   prompt: string,
   options?: {
@@ -450,65 +503,71 @@ export async function generateSaraImage(
     seed?: number;
     previousSeed?: number;
     qualityMode?: 'fast' | 'top' | 'auto';
+    signal?: AbortSignal;
+    onProgress?: (stage: SaraImageStage, label: string) => void;
   }
 ): Promise<GenerateSaraImageResult> {
   const cleanPrompt = String(prompt || '').trim();
   if (!cleanPrompt) {
     return {
       ok: false,
-      error: IMAGE_GENERIC_ERROR_MESSAGE,
+      error: 'Descrição da imagem está vazia.',
+      code: 'EMPTY_PROMPT',
     };
   }
 
   const style: SaraImageStyle = options?.style || 'realistic';
   const seed = options?.seed || generateNewImageSeed(options?.previousSeed);
   const qualityMode = options?.qualityMode || 'auto';
-  const styleOption =
-    IMAGE_STYLE_OPTIONS.find((opt) => opt.id === style) || IMAGE_STYLE_OPTIONS[0];
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const elapsedNow = () =>
+    Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt));
 
-  if (qualityMode !== 'top') {
-    const englishPrompt = await translatePromptToEnglishClient(cleanPrompt);
-    const fullPrompt = `${englishPrompt}, ${styleOption.promptSuffix}, ${IMAGE_QUALITY_SUFFIX}`;
-    const pollinationsUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(fullPrompt)}?width=1280&height=1280&seed=${seed}&model=flux&enhance=true&nologo=true&safe=false`;
+  options?.onProgress?.('preparing', 'A preparar descrição da imagem...');
+  pushImageDiagnosticLog({
+    stage: 'preparar',
+    model: qualityMode === 'top' ? 'hf-top' : 'pollinations.ai/flux',
+    elapsedMs: 0,
+    status: 'iniciado',
+  });
 
-    // 1) GERADOR 1 - Pollinations (Rápido) com .blob() e URL.createObjectURL(blob)
-    const directController = new AbortController();
-    const directTimer = setTimeout(() => directController.abort(), 45000);
-    try {
-      const response = await fetch(pollinationsUrl, {
-        method: 'GET',
-        signal: directController.signal,
-      });
-      const rawBlob = await response.blob();
-      clearTimeout(directTimer);
-
-      const detectedMime = await detectImageMimeFromBlob(
-        rawBlob,
-        response.headers.get('content-type')
-      );
-      if (detectedMime) {
-        const typedBlob = rawBlob.type?.startsWith('image/')
-          ? rawBlob
-          : new Blob([rawBlob], { type: detectedMime });
-        const objectUrl = URL.createObjectURL(typedBlob);
-        return {
-          ok: true,
-          dataUrl: objectUrl,
-          seed,
-          style,
-          isTopQuality: false,
-        };
-      }
-    } catch {
-      clearTimeout(directTimer);
-    }
+  if (options?.signal?.aborted) {
+    return { ok: false, error: 'Geração de imagem cancelada.', code: 'CANCELLED', cancelled: true, elapsedMs: elapsedNow() };
   }
 
-  // 2) GERADOR 2 - Qualidade Top (ou fallback automático se o Pollinations falhar)
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    const msg = 'Sem ligação à internet para gerar imagens agora.';
+    pushImageDiagnosticLog({ stage: 'rede', model: 'offline', elapsedMs: elapsedNow(), status: 'erro', error: msg });
+    return { ok: false, error: msg, code: 'OFFLINE', elapsedMs: elapsedNow() };
+  }
+
+  // Pedido único ao servidor (/api/image/generate) com timeout de segurança de 32s e fallback automático interno.
+  // Evita esperar 45s no cliente + 45s no servidor em série!
   const backendController = new AbortController();
-  const backendTimer = setTimeout(() => backendController.abort(), 65000);
+  let timedOut = false;
+  let userCancelled = false;
+
+  const onExternalAbort = () => {
+    userCancelled = true;
+    backendController.abort();
+  };
+  options?.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  const backendTimer = setTimeout(() => {
+    timedOut = true;
+    backendController.abort();
+  }, qualityMode === 'top' ? 35000 : 32000);
+
+  const fallbackStageTimer = setTimeout(() => {
+    if (!backendController.signal.aborted) {
+      options?.onProgress?.('fallback', 'A tentar modelo alternativo...');
+    }
+  }, 15000);
+
+  options?.onProgress?.('generating', qualityMode === 'top' ? 'A gerar em Qualidade Top...' : 'A gerar imagem...');
+
   try {
-    const fallbackRes = await fetch('/api/image/generate', {
+    const res = await fetch('/api/image/generate', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -521,32 +580,60 @@ export async function generateSaraImage(
       }),
       signal: backendController.signal,
     });
-    const fallbackBlob = await fallbackRes.blob();
-    clearTimeout(backendTimer);
 
-    const detectedMime = await detectImageMimeFromBlob(
-      fallbackBlob,
-      fallbackRes.headers.get('content-type')
-    );
-    if (detectedMime) {
-      const typedBlob = fallbackBlob.type?.startsWith('image/')
-        ? fallbackBlob
-        : new Blob([fallbackBlob], { type: detectedMime });
-      const objectUrl = URL.createObjectURL(typedBlob);
+    clearTimeout(backendTimer);
+    clearTimeout(fallbackStageTimer);
+
+    const modelHeader = res.headers.get('x-image-model') || (qualityMode === 'top' ? 'hf-top' : 'pollinations.ai/flux');
+    const fallbackUsed = res.headers.get('x-image-fallback-used') === '1';
+    const rawBlob = await res.blob();
+    const detectedMime = await detectImageMimeFromBlob(rawBlob, res.headers.get('content-type'));
+
+    if (res.ok && detectedMime) {
+      options?.onProgress?.('loading', 'A carregar imagem...');
+      const typedBlob = rawBlob.type?.startsWith('image/')
+        ? rawBlob
+        : new Blob([rawBlob], { type: detectedMime });
+      // Converte para data URL persistente (comprimida se grande) para ficar guardada no histórico!
+      const rawDataUrl = await blobToPersistentDataUrl(typedBlob);
+      const persistentUrl = rawDataUrl
+        ? rawDataUrl.length > 480000
+          ? await compressImageForStorage(rawDataUrl, 768, 0.84)
+          : rawDataUrl
+        : URL.createObjectURL(typedBlob);
+      const elapsedMs = elapsedNow();
+      pushImageDiagnosticLog({
+        stage: fallbackUsed ? 'concluida (alternativo)' : 'concluida',
+        model: modelHeader,
+        elapsedMs,
+        status: 'OK',
+      });
       return {
         ok: true,
-        dataUrl: objectUrl,
+        dataUrl: persistentUrl,
         seed,
         style,
         isTopQuality: qualityMode === 'top',
+        modelUsed: modelHeader,
+        elapsedMs,
       };
     }
 
-    // Fallback caso alguma rota devolva JSON com base64/dataUrl
+    // Parse erro estruturado JSON vindo do servidor
+    let errCode = `HTTP_${res.status}`;
+    let errMsg = '';
+    let errDetail = '';
+    let errModel = modelHeader;
+    let retryAfterSec: number | null = null;
     try {
-      const textPayload = await fallbackBlob.text();
+      const textPayload = await rawBlob.text();
       if (textPayload && textPayload.trim().startsWith('{')) {
         const parsed = JSON.parse(textPayload) as {
+          code?: string;
+          error?: string;
+          detail?: string;
+          model?: string;
+          retryAfterSec?: number | null;
           dataUrl?: string;
           image?: string;
           b64_json?: string;
@@ -562,29 +649,99 @@ export async function generateSaraImage(
           parsed.images?.[0]?.url;
         const normalized = normalizeImageDisplaySrc(candidate);
         if (normalized) {
+          const elapsedMs = elapsedNow();
+          pushImageDiagnosticLog({ stage: 'concluida', model: errModel, elapsedMs, status: 'OK' });
           return {
             ok: true,
             dataUrl: normalized,
             seed,
             style,
             isTopQuality: qualityMode === 'top',
+            modelUsed: errModel,
+            elapsedMs,
           };
         }
+        if (parsed.code) errCode = parsed.code;
+        if (parsed.error) errMsg = parsed.error;
+        if (parsed.detail) errDetail = parsed.detail;
+        if (parsed.model) errModel = parsed.model;
+        if (typeof parsed.retryAfterSec === 'number') retryAfterSec = parsed.retryAfterSec;
+      } else if (textPayload) {
+        errMsg = textPayload.trim().slice(0, 220);
       }
     } catch {
       // ignore
     }
 
+    const finalError =
+      errMsg ||
+      (res.status === 402
+        ? 'Limite gratuito de imagens atingido neste momento (HTTP 402). Aguarda alguns segundos e tenta outra vez.'
+        : res.status === 429
+        ? 'Muitos pedidos de imagem seguidos (HTTP 429). Aguarda um pouco e tenta outra vez.'
+        : res.status === 401 || res.status === 403
+        ? `Serviço de imagem exige chave válida ou bloqueou o acesso (HTTP ${res.status}).`
+        : res.status === 504
+        ? 'Tempo esgotado no servidor ao gerar imagem (HTTP 504). Tenta outra vez.'
+        : `Erro do serviço de imagem (HTTP ${res.status}). Tenta outra vez.`);
+
+    const elapsedMs = elapsedNow();
+    pushImageDiagnosticLog({
+      stage: 'erro',
+      model: errModel,
+      elapsedMs,
+      status: `${errCode} (HTTP ${res.status})`,
+      error: errDetail || finalError,
+    });
     return {
       ok: false,
-      error: IMAGE_GENERIC_ERROR_MESSAGE,
+      error: finalError,
+      code: errCode,
+      status: res.status,
+      modelUsed: errModel,
+      elapsedMs,
+      retryAfterSec,
     };
-  } catch {
+  } catch (err: unknown) {
     clearTimeout(backendTimer);
+    clearTimeout(fallbackStageTimer);
+    const elapsedMs = elapsedNow();
+
+    if (userCancelled || options?.signal?.aborted) {
+      pushImageDiagnosticLog({ stage: 'cancelado', model: '—', elapsedMs, status: 'cancelado' });
+      return {
+        ok: false,
+        error: 'Geração de imagem cancelada.',
+        code: 'CANCELLED',
+        cancelled: true,
+        elapsedMs,
+      };
+    }
+
+    const errorMessage = timedOut
+      ? 'Tempo esgotado ao gerar a imagem (32s). Tenta outra vez.'
+      : err instanceof Error
+      ? `Falha de ligação ao serviço de imagem: ${err.message}`
+      : IMAGE_GENERIC_ERROR_MESSAGE;
+
+    pushImageDiagnosticLog({
+      stage: timedOut ? 'timeout' : 'erro_rede',
+      model: qualityMode === 'top' ? 'hf-top' : 'pollinations.ai/flux',
+      elapsedMs,
+      status: timedOut ? 'TIMEOUT' : 'ERRO',
+      error: errorMessage,
+    });
+
     return {
       ok: false,
-      error: IMAGE_GENERIC_ERROR_MESSAGE,
+      error: errorMessage,
+      code: timedOut ? 'TIMEOUT' : 'NETWORK_ERROR',
+      elapsedMs,
     };
+  } finally {
+    clearTimeout(backendTimer);
+    clearTimeout(fallbackStageTimer);
+    options?.signal?.removeEventListener('abort', onExternalAbort);
   }
 }
 

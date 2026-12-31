@@ -1866,7 +1866,7 @@ export interface TurnLatencyEntry {
   firstWordToFirstSpeechMs: number | null;
   promptToFirstSpeechMs: number | null;
   imageBgMs: number | null;
-  imageStatus: 'none' | 'running' | 'ok' | 'erro';
+  imageStatus: 'none' | 'running' | 'ok' | 'erro' | 'cancelado';
 }
 
 const latencyEntries: TurnLatencyEntry[] = [];
@@ -1922,7 +1922,7 @@ export function recordTurnLatency(
 export function updateLatestImageLatency(
   id: string | null,
   imageBgMs: number,
-  imageStatus: 'ok' | 'erro'
+  imageStatus: 'ok' | 'erro' | 'cancelado'
 ): void {
   if (id) {
     const found = latencyEntries.find((e) => e.id === id);

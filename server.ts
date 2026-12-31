@@ -317,7 +317,7 @@ async function startServer() {
           '\n[ÁUDIO DIRETO DO UTILIZADOR]: Ouve o áudio anexado e responde logo em português (pt-PT). ' +
           'Primeiro emite <JARVIS_TRANSCRIPT>transcrição exata do que foi dito</JARVIS_TRANSCRIPT>. ' +
           'Se for silêncio, ruído ou não tiver sentido, emite <JARVIS_TRANSCRIPT></JARVIS_TRANSCRIPT><JARVIS_REPLY></JARVIS_REPLY> e mais nada. ' +
-          'Se for dirigido a ti: emite primeiro <JARVIS_SPEAK>resumo falado curto e natural (1 a 3 frases fáceis; se houver fórmula central, lê-a por extenso sem símbolos crus com pausa natural e significado curto das variáveis, e se houver cálculo lê substituição curta e resultado com unidade; NÃO leias tabelas nem painéis inteiros)</JARVIS_SPEAK>, depois <JARVIS_CHAT>resumo curto</JARVIS_CHAT>, depois <JARVIS_REPLY>resposta completa e clara para o ecrã</JARVIS_REPLY>, depois <JARVIS_ACTIONS>[ações JSON: show_explanation com 3-5 colunas + fórmula + legenda + exemplo numérico + everydayExample + quickQuestion, show_math, show_svg/show_3d, ou generate_image quando pedir imagem]</JARVIS_ACTIONS> e <JARVIS_MOOD>speaking</JARVIS_MOOD>.';
+          'Se for dirigido a ti: emite primeiro <JARVIS_SPEAK>resposta falada completa e humana em frases curtas encadeadas (Voz Longo por defeito: resposta direta, explicação do porquê, exemplo prático e pergunta natural de continuação quando fizer sentido; se o tema for simples, vai direto ao ponto sem enrolar; se houver fórmula central, lê-a por extenso com pausa antes e depois e sem símbolos crus; NÃO leias tabelas nem painéis inteiros; sem markdown, símbolos nem emojis)</JARVIS_SPEAK>, depois <JARVIS_CHAT>resumo curto</JARVIS_CHAT>, depois <JARVIS_REPLY>resposta completa e clara para o ecrã</JARVIS_REPLY>, depois <JARVIS_ACTIONS>[ações JSON: show_explanation com 3-5 colunas + fórmula + legenda + exemplo numérico + everydayExample + quickQuestion, show_math, show_svg/show_3d, ou generate_image quando pedir imagem]</JARVIS_ACTIONS> e <JARVIS_MOOD>speaking</JARVIS_MOOD>.';
         if (Array.isArray(contents)) {
           streamContents = [
             ...contents,
@@ -348,7 +348,7 @@ async function startServer() {
       const baseSystemInstr =
         getSaraJarvisStreamPrompt(req.body?.userIdentity) || SARA_JARVIS_STREAM_PROTOCOL;
       const fastBrevityHint =
-        '\n[SEPARAÇÃO FALA vs ECRÃ]: Em <JARVIS_SPEAK> dá sempre um resumo falado curto e natural (1 a 3 frases fáceis, mesmo em modo longo; não leias tabelas, código nem painéis inteiros). Se uma fórmula for CENTRAL (ex.: Lei de Ohm), LÊ-A em <JARVIS_SPEAK> integrada com pausa natural e por extenso sem símbolos crus (ex.: "V igual a R vezes I, onde V é a tensão, R a resistência e I a corrente"; com cálculo: "I igual a V sobre R, duzentos e vinte sobre quarenta e quatro, igual a cinco amperes"). Em <JARVIS_REPLY> e <JARVIS_ACTIONS> NUNCA encurtes por causa do modo de voz: mantém fórmulas normais no painel e entrega SEMPRE painéis/colunas (show_explanation), passos KaTeX (show_math), diagramas (show_svg/show_3d) ou generate_image quando pedirem imagem.';
+        '\n[FALA DETALHADA E HUMANA + ECRÃ RICO]: Em <JARVIS_SPEAK>, por defeito fala com detalhe natural (Voz Longo): dá a resposta direta, explica o porquê, traz um exemplo prático e termina com um próximo passo ou pergunta natural de continuação quando fizer sentido (ex.: "Queres que eu mostre um exemplo?"). Usa frases curtas encadeadas com vírgulas e pontos para pausas suaves, contrações naturais, números por extenso quando ajudar, sem markdown, sem símbolos nem emojis, e sem exagero teatral. Se o tema for simples, não enroles; se for técnico, pessoal ou pedido de ajuda, desenvolve com calma. Não leias tabelas nem painéis inteiros. Quando uma fórmula for CENTRAL (ex.: Lei de Ohm), lê-a com pausa antes e depois por extenso sem símbolos crus (ex.: "V igual a R vezes I, onde V é a tensão, R a resistência e I a corrente"; com cálculo: "I igual a V sobre R, duzentos e vinte sobre quarenta e quatro, igual a cinco amperes"). Em <JARVIS_REPLY> e <JARVIS_ACTIONS> entrega sempre painéis/colunas (show_explanation), passos KaTeX (show_math), diagramas (show_svg/show_3d) ou generate_image quando pedirem imagem.';
 
       for (const model of chain) {
         const streamStart = Date.now();
@@ -980,11 +980,72 @@ async function startServer() {
       return clean;
     };
 
-    const tryGeneratePollinations = async (fullPromptText: string) => {
-      const modelLabel = `pollinations.ai/flux (${styleKey})`;
-      const pollinationsUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(fullPromptText)}?width=1280&height=1280&seed=${seed}&model=flux&enhance=true&nologo=true&safe=false`;
+    const parsePollinationsError = (status: number, rawBody: string, headers: Headers) => {
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
+        parsed = null;
+      }
+      const errMsg = String(parsed?.error?.message || parsed?.message || rawBody || '').trim();
+      const errCode = String(parsed?.error?.code || '').trim().toUpperCase();
+      const retryHdr = Number(headers.get('retry-after'));
+      const retryMatch = errMsg.match(/retry\s+after\s+(\d+)\s*s/i);
+      const retryAfterSec = Number.isFinite(retryHdr) && retryHdr > 0
+        ? Math.ceil(retryHdr)
+        : retryMatch
+        ? Number(retryMatch[1])
+        : null;
+
+      if (status === 402 || errCode === 'FREE_LIMIT' || /free\s+limit\s+reached|payment/i.test(errMsg)) {
+        return {
+          code: 'QUOTA_LIMIT',
+          retryAfterSec,
+          userMessage: retryAfterSec
+            ? `Limite gratuito de imagens atingido neste momento (HTTP 402). Aguarda ${retryAfterSec}s e toca em Tentar outra vez.`
+            : 'Limite gratuito de imagens atingido neste momento (HTTP 402). Aguarda alguns segundos e tenta outra vez.',
+          detail: `HTTP ${status} (${errCode || 'FREE_LIMIT'}) — ${errMsg.slice(0, 220)}`,
+        };
+      }
+      if (status === 429) {
+        return {
+          code: 'RATE_LIMIT',
+          retryAfterSec,
+          userMessage: retryAfterSec
+            ? `Muitos pedidos de imagem seguidos (HTTP 429). Aguarda ${retryAfterSec}s e tenta outra vez.`
+            : 'Muitos pedidos de imagem seguidos (HTTP 429). Tenta outra vez em breve.',
+          detail: `HTTP 429 — ${errMsg.slice(0, 220)}`,
+        };
+      }
+      if (status === 401 || status === 403) {
+        return {
+          code: 'AUTH_BLOCKED',
+          retryAfterSec: null,
+          userMessage: `Serviço de imagem bloqueou o pedido ou exige chave (HTTP ${status}).`,
+          detail: `HTTP ${status} — ${errMsg.slice(0, 220)}`,
+        };
+      }
+      return {
+        code: status === 504 ? 'TIMEOUT' : 'UPSTREAM_ERROR',
+        retryAfterSec: null,
+        userMessage: `Não foi possível gerar a imagem agora (HTTP ${status}). Tenta outra vez.`,
+        detail: `HTTP ${status}${errMsg ? ` — ${errMsg.slice(0, 220)}` : ' — Resposta sem imagem.'}`,
+      };
+    };
+
+    const tryGeneratePollinations = async (
+      fullPromptText: string,
+      opts?: { model?: 'flux' | 'sana'; width?: number; height?: number; timeoutMs?: number }
+    ) => {
+      const pModel = opts?.model || 'flux';
+      const w = opts?.width || 1024;
+      const h = opts?.height || 1024;
+      const timeoutMs = opts?.timeoutMs || 20000;
+      const modelLabel = `pollinations.ai/${pModel} (${styleKey}, ${w}x${h})`;
+      const pollinationsUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(fullPromptText)}?width=${w}&height=${h}&seed=${seed}&model=${pModel}&nologo=true`;
+      const startedAt = Date.now();
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 45000);
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const upstream = await fetch(pollinationsUrl, {
           method: 'GET',
@@ -993,24 +1054,48 @@ async function startServer() {
         });
         const buf = Buffer.from(await upstream.arrayBuffer());
         clearTimeout(timer);
+        const elapsedMs = Date.now() - startedAt;
         const detectedMime = detectImageMimeFromBuffer(buf, upstream.headers.get('content-type'));
         if (detectedMime) {
-          return { ok: true as const, buffer: buf, mime: detectedMime, modelLabel };
+          const usedModel = upstream.headers.get('x-model-used') || pModel;
+          return {
+            ok: true as const,
+            buffer: buf,
+            mime: detectedMime,
+            modelLabel: `pollinations.ai/${usedModel} (${w}x${h})`,
+            elapsedMs,
+          };
         }
-        const detail = buf.toString('utf8', 0, 220).trim();
         const status = upstream.status || 503;
+        const rawErr = buf.toString('utf8', 0, 500).trim();
+        const parsedErr = parsePollinationsError(status, rawErr, upstream.headers);
         return {
           ok: false as const,
           status,
-          detail: `HTTP ${status}${detail ? ` — ${detail}` : ' — Resposta inválida sem imagem.'}`,
+          code: parsedErr.code,
+          retryAfterSec: parsedErr.retryAfterSec,
+          userMessage: parsedErr.userMessage,
+          detail: parsedErr.detail,
           modelLabel,
+          elapsedMs,
         };
       } catch (err: any) {
         clearTimeout(timer);
-        const status = err?.name === 'AbortError' ? 504 : 503;
-        const errMsg =
-          err?.name === 'AbortError' ? 'Timeout após 45s' : err?.message || 'Erro de rede';
-        return { ok: false as const, status, detail: errMsg, modelLabel };
+        const elapsedMs = Date.now() - startedAt;
+        const isTimeout = err?.name === 'AbortError';
+        const status = isTimeout ? 504 : 503;
+        return {
+          ok: false as const,
+          status,
+          code: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
+          retryAfterSec: null,
+          userMessage: isTimeout
+            ? `Tempo esgotado ao gerar imagem (${Math.round(timeoutMs / 1000)}s). Tenta outra vez.`
+            : `Erro de ligação ao serviço de imagem: ${err?.message || 'falha de rede'}.`,
+          detail: isTimeout ? `Timeout após ${Math.round(timeoutMs / 1000)}s` : err?.message || 'Erro de rede',
+          modelLabel,
+          elapsedMs,
+        };
       }
     };
 
@@ -1036,7 +1121,7 @@ async function startServer() {
 
         for (let i = 0; i < payloads.length; i += 1) {
           const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 60000);
+          const timer = setTimeout(() => controller.abort(), 25000);
           try {
             const upstream = await fetch(provider.url, {
               method: 'POST',
@@ -1131,6 +1216,47 @@ async function startServer() {
       };
     };
 
+    const reqStartMs = Date.now();
+    const sendImageSuccess = async (
+      buffer: Buffer,
+      mime: string,
+      modelLabel: string,
+      fallbackUsed: boolean
+    ) => {
+      const totalMs = Date.now() - reqStartMs;
+      await clearBackendImageError(modelLabel);
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Image-Model', modelLabel);
+      res.setHeader('X-Image-Elapsed-Ms', String(totalMs));
+      res.setHeader('X-Image-Fallback-Used', fallbackUsed ? '1' : '0');
+      return res.status(200).send(buffer);
+    };
+
+    const sendImageErrorJson = async (payload: {
+      status: number;
+      code: string;
+      userMessage: string;
+      detail: string;
+      modelLabel: string;
+      retryAfterSec?: number | null;
+      stage: string;
+    }) => {
+      const totalMs = Date.now() - reqStartMs;
+      await recordBackendImageError(payload.detail, payload.status, payload.modelLabel);
+      return res.status(payload.status >= 400 && payload.status < 600 ? payload.status : 503).json({
+        ok: false,
+        code: payload.code,
+        status: payload.status,
+        error: payload.userMessage,
+        detail: payload.detail,
+        model: payload.modelLabel,
+        stage: payload.stage,
+        retryAfterSec: payload.retryAfterSec ?? null,
+        elapsedMs: totalMs,
+      });
+    };
+
     const englishPrompt = await translatePromptToEnglish(prompt);
     const styleSuffix = styleSuffixes[styleKey] || styleSuffixes.realistic;
     const fullPrompt = `${englishPrompt}, ${styleSuffix}, ${qualityPromptSuffix}`;
@@ -1138,41 +1264,92 @@ async function startServer() {
     if (mode === 'top') {
       const topResult = await tryGenerateHuggingFaceTop(fullPrompt);
       if (topResult.ok) {
-        await clearBackendImageError(topResult.modelLabel);
-        res.setHeader('Content-Type', topResult.mime);
-        res.setHeader('Cache-Control', 'no-store');
-        return res.status(200).send(topResult.buffer);
+        return sendImageSuccess(topResult.buffer, topResult.mime, topResult.modelLabel, false);
       }
-      await recordBackendImageError(topResult.detail, topResult.status, topResult.modelLabel);
-      return res.status(503).type('text/plain').send(userGenericError);
+      const isMissingKey = topResult.status === 401;
+      return sendImageErrorJson({
+        status: topResult.status || 503,
+        code: isMissingKey ? 'MISSING_KEY' : 'TOP_ERROR',
+        userMessage: isMissingKey
+          ? 'Qualidade Top requer a Chave de Imagem configurada no painel Admin.'
+          : `Qualidade Top falhou (${topResult.detail}). Tenta outra vez.`,
+        detail: topResult.detail,
+        modelLabel: topResult.modelLabel,
+        stage: 'top_provider',
+      });
     }
 
-    const fastResult = await tryGeneratePollinations(fullPrompt);
+    // 1) Tentativa principal Pollinations (1024x1024, timeout 20s)
+    const fastResult = await tryGeneratePollinations(fullPrompt, {
+      model: 'flux',
+      width: 1024,
+      height: 1024,
+      timeoutMs: 20000,
+    });
     if (fastResult.ok) {
-      await clearBackendImageError(fastResult.modelLabel);
-      res.setHeader('Content-Type', fastResult.mime);
-      res.setHeader('Cache-Control', 'no-store');
-      return res.status(200).send(fastResult.buffer);
+      return sendImageSuccess(fastResult.buffer, fastResult.mime, fastResult.modelLabel, false);
     }
 
-    if (mode === 'auto') {
+    // 2) Se falhou SEM ser limite por rede (402/429), tenta modelo alternativo leve (sana 768x768) UMA vez
+    if (
+      mode === 'auto' &&
+      fastResult.code !== 'QUOTA_LIMIT' &&
+      fastResult.code !== 'RATE_LIMIT' &&
+      fastResult.code !== 'AUTH_BLOCKED'
+    ) {
+      const altResult = await tryGeneratePollinations(fullPrompt, {
+        model: 'sana',
+        width: 768,
+        height: 768,
+        timeoutMs: 16000,
+      });
+      if (altResult.ok) {
+        return sendImageSuccess(altResult.buffer, altResult.mime, altResult.modelLabel, true);
+      }
       const topFallback = await tryGenerateHuggingFaceTop(fullPrompt);
       if (topFallback.ok) {
-        await clearBackendImageError(topFallback.modelLabel);
-        res.setHeader('Content-Type', topFallback.mime);
-        res.setHeader('Cache-Control', 'no-store');
-        return res.status(200).send(topFallback.buffer);
+        return sendImageSuccess(topFallback.buffer, topFallback.mime, topFallback.modelLabel, true);
       }
-      await recordBackendImageError(
-        `Pollinations: ${fastResult.detail} | Qualidade Top: ${topFallback.detail}`,
-        topFallback.status || fastResult.status,
-        `${fastResult.modelLabel} -> ${topFallback.modelLabel}`
-      );
-      return res.status(503).type('text/plain').send(userGenericError);
+      return sendImageErrorJson({
+        status: altResult.status || fastResult.status,
+        code: altResult.code || fastResult.code,
+        userMessage: altResult.userMessage || fastResult.userMessage || userGenericError,
+        detail: `Flux: ${fastResult.detail} | Sana: ${altResult.detail} | Top: ${topFallback.detail}`,
+        modelLabel: `${fastResult.modelLabel} -> ${altResult.modelLabel}`,
+        retryAfterSec: altResult.retryAfterSec ?? fastResult.retryAfterSec,
+        stage: 'fallback',
+      });
     }
 
-    await recordBackendImageError(fastResult.detail, fastResult.status, fastResult.modelLabel);
-    return res.status(503).type('text/plain').send(userGenericError);
+    // 3) Em 402/429/bloqueio, tenta HF Top apenas se existir chave configurada
+    if (mode === 'auto') {
+      const vault = await getBackendImageKey();
+      if (String(vault?.imageKey || '').trim()) {
+        const topFallback = await tryGenerateHuggingFaceTop(fullPrompt);
+        if (topFallback.ok) {
+          return sendImageSuccess(topFallback.buffer, topFallback.mime, topFallback.modelLabel, true);
+        }
+        return sendImageErrorJson({
+          status: topFallback.status || fastResult.status,
+          code: fastResult.code,
+          userMessage: `${fastResult.userMessage} (Alternativo falhou: HTTP ${topFallback.status}.)`,
+          detail: `Pollinations: ${fastResult.detail} | Qualidade Top: ${topFallback.detail}`,
+          modelLabel: `${fastResult.modelLabel} -> ${topFallback.modelLabel}`,
+          retryAfterSec: fastResult.retryAfterSec,
+          stage: 'fallback',
+        });
+      }
+    }
+
+    return sendImageErrorJson({
+      status: fastResult.status || 503,
+      code: fastResult.code || 'IMAGE_ERROR',
+      userMessage: fastResult.userMessage || userGenericError,
+      detail: fastResult.detail,
+      modelLabel: fastResult.modelLabel,
+      retryAfterSec: fastResult.retryAfterSec,
+      stage: 'primary',
+    });
   });
 
   if (process.env.NODE_ENV !== 'production') {

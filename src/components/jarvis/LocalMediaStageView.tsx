@@ -56,6 +56,7 @@ interface LocalPlayerProps {
   kind: 'music' | 'video';
   isPaused: boolean;
   volume: number;
+  isDucking?: boolean;
   isMuted?: boolean;
   isShuffled?: boolean;
   isLooped?: boolean;
@@ -80,6 +81,7 @@ export const LocalJarvisMediaPlayer: React.FC<LocalPlayerProps> = ({
   kind,
   isPaused,
   volume,
+  isDucking = false,
   isMuted = false,
   isShuffled = false,
   isLooped = false,
@@ -129,8 +131,38 @@ export const LocalJarvisMediaPlayer: React.FC<LocalPlayerProps> = ({
     const el = mediaRef.current;
     if (!el) return;
     el.muted = Boolean(isMuted) || volume === 0;
-    el.volume = Math.max(0, Math.min(1, volume / 100));
-  }, [volume, isMuted]);
+    const targetBase = Math.max(0, Math.min(1, volume / 100));
+    el.volume = isDucking ? Math.max(0.05, Number((targetBase * 0.22).toFixed(2))) : targetBase;
+  }, [volume, isMuted, isDucking]);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: track.title || 'Música local',
+        artist: track.artist || 'Biblioteca do aparelho',
+        album: 'SARA · Minhas músicas',
+      });
+      navigator.mediaSession.playbackState = isPaused ? 'paused' : 'playing';
+      navigator.mediaSession.setActionHandler('play', () => {
+        if (isPaused) onTogglePause();
+      });
+      navigator.mediaSession.setActionHandler('pause', () => {
+        if (!isPaused) onTogglePause();
+      });
+      navigator.mediaSession.setActionHandler('nexttrack', () => onNextTrack?.());
+      navigator.mediaSession.setActionHandler('previoustrack', () => onPrevTrack?.());
+      navigator.mediaSession.setActionHandler('seekto', (details) => {
+        const el = mediaRef.current;
+        if (el && typeof details.seekTime === 'number') {
+          el.currentTime = Math.max(0, Math.min(el.duration || Infinity, details.seekTime));
+          setCurrentTime(el.currentTime);
+        }
+      });
+    } catch {
+      // ignore unsupported MediaSession actions
+    }
+  }, [track.title, track.artist, isPaused, onTogglePause, onNextTrack, onPrevTrack]);
 
   useEffect(() => {
     const el = mediaRef.current;

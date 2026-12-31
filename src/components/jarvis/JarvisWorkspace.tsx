@@ -126,6 +126,10 @@ import {
   parseImageStyleReply,
   parseImageVoiceCommand,
   saveUserProfilePhoto,
+  clearImageDiagnosticLogs,
+  getImageDiagnosticLogs,
+  subscribeImageDiagnosticLogs,
+  type ImageDiagnosticLogEntry,
   type ImageVoiceAction,
   type SaraImageStyle,
 } from '../../services/imageGenService';
@@ -163,13 +167,28 @@ import {
   isSaraCallMode,
   isSecureContextForMic,
   unlockMobileAudio,
+  getVoiceTuningSettings,
+  listDetectedPortugueseVoices,
+  resetVoiceTuningSettings,
+  saveVoiceTuningSettings,
   type EdgeTtsVoice,
   type TtsDiagnosticEntry,
   type TtsProvider,
   type TtsStatusSnapshot,
   type VoiceCommandAction,
   type VoiceReadingStatus,
+  type VoiceTuningSettings,
 } from '../../utils/voiceService';
+import {
+  clearWebActionLogs,
+  getWebActionLogs,
+  parseWebOpenCommand,
+  recordWebActionLog,
+  subscribeWebActionLogs,
+  tryOpenExternalUrl,
+  type WebActionLogEntry,
+} from '../../utils/webActionIntent';
+import { SaraAuditPanel } from './SaraAuditPanel';
 import {
   extractWakeWordAndRemainder,
   isNaturalStopPhrase,
@@ -972,6 +991,29 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       setRealAudioStartListener(null);
     };
   }, []);
+  const [voiceTuning, setVoiceTuning] = useState<VoiceTuningSettings>(() =>
+    getVoiceTuningSettings()
+  );
+  const [imageDiagLogs, setImageDiagLogs] = useState<ImageDiagnosticLogEntry[]>(() =>
+    getImageDiagnosticLogs()
+  );
+  const [webActionLogs, setWebActionLogs] = useState<WebActionLogEntry[]>(() =>
+    getWebActionLogs()
+  );
+  const activeImageAbortRef = useRef<AbortController | null>(null);
+  const activeImageTargetIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const unsubImg = subscribeImageDiagnosticLogs(() =>
+      setImageDiagLogs(getImageDiagnosticLogs())
+    );
+    const unsubWeb = subscribeWebActionLogs(() =>
+      setWebActionLogs(getWebActionLogs())
+    );
+    return () => {
+      unsubImg();
+      unsubWeb();
+    };
+  }, []);
   const [musicElapsedSec, setMusicElapsedSec] = useState(0);
   const [isPanelOpen, setIsPanelOpen] = useState(false);
   const [mobileSection, setMobileSection] = useState<'stage' | 'hud' | 'log'>(() => {
@@ -1326,18 +1368,50 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       }
 
       const imgBgStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (activeImageAbortRef.current) {
+        try {
+          activeImageAbortRef.current.abort();
+        } catch {
+          // ignore
+        }
+      }
+      const imgAbort = new AbortController();
+      activeImageAbortRef.current = imgAbort;
+      activeImageTargetIdRef.current = targetId;
+
+      const updateImageProgressStage = (stageLabel: string) => {
+        setStageContent((prev) =>
+          prev && prev.kind === 'generated_image' && prev.id === targetId
+            ? { ...prev, generationStageLabel: stageLabel }
+            : prev
+        );
+        setConversation((prev) =>
+          prev.map((entry) =>
+            entry.id === targetId && entry.isGeneratingImage
+              ? { ...entry, generationStageLabel: stageLabel }
+              : entry
+          )
+        );
+      };
+
       const res = await generateSaraImage(imgPrompt, {
         style: chosenStyle,
         seed: nextSeed,
         previousSeed: options?.previousSeed,
         qualityMode: isTop ? 'top' : 'auto',
+        signal: imgAbort.signal,
+        onProgress: (_stage, label) => updateImageProgressStage(label),
       });
+      if (activeImageAbortRef.current === imgAbort) {
+        activeImageAbortRef.current = null;
+        activeImageTargetIdRef.current = null;
+      }
       const imgBgElapsed =
         (typeof performance !== 'undefined' ? performance.now() : Date.now()) - imgBgStartMs;
       updateLatestImageLatency(
         options?.latencyRecordIdRef?.current ?? null,
         imgBgElapsed,
-        res.ok ? 'ok' : 'erro'
+        res.ok ? 'ok' : res.cancelled ? 'cancelado' : 'erro'
       );
 
       if (res.ok) {
@@ -1358,6 +1432,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           prompt: imgPrompt,
           imageUrl: displayUrl,
           isGenerating: false,
+          generationStageLabel: undefined,
           isTopQuality: res.isTopQuality,
           style: res.style,
           seed: res.seed,
@@ -1370,6 +1445,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                   text: `Imagem criada: ${imgPrompt}`,
                   imageUrl: displayUrl,
                   isGeneratingImage: false,
+                  generationStageLabel: undefined,
                   generatedImageTopQuality: res.isTopQuality,
                   awaitingImageStyle: false,
                   generatedImagePrompt: imgPrompt,
@@ -1394,6 +1470,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           title: imgPrompt || 'Imagem SARA',
           prompt: imgPrompt,
           isGenerating: false,
+          generationStageLabel: undefined,
           isTopQuality: false,
           style: chosenStyle,
           seed: nextSeed,
@@ -1407,6 +1484,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                   text: res.error,
                   imageUrl: undefined,
                   isGeneratingImage: false,
+                  generationStageLabel: undefined,
                   generatedImageTopQuality: false,
                   awaitingImageStyle: false,
                   generatedImagePrompt: imgPrompt,
@@ -1415,7 +1493,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               : entry
           )
         );
-        if (!options?.skipFinishSpeak) {
+        if (!options?.skipFinishSpeak && !res.cancelled) {
           speakAsSara(res.error, voiceEnabled, {
             level: 'short',
             forceSpeak: true,
@@ -1425,6 +1503,34 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
     },
     [onUserActivity, voiceEnabled]
   );
+
+  const cancelActiveImageGeneration = useCallback(() => {
+    const targetId = activeImageTargetIdRef.current;
+    if (activeImageAbortRef.current) {
+      try {
+        activeImageAbortRef.current.abort();
+      } catch {
+        // ignore
+      }
+      activeImageAbortRef.current = null;
+    }
+    activeImageTargetIdRef.current = null;
+    if (targetId) {
+      setStageContent((prev) =>
+        prev && prev.kind === 'generated_image' && prev.id === targetId
+          ? { ...prev, isGenerating: false, generationStageLabel: undefined, errorMessage: 'Geração de imagem cancelada.' }
+          : prev
+      );
+      setConversation((prev) =>
+        prev.map((entry) =>
+          entry.id === targetId
+            ? { ...entry, isGeneratingImage: false, generationStageLabel: undefined, text: 'Geração de imagem cancelada.' }
+            : entry
+        )
+      );
+    }
+    onNotify('Geração de imagem cancelada.');
+  }, [onNotify]);
 
   const handleJarvisImageVoiceAction = useCallback(
     async (action: ImageVoiceAction) => {
@@ -3926,6 +4032,168 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         }
       }
 
+      // 1) COMANDOS DE MÚSICA LOCAL ("toca música", "toca [nome]", "pausa", "continua", "próxima", "anterior", "para a música", "toca aleatório")
+      if (clean && !docToSend && !pendingParallelImageRef.current) {
+        const musicNorm = clean
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .replace(/^(?:(?:ei|ola|oi|hey)\s+)?sara[,\s.:;-]+/i, '')
+          .replace(/[.!?]+$/g, '')
+          .trim();
+        const audioPool = localFiles.filter((f) => f.kind === 'music' || f.kind === 'audio');
+        const tsMusic = getMaputoNowParts().timeHHmm;
+
+        if (/^(?:pausa(?:r)?(?:\s+a\s+musica)?|pause)$/i.test(musicNorm) && stageContent?.kind === 'music') {
+          setMediaPaused(true);
+          if (source === 'text') setInputText('');
+          speakAsSara('Música pausada.', voiceEnabled, { level: 'short', forceSpeak: true });
+          return;
+        }
+        if (/^(?:continua(?:r)?|retoma(?:r)?|play)(?:\s+a\s+musica)?$/i.test(musicNorm) && stageContent?.kind === 'music') {
+          setMediaPaused(false);
+          if (source === 'text') setInputText('');
+          speakAsSara('A continuar a música.', voiceEnabled, { level: 'short', forceSpeak: true });
+          return;
+        }
+        if (/^(?:para(?:r)?\s+a\s+musica|desliga(?:r)?\s+a\s+musica|fecha(?:r)?\s+a\s+musica)$/i.test(musicNorm) && stageContent?.kind === 'music') {
+          setMediaPaused(true);
+          setStageContent(null);
+          if (source === 'text') setInputText('');
+          speakAsSara('Música parada.', voiceEnabled, { level: 'short', forceSpeak: true });
+          return;
+        }
+        if (/^(?:proxima|seguinte)(?:\s+musica|\s+faixa)?$/i.test(musicNorm) && stageContent?.kind === 'music') {
+          playNextTrackInternal();
+          if (source === 'text') setInputText('');
+          speakAsSara('Próxima faixa.', voiceEnabled, { level: 'short', forceSpeak: true });
+          return;
+        }
+        if (/^(?:anterior|volta(?:\s+a)?)(?:\s+musica|\s+faixa)?$/i.test(musicNorm) && stageContent?.kind === 'music') {
+          playPrevTrackInternal();
+          if (source === 'text') setInputText('');
+          speakAsSara('Faixa anterior.', voiceEnabled, { level: 'short', forceSpeak: true });
+          return;
+        }
+        if (/^(?:toca(?:r)?\s+aleatorio|musica\s+aleatoria|baralha(?:r)?\s+musicas?)$/i.test(musicNorm)) {
+          if (source === 'text') setInputText('');
+          if (audioPool.length === 0) {
+            const msg = 'Ainda não tens músicas selecionadas no aparelho. Toca em Minhas músicas para escolheres as tuas faixas.';
+            setActiveModule('musica');
+            updatePanelOpen(true);
+            setConversation((prev) => [
+              ...prev.slice(-26),
+              { id: `sara_lm_${Date.now()}`, sender: 'sara', text: msg, timestamp: tsMusic },
+            ]);
+            speakAsSara(msg, voiceEnabled, { level: 'medium', forceSpeak: true });
+            return;
+          }
+          const picked = audioPool[Math.floor(Math.random() * audioPool.length)];
+          const spoken = await openLocalFileOnStage(picked, audioPool);
+          speakAsSara(`A tocar aleatório. ${spoken}`, voiceEnabled, { level: 'short', forceSpeak: true });
+          return;
+        }
+        const playLocalMatch = musicNorm.match(
+          /^(?:toca(?:r)?|poe|põe|reproduz(?:ir)?)\s+(?:a\s+minha\s+musica|minha\s+musica|uma\s+musica|musica|a\s+musica|o\s+som)(?:\s+(?:chamada\s+|de\s+|do\s+|da\s+)?)?(.*)$/i
+        );
+        if (playLocalMatch && !/\byoutube\b/i.test(musicNorm)) {
+          const wantedName = (playLocalMatch[1] || '').trim();
+          const hasExplicitLocalHint = /\b(minha|meu|celular|telemovel|local|aparelho)\b/i.test(musicNorm);
+          if (audioPool.length > 0 || hasExplicitLocalHint || !wantedName) {
+            if (source === 'text') setInputText('');
+            if (audioPool.length === 0) {
+              const msg = 'Ainda não selecionaste músicas do teu celular. Toca no botão Minhas músicas para escolheres ficheiros ou uma pasta.';
+              setActiveModule('musica');
+              updatePanelOpen(true);
+              setConversation((prev) => [
+                ...prev.slice(-26),
+                { id: `sara_lm_${Date.now()}`, sender: 'sara', text: msg, timestamp: tsMusic },
+              ]);
+              speakAsSara(msg, voiceEnabled, { level: 'medium', forceSpeak: true });
+              return;
+            }
+            let chosen = audioPool[0];
+            if (wantedName) {
+              const matches = searchLocalFiles(audioPool, { query: wantedName });
+              if (matches.length === 0) {
+                const msg = `Não encontrei "${wantedName}" na tua lista de músicas selecionadas. Queres abrir Minhas músicas para selecionar mais?`;
+                setActiveModule('musica');
+                updatePanelOpen(true);
+                setConversation((prev) => [
+                  ...prev.slice(-26),
+                  { id: `sara_lm_${Date.now()}`, sender: 'sara', text: msg, timestamp: tsMusic },
+                ]);
+                speakAsSara(msg, voiceEnabled, { level: 'medium', forceSpeak: true });
+                return;
+              }
+              chosen = matches[0];
+            }
+            const spoken = await openLocalFileOnStage(chosen, audioPool);
+            speakAsSara(spoken, voiceEnabled, { level: 'short', forceSpeak: true });
+            return;
+          }
+        }
+      }
+
+      // 2) PESQUISAR E ABRIR DE VERDADE (YouTube / Google / Maps / Wikipédia / Sites)
+      if (clean && !docToSend && !pendingParallelImageRef.current) {
+        const webCmd = parseWebOpenCommand(clean);
+        if (webCmd) {
+          if (source === 'text') setInputText('');
+          let finalUrl = webCmd.url;
+          let spokenConfirm = webCmd.confirmSpoken;
+          if (webCmd.target === 'youtube' && webCmd.preferDirectVideo && webCmd.query) {
+            try {
+              const tr = await searchYouTubeTrack(webCmd.query, 'video');
+              if (tr?.videoId) {
+                finalUrl = tr.watchUrl || `https://www.youtube.com/watch?v=${tr.videoId}`;
+                spokenConfirm = `Abri o vídeo ${tr.title} no YouTube.`;
+              }
+            } catch {
+              // mantém URL de resultados codificada
+            }
+          }
+          const openRes = tryOpenExternalUrl(finalUrl);
+          recordWebActionLog({
+            intent: webCmd.intent,
+            query: webCmd.query,
+            url: finalUrl,
+            blocked: openRes.blocked,
+            note: openRes.blocked
+              ? 'Popup bloqueado pelo navegador — botão Abrir exibido'
+              : `Aberto em nova aba (${webCmd.label})`,
+          });
+          const nowWeb = getMaputoNowParts().timeHHmm;
+          const displayMsg = openRes.opened
+            ? spokenConfirm
+            : `O navegador bloqueou a abertura automática. Toca em "Abrir" para ir para ${webCmd.label}${webCmd.query ? ` (${webCmd.query})` : ''}.`;
+          setConversation((prev) => [
+            ...prev.slice(-26),
+            ...(source === 'text'
+              ? [{ id: `usr_web_${Date.now()}`, sender: 'user' as const, text: clean, timestamp: nowWeb }]
+              : []),
+            {
+              id: `sara_web_${Date.now()}`,
+              sender: 'sara',
+              text: displayMsg,
+              timestamp: nowWeb,
+              webActionUrl: finalUrl,
+              webActionLabel: `Abrir ${webCmd.label}`,
+              webActionBlocked: openRes.blocked,
+            },
+          ]);
+          // Nunca diz que abriu se o navegador bloqueou!
+          speakAsSara(
+            openRes.opened
+              ? spokenConfirm
+              : `O navegador bloqueou a abertura automática. Toca no botão Abrir para ver no ${webCmd.label}.`,
+            voiceEnabled,
+            { level: 'short', forceSpeak: true }
+          );
+          return;
+        }
+      }
+
       // TIPO A - [SISTEMA]: Verifica comandos determinísticos antes da IA
       if (clean && !docToSend && onExecuteSystemCommand) {
         const localCmd = parseVoiceCommand(clean, parseCtx);
@@ -4703,6 +4971,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       askJarvisImageStyle,
       runJarvisImageGeneration,
       handleJarvisImageVoiceAction,
+      localFiles,
+      openLocalFileOnStage,
+      playNextTrackInternal,
+      playPrevTrackInternal,
+      updatePanelOpen,
     ]
   );
 
@@ -5753,6 +6026,91 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                         />
                         <span>Usar Gemini TTS (opcional — consome quota)</span>
                       </label>
+
+                      {/* Sliders suaves para voz humana (RHVoice Letícia / SherpaTTS Dii) */}
+                      <div className="pt-2 border-t border-cyan-500/15 space-y-2">
+                        <div className="flex items-center justify-between text-[10px]">
+                          <span className="font-semibold text-cyan-200">Ajustes de Voz (Nativa)</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const reset = resetVoiceTuningSettings();
+                              setVoiceTuning(reset);
+                              onNotify(`Voz reposta: vel=${reset.rate}, tom=${reset.pitch}`);
+                            }}
+                            className="text-slate-400 hover:text-cyan-200 cursor-pointer"
+                          >
+                            Repor
+                          </button>
+                        </div>
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[10px] font-mono text-slate-300 tabular-nums">
+                            <span>Velocidade</span>
+                            <span className="text-cyan-200">{voiceTuning.rate.toFixed(2)}x</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0.7}
+                            max={1.3}
+                            step={0.01}
+                            value={voiceTuning.rate}
+                            onChange={(e) => {
+                              const next = saveVoiceTuningSettings({ rate: Number(e.target.value) });
+                              setVoiceTuning(next);
+                            }}
+                            className="w-full accent-cyan-400 cursor-pointer"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[10px] font-mono text-slate-300 tabular-nums">
+                            <span>Tom {voiceTuning.pitchManuallySet ? '(manual)' : '(auto)'}</span>
+                            <span className="text-cyan-200">{voiceTuning.pitch.toFixed(2)}</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0.75}
+                            max={1.35}
+                            step={0.01}
+                            value={voiceTuning.pitch}
+                            onChange={(e) => {
+                              const next = saveVoiceTuningSettings({
+                                pitch: Number(e.target.value),
+                                pitchManuallySet: true,
+                              });
+                              setVoiceTuning(next);
+                            }}
+                            className="w-full accent-cyan-400 cursor-pointer"
+                          />
+                        </div>
+                        <label className="flex items-center gap-2 text-[10px] text-slate-300 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={voiceTuning.duckMusicOnSpeak}
+                            onChange={(e) => {
+                              const next = saveVoiceTuningSettings({
+                                duckMusicOnSpeak: e.target.checked,
+                              });
+                              setVoiceTuning(next);
+                            }}
+                            className="accent-cyan-400 rounded"
+                          />
+                          <span>Baixar música quando a Sara fala (ducking)</span>
+                        </label>
+                        <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                          <span className="truncate">
+                            PT sistema: {listDetectedPortugueseVoices().length > 0
+                              ? listDetectedPortugueseVoices().map((v) => `${v.name}`).slice(0, 2).join(', ')
+                              : 'nenhuma detetada'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => testSaraVoice('Olá, eu sou a Sara. A tua voz está pronta e natural.')}
+                            className="shrink-0 px-2 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/50 text-cyan-100 font-bold cursor-pointer"
+                          >
+                            Testar voz
+                          </button>
+                        </div>
+                      </div>
                     </div>
                     <div className="pt-1 border-t border-cyan-500/20 space-y-1.5">
                       <label className="block text-[11px] font-semibold text-cyan-200">
@@ -6260,6 +6618,17 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                       <button
                         type="button"
                         onClick={() => {
+                          void grantLocalPermissionInternal('music');
+                          updatePanelOpen(false);
+                        }}
+                        className="flex-1 py-2 px-2.5 rounded-xl bg-emerald-500/25 border border-emerald-400/60 text-emerald-100 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <Music2 className="w-3.5 h-3.5" />
+                        <span>Minhas músicas</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
                           if (localNeedsReconnect) {
                             void reconnectLocalPermissionInternal();
                           } else {
@@ -6267,10 +6636,10 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                           }
                           updatePanelOpen(false);
                         }}
-                        className="flex-1 py-2 px-2.5 rounded-xl bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                        className="py-2 px-2.5 rounded-xl bg-emerald-500/15 border border-emerald-400/40 text-emerald-200 text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer"
                       >
                         <FolderOpen className="w-3.5 h-3.5" />
-                        <span>{localHasPermission ? 'Mudar Pasta' : 'Permitir Pasta Local'}</span>
+                        <span>Pasta</span>
                       </button>
                       <button
                         type="button"
@@ -7582,6 +7951,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                   playlist={playlist}
                   mediaPaused={mediaPaused}
                   mediaVolume={mediaVolume}
+                  mediaDucking={Boolean(isSaraSpeaking && voiceTuning.duckMusicOnSpeak)}
                   mediaMuted={isMuted}
                   mediaShuffled={isShuffled}
                   mediaLooped={isLooped}
@@ -7650,6 +8020,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                       spokenConfirmText: 'Já gerei outra para ti.',
                     });
                   }}
+                  onCancelGeneratedImage={cancelActiveImageGeneration}
                   onTopQualityGeneratedImage={(prompt, style, seed) => {
                     void runJarvisImageGeneration(prompt, {
                       targetMessageId:
@@ -7683,6 +8054,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                   playlist={playlist}
                   mediaPaused={mediaPaused}
                   mediaVolume={mediaVolume}
+                  mediaDucking={Boolean(isSaraSpeaking && voiceTuning.duckMusicOnSpeak)}
                   mediaMuted={isMuted}
                   mediaShuffled={isShuffled}
                   mediaLooped={isLooped}
@@ -7751,6 +8123,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                       spokenConfirmText: 'Já gerei outra para ti.',
                     });
                   }}
+                  onCancelGeneratedImage={cancelActiveImageGeneration}
                   onTopQualityGeneratedImage={(prompt, style, seed) => {
                     void runJarvisImageGeneration(prompt, {
                       targetMessageId:
@@ -8123,6 +8496,90 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                   </div>
                 )}
               </div>
+              <SaraAuditPanel
+                online={telemetry.online}
+                localMusicCount={
+                  localFiles.filter((f) => f.kind === 'music' || f.kind === 'audio').length
+                }
+                conversationCount={conversation.length}
+                speechStyle={speechStyle}
+                lastTtsFirstMs={ttsStatus.firstAudioMs}
+                lastImageStatus={imageDiagLogs[0]?.status}
+              />
+              {imageDiagLogs.length > 0 && (
+                <div className="p-2.5 rounded-2xl bg-[#071022] border border-purple-400/35 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] font-mono">
+                    <span className="text-purple-300 font-bold tracking-wider uppercase">
+                      Imagens ({imageDiagLogs.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => clearImageDiagnosticLogs()}
+                      className="text-slate-400 hover:text-rose-300 cursor-pointer"
+                    >
+                      Limpar
+                    </button>
+                  </div>
+                  <div className="space-y-1 max-h-36 overflow-y-auto sara-scroll pr-0.5">
+                    {imageDiagLogs.map((l) => (
+                      <div
+                        key={l.id}
+                        className={`px-2 py-1 rounded-lg border text-[10px] font-mono leading-snug break-words ${
+                          l.status === 'OK'
+                            ? 'bg-emerald-500/10 border-emerald-400/30 text-emerald-100'
+                            : /cancelado|iniciado/i.test(l.status)
+                            ? 'bg-cyan-500/10 border-cyan-400/30 text-cyan-100'
+                            : 'bg-rose-500/10 border-rose-400/40 text-rose-100'
+                        }`}
+                      >
+                        <div className="flex justify-between gap-2 text-[9px] text-slate-300">
+                          <span className="font-bold uppercase">{l.stage} • {l.status}</span>
+                          <span className="tabular-nums">{l.elapsedMs}ms • {l.timestamp}</span>
+                        </div>
+                        <div className="text-cyan-200/90">Modelo: {l.model}</div>
+                        {l.error && <div className="text-rose-200">{l.error}</div>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {webActionLogs.length > 0 && (
+                <div className="p-2.5 rounded-2xl bg-[#071022] border border-cyan-400/35 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] font-mono">
+                    <span className="text-cyan-300 font-bold tracking-wider uppercase">
+                      Pesquisa & Links ({webActionLogs.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => clearWebActionLogs()}
+                      className="text-slate-400 hover:text-rose-300 cursor-pointer"
+                    >
+                      Limpar
+                    </button>
+                  </div>
+                  <div className="space-y-1 max-h-36 overflow-y-auto sara-scroll pr-0.5">
+                    {webActionLogs.map((w) => (
+                      <div
+                        key={w.id}
+                        className={`px-2 py-1 rounded-lg border text-[10px] font-mono leading-snug break-words ${
+                          w.blocked
+                            ? 'bg-amber-500/10 border-amber-400/35 text-amber-100'
+                            : 'bg-emerald-500/10 border-emerald-400/30 text-emerald-100'
+                        }`}
+                      >
+                        <div className="flex justify-between gap-2 text-[9px] text-slate-300">
+                          <span className="font-bold">
+                            {w.intent} • {w.blocked ? 'BLOQUEADO' : 'ABERTO'}
+                          </span>
+                          <span className="tabular-nums">{w.timestamp}</span>
+                        </div>
+                        <div>Termo: {w.query}</div>
+                        <div className="break-all text-cyan-200/80">{w.url}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
               {voiceDiagnostics.length > 0 && (
                 <div className="p-2.5 rounded-2xl bg-[#071022] border border-amber-400/35 space-y-1.5">
                   <div className="flex items-center justify-between text-[10px] font-mono">
@@ -8438,17 +8895,31 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                       {entry.sender === 'sara' && entry.generatedDocument && (
                         <GeneratedDocumentCard doc={entry.generatedDocument} />
                       )}
+                      {entry.sender === 'sara' && entry.webActionUrl && (
+                        <a
+                          href={entry.webActionUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="mt-2 inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500/30 to-blue-500/30 border border-cyan-400/70 text-cyan-50 text-xs font-bold hover:brightness-110 transition"
+                        >
+                          <ExternalLink className="w-4 h-4 shrink-0" />
+                          <span>{entry.webActionLabel || 'Abrir'}</span>
+                        </a>
+                      )}
                       {entry.sender === 'sara' &&
                         (entry.isGeneratingImage ||
                           entry.awaitingImageStyle ||
-                          entry.imageUrl) && (
+                          entry.imageUrl ||
+                          (entry.generatedImagePrompt && /não foi possível|tempo esgotado|limite gratuito|cancelada|erro/i.test(entry.text))) && (
                           <GeneratedChatImageCard
                             imageUrl={entry.imageUrl}
                             isGenerating={entry.isGeneratingImage}
+                            generationStageLabel={entry.generationStageLabel}
                             isTopQuality={entry.generatedImageTopQuality}
                             awaitingStyle={entry.awaitingImageStyle}
                             activeStyle={entry.generatedImageStyle}
                             prompt={entry.generatedImagePrompt || ''}
+                            errorMessage={!entry.imageUrl && !entry.isGeneratingImage ? entry.text : undefined}
                             compact
                             onSelectStyle={(style) => {
                               if (entry.generatedImagePrompt) {
@@ -8472,6 +8943,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                                 });
                               }
                             }}
+                            onCancel={cancelActiveImageGeneration}
                             onTopQuality={
                               entry.generatedImagePrompt
                                 ? () => {

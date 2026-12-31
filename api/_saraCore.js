@@ -1303,27 +1303,28 @@ RESPONDE EXCLUSIVAMENTE EM JSON VÁLIDO:
 {
   "chatSummary": "Resumo curto (máximo 110 chars) para cabeçalho compacto",
   "reply": "Resposta completa, estruturada e rica em português limpo sem asteriscos/markdown (NUNCA encurtar para 1 linha em temas técnicos)",
-  "voiceSummary": "Resumo falado curto e natural (1 a 3 frases fáceis). Quando uma fórmula for central (ex.: Lei de Ohm), lê-a integrada na fala por extenso sem símbolos crus (ex.: V igual a R vezes I, onde V é a tensão, R a resistência e I a corrente), com valores e resultado com unidade se houver cálculo. Não leias tabelas nem código.",
+  "voiceSummary": "Resposta falada completa e humana (Voz Longo por defeito: resposta direta, explicação do porquê, exemplo prático e pergunta de continuação natural quando fizer sentido). Em temas simples, vai direto ao ponto. Frases curtas encadeadas, vírgulas/pontos para pausas, sem markdown/símbolos/emojis. Quando uma fórmula for central, lê-a por extenso com pausa antes e depois (ex.: V igual a R vezes I, onde V é a tensão, R a resistência e I a corrente), com valores e resultado com unidade se houver cálculo. Não leias tabelas nem painéis inteiros.",
   "mood": "idle | speaking | happy | thinking | focus",
   "actions": []
 }`;
 
 export const SARA_JARVIS_STREAM_PROTOCOL = `${SARA_JARVIS_SYSTEM_PROMPT}
 
-SEPARAÇÃO OBRIGATÓRIA ENTRE FALA E ECRÃ (NUNCA DAR RESPOSTA CRUA A TEMAS TÉCNICOS):
-- O modo de voz curta aplica-se APENAS a <JARVIS_SPEAK> (fala). NUNCA encurtes <JARVIS_REPLY> nem <JARVIS_ACTIONS>!
-- Em <JARVIS_SPEAK>: resumo falado curto e natural (1 a 3 frases fáceis, 1.ª frase <= 12 palavras terminada em "."). NÃO leias tabelas, código nem painéis inteiros.
+FALA DETALHADA E HUMANA (VOZ LONGO POR DEFEITO) + ECRÃ RICO:
+- Em <JARVIS_SPEAK>: por defeito entrega uma resposta falada completa e natural em frases curtas encadeadas: (1) resposta direta, (2) explicação do porquê, (3) exemplo prático, (4) próximo passo ou pergunta de continuação natural quando fizer sentido (ex.: "Queres que eu mostre um exemplo?").
+- Se o tema for simples (cumprimento, hora, confirmação rápida), não enroles. Se for técnico, pessoal ou pedido de ajuda, desenvolve com clareza e calma. Mantém memória do contexto para não repetir conselhos nem encerrar a conversa cedo.
+- Usa pausas naturais com vírgulas e pontos, contrações naturais, números por extenso quando ajudar, ZERO markdown, ZERO símbolos crus, ZERO emojis e sem exagero teatral. NÃO leias tabelas, código nem painéis inteiros.
 - FÓRMULAS NA FALA (<JARVIS_SPEAK>):
   * Se uma fórmula for CENTRAL para a resposta (ex.: Lei de Ohm, potência, energia, área), LÊ-A em voz alta integrada na fala com pausa natural (vírgula/ponto antes e depois).
   * NUNCA uses símbolos crus na fala! Escreve por extenso em português falado: "V igual a R vezes I", "P igual a V vezes I", "a sobre b", "x ao quadrado", "x ao cubo", "raiz quadrada de x", "ohms", "amperes", "volts", "watts", "delta", "pi", "aproximadamente igual a", "diferente de", "menor ou igual a", "maior ou igual a".
-  * Diz brevemente o significado das variáveis quando ajudar (ex.: "onde V é a tensão, R a resistência e I a corrente"), sem virar aula longa.
+  * Diz brevemente o significado das variáveis quando ajudar (ex.: "onde V é a tensão, R a resistência e I a corrente").
   * Só a fórmula principal e, se houver cálculo numérico, a substituição curta e o resultado com unidade (ex.: "I igual a V sobre R, duzentos e vinte sobre quarenta e quatro, igual a cinco amperes").
   * Não leias fórmulas repetidas ou decorativas.
 - Em <JARVIS_REPLY> e <JARVIS_ACTIONS>: entrega SEMPRE profundidade profissional completa quando o tema é técnico, científico, matemático, conceitual ou escolar (fórmulas escritas normalmente no painel, painéis/colunas via "show_explanation", passos KaTeX via "show_math", diagramas via "show_svg"/"show_3d", ou "generate_image" em paralelo quando pedirem imagem).
 
 FORMATO OBRIGATÓRIO DE RESPOSTA EM STREAMING (SIGA ESTA ORDEM EXATA):
-1. Começa IMEDIATAMENTE por <JARVIS_SPEAK> (resumo falado natural e direto; inclui a fórmula por extenso se for central; ZERO asteriscos, ZERO símbolos matemáticos crus, ZERO frases robóticas):
-<JARVIS_SPEAK>Resumo falado natural e direto.</JARVIS_SPEAK>
+1. Começa IMEDIATAMENTE por <JARVIS_SPEAK> (fala completa, humana e natural em frases curtas encadeadas; inclui a fórmula por extenso se for central; ZERO asteriscos, ZERO símbolos matemáticos crus, ZERO emojis):
+<JARVIS_SPEAK>Resposta falada completa e natural.</JARVIS_SPEAK>
 2. Emite uma linha curta de resumo de apoio:
 <JARVIS_CHAT>Resumo curto do assunto mostrado no ecrã.</JARVIS_CHAT>
 3. Emite o texto rico e completo para o ecrã (limpo, sem asteriscos *, #, \` ou markdown):

@@ -835,6 +835,7 @@ interface JarvisStageRendererProps {
   playlist?: JarvisTrack[];
   mediaPaused?: boolean;
   mediaVolume?: number;
+  mediaDucking?: boolean;
   mediaMuted?: boolean;
   mediaShuffled?: boolean;
   mediaLooped?: boolean;
@@ -864,6 +865,7 @@ interface JarvisStageRendererProps {
   onSelectGeneratedImageStyle?: (prompt: string, style: SaraImageStyle) => void;
   onDownloadGeneratedImage?: (imageUrl: string, prompt: string) => void;
   onRegenerateGeneratedImage?: (prompt: string, style?: SaraImageStyle, seed?: number) => void;
+  onCancelGeneratedImage?: () => void;
   onTopQualityGeneratedImage?: (prompt: string, style?: SaraImageStyle, seed?: number) => void;
   onUseGeneratedImageAsProfile?: (imageUrl: string) => Promise<void> | void;
   onExpandCenteredFigure?: (figure: CenteredTechnicalFigureData) => void;
@@ -879,6 +881,7 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
   onAskAboutDocument,
   mediaPaused = false,
   mediaVolume = 80,
+  mediaDucking = false,
   mediaMuted = false,
   mediaShuffled = false,
   mediaLooped = false,
@@ -906,6 +909,7 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
   onSelectGeneratedImageStyle,
   onDownloadGeneratedImage,
   onRegenerateGeneratedImage,
+  onCancelGeneratedImage,
   onTopQualityGeneratedImage,
   onUseGeneratedImageAsProfile,
   onExpandCenteredFigure,
@@ -2073,6 +2077,7 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
               kind={content.kind}
               isPaused={mediaPaused}
               volume={mediaVolume}
+              isDucking={mediaDucking}
               isMuted={mediaMuted}
               isShuffled={mediaShuffled}
               isLooped={mediaLooped}
@@ -2195,6 +2200,7 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
             <GeneratedChatImageCard
               imageUrl={content.imageUrl}
               isGenerating={content.isGenerating}
+              generationStageLabel={content.generationStageLabel}
               isTopQuality={content.isTopQuality}
               awaitingStyle={content.awaitingStyle}
               activeStyle={content.style}
@@ -2215,6 +2221,7 @@ export const JarvisStageRenderer: React.FC<JarvisStageRendererProps> = ({
               onRegenerate={() => {
                 onRegenerateGeneratedImage?.(content.prompt, content.style, content.seed);
               }}
+              onCancel={onCancelGeneratedImage}
               onTopQuality={
                 onTopQualityGeneratedImage
                   ? () => onTopQualityGeneratedImage(content.prompt, content.style, content.seed)

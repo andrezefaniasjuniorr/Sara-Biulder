@@ -293,6 +293,7 @@ export type JarvisStageContent =
       prompt: string;
       imageUrl?: string;
       isGenerating?: boolean;
+      generationStageLabel?: string;
       isTopQuality?: boolean;
       awaitingStyle?: boolean;
       style?: 'realistic' | 'drawing' | 'pixar3d';
@@ -313,6 +314,10 @@ export interface JarvisConversationEntry {
   generatedImageTopQuality?: boolean;
   awaitingImageStyle?: boolean;
   isGeneratingImage?: boolean;
+  generationStageLabel?: string;
+  webActionUrl?: string;
+  webActionLabel?: string;
+  webActionBlocked?: boolean;
   figureSvg?: string;
   figureImageDataUrl?: string;
   figureTitle?: string;
