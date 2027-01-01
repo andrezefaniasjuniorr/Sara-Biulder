@@ -1795,9 +1795,10 @@ export default function App() {
           setActiveAlarmRinging(true);
           startLoudDeviceAlarmLoop();
           showToast('Alarme remoto Achar Meu Celular ativado!');
-          speakAsSara('Atenção! Alarme de localização Achar Meu Celular ativado.', true, {
+          speakAsSara('Atenção! Alarme de localização ativado.', true, {
             level: 'short',
             forceSpeak: true,
+            source: 'system_alert',
           });
           void acknowledgeAndClearPendingCommand(session.userId, session.deviceCode);
         } else if (cmd.type === 'lock') {
@@ -1906,6 +1907,7 @@ export default function App() {
           {
             level: 'short',
             forceSpeak: true,
+            source: 'system_alert',
           }
         );
       }
@@ -2097,6 +2099,7 @@ export default function App() {
           speakAsSara(`Lembrete: ${rem.title}`, voiceEnabledRef.current, {
             level: 'short',
             forceSpeak: true,
+            source: 'system_alert',
           });
         }
       }

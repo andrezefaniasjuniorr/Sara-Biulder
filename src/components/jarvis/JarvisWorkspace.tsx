@@ -142,7 +142,9 @@ import type {
 } from '../../types/auth';
 import {
   clearTtsDiagnosticLogs,
+  createSpeechResponseId,
   createStreamingSpeechSession,
+  ensureSafeSpokenError,
   getBackgroundBuildAckSpeech,
   getTtsDiagnosticLogs,
   getTtsStatusSnapshot,
@@ -158,6 +160,7 @@ import {
   resumePausedSaraSpeech,
   resumeVoiceReading,
   setEdgeTtsVoicePreference,
+  setLastUserQueryForSpeech,
   setRealAudioStartListener,
   setTtsProviderPreference,
   speakAsSara,
@@ -172,6 +175,7 @@ import {
   getVoiceTuningSettings,
   listDetectedPortugueseVoices,
   resetVoiceTuningSettings,
+  SARA_TEST_VOICE_PHRASE,
   saveVoiceTuningSettings,
   type EdgeTtsVoice,
   type TtsDiagnosticEntry,
@@ -1542,9 +1546,10 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           )
         );
         if (!options?.skipFinishSpeak && !res.cancelled) {
-          speakAsSara(res.error, voiceEnabled, {
+          speakAsSara(ensureSafeSpokenError(res.error), voiceEnabled, {
             level: 'short',
             forceSpeak: true,
+            source: 'error_notice',
           });
         }
       }
@@ -2912,10 +2917,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               }),
             },
           ]);
-          speakAsSara(statusMsg, voiceEnabled, {
-            level: 'short',
-            forceSpeak: true,
-          });
+          // Avisos de rede ficam apenas no ecrã/notificação — nunca interrompem a fala da Sara
         }
       }
     };
@@ -2999,6 +3001,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         speakAsSara(topAlert.speakText, voiceEnabled, {
           level: 'short',
           forceSpeak: true,
+          source: 'system_alert',
         });
       }
     };
@@ -4651,6 +4654,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         speakAsSara(offlineMsg, voiceEnabled, {
           level: 'short',
           forceSpeak: true,
+          source: 'error_notice',
         });
         return;
       }
@@ -4658,6 +4662,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       onUserActivity?.('chat');
 
       const userLabel = clean || `Analisar documento: ${docToSend?.name}`;
+      setLastUserQueryForSpeech(userLabel);
       const nowTime = new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' });
       const wantsFullTextInChat =
         /(manda\s+(tamb[eé]m\s+)?em\s+texto|escreve\s+no\s+chat|manda\s+por\s+escrito|quero\s+em\s+texto|detalha\s+no\s+chat|texto\s+no\s+chat)/i.test(
@@ -4730,11 +4735,14 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
 
       let spokenDuringStream = false;
       let streamedSentences = 0;
+      const turnResponseId = createSpeechResponseId('turn');
       const speechSession =
         voiceEnabled && !isSaraCallMode()
           ? createStreamingSpeechSession(voiceEnabled, {
               isQuestionReply: true,
               enableThinkingFiller: false,
+              source: 'assistant_stream',
+              responseId: turnResponseId,
             })
           : null;
       activeSpeechSessionRef.current = speechSession;
@@ -4831,6 +4839,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                 level: 'full',
                 isQuestionReply: true,
                 forceSpeak: true,
+                source: 'assistant_reply',
+                responseId: turnResponseId,
               });
             }
           },
@@ -5096,6 +5106,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
             level: 'full',
             isQuestionReply: true,
             forceSpeak: true,
+            source: 'assistant_reply',
+            responseId: turnResponseId,
           });
         }
       }
@@ -5170,7 +5182,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
     externalRepeatRef.current = () => {
       const lastSara = [...conversation].reverse().find((c) => c.sender === 'sara');
       if (lastSara) {
-        speakAsSara(lastSara.text, true, { level: 'full', forceSpeak: true });
+        speakAsSara(lastSara.text, true, { level: 'full', forceSpeak: true, source: 'user_replay' });
       } else {
         speakAsSara('Ainda não falámos nesta sessão. O que queres fazer?', true, {
           level: 'short',
@@ -5258,11 +5270,14 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       const abortCtrl = new AbortController();
       activeJarvisAbortRef.current = abortCtrl;
 
+      const voiceTurnResponseId = createSpeechResponseId('vturn');
       const speechSession =
         voiceEnabled && !isSaraCallMode()
           ? createStreamingSpeechSession(voiceEnabled, {
               isQuestionReply: true,
               enableThinkingFiller: false,
+              source: 'assistant_stream',
+              responseId: voiceTurnResponseId,
             })
           : null;
       activeSpeechSessionRef.current = speechSession;
@@ -5296,6 +5311,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       const checkTranscriptGate = (trText: string) => {
         const cleanTr = trText.trim();
         if (!cleanTr) return;
+        setLastUserQueryForSpeech(cleanTr);
         if (transcriptReadyAtMs === null) {
           transcriptReadyAtMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
         }
@@ -5436,6 +5452,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                 level: 'full',
                 isQuestionReply: true,
                 forceSpeak: true,
+                source: 'assistant_reply',
+                responseId: voiceTurnResponseId,
               });
             }
           },
@@ -5638,6 +5656,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           level: 'full',
           isQuestionReply: true,
           forceSpeak: true,
+          source: 'assistant_reply',
+          responseId: voiceTurnResponseId,
         });
       }
       if (activeSpeechSessionRef.current === speechSession) {
@@ -5709,11 +5729,14 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
 
         let spokenDocStream = false;
         let docStreamedSentences = 0;
+        const docResponseId = createSpeechResponseId('doc');
         const docSpeechSession =
           voiceEnabled && !isSaraCallMode()
             ? createStreamingSpeechSession(voiceEnabled, {
                 isQuestionReply: true,
                 enableThinkingFiller: false,
+                source: 'assistant_stream',
+                responseId: docResponseId,
               })
             : null;
         onUserActivity?.('docs');
@@ -5746,6 +5769,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                 speakAsSara(speakText, voiceEnabled, {
                   level: 'medium',
                   forceSpeak: true,
+                  source: 'assistant_reply',
+                  responseId: docResponseId,
                 });
               }
             },
@@ -5789,6 +5814,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           speakAsSara(docFallback, voiceEnabled, {
             level: 'medium',
             forceSpeak: true,
+            source: 'assistant_reply',
+            responseId: docResponseId,
           });
         }
       }
@@ -6223,6 +6250,42 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                         </div>
                         <div className="space-y-1">
                           <div className="flex justify-between text-[10px] font-mono text-slate-300 tabular-nums">
+                            <span>Suavidade (anti-metálico / sala)</span>
+                            <span className="text-cyan-200">{Math.round(voiceTuning.smoothness * 100)}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={voiceTuning.smoothness}
+                            onChange={(e) => {
+                              const next = saveVoiceTuningSettings({ smoothness: Number(e.target.value) });
+                              setVoiceTuning(next);
+                            }}
+                            className="w-full accent-cyan-400 cursor-pointer"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[10px] font-mono text-slate-300 tabular-nums">
+                            <span>Volume da voz</span>
+                            <span className="text-cyan-200">{Math.round(voiceTuning.volume * 100)}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0.3}
+                            max={1}
+                            step={0.05}
+                            value={voiceTuning.volume}
+                            onChange={(e) => {
+                              const next = saveVoiceTuningSettings({ volume: Number(e.target.value) });
+                              setVoiceTuning(next);
+                            }}
+                            className="w-full accent-cyan-400 cursor-pointer"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[10px] font-mono text-slate-300 tabular-nums">
                             <span>Tom {voiceTuning.pitchManuallySet ? '(manual)' : '(auto)'}</span>
                             <span className="text-cyan-200">{voiceTuning.pitch.toFixed(2)}</span>
                           </div>
@@ -6300,7 +6363,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                           </span>
                           <button
                             type="button"
-                            onClick={() => testSaraVoice('Olá, eu sou a Sara. A tua voz está pronta e natural.')}
+                            onClick={() => testSaraVoice(SARA_TEST_VOICE_PHRASE)}
                             className="shrink-0 px-2 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/50 text-cyan-100 font-bold cursor-pointer"
                           >
                             Testar voz
@@ -8648,7 +8711,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        testSaraVoice('Olá, eu sou a Sara');
+                        testSaraVoice(SARA_TEST_VOICE_PHRASE);
                         setTtsStatus(getTtsStatusSnapshot());
                         setTtsLogs(getTtsDiagnosticLogs());
                       }}
@@ -8743,25 +8806,35 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                   </div>
                 </div>
                 {ttsLogs.length > 0 && (
-                  <div className="space-y-1 max-h-36 overflow-y-auto sara-scroll pr-0.5">
-                    {ttsLogs.map((l) => (
-                      <div
-                        key={l.id}
-                        className={`px-2 py-1 rounded-lg border text-[10px] font-mono leading-snug break-words ${
-                          l.level === 'error'
-                            ? 'bg-rose-500/10 border-rose-400/40 text-rose-100'
-                            : l.level === 'warn'
-                            ? 'bg-amber-500/10 border-amber-400/35 text-amber-100'
-                            : 'bg-emerald-500/10 border-emerald-400/25 text-emerald-100'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2 text-[9px] text-slate-300">
-                          <span className="uppercase font-bold">{l.level}</span>
-                          <span className="tabular-nums">{l.timestamp}</span>
+                  <div className="space-y-1 max-h-48 overflow-y-auto sara-scroll pr-0.5">
+                    {ttsLogs.map((l) => {
+                      const isBlocked = l.message.includes('[VOZ BLOQUEADO');
+                      const isSpoken = l.message.includes('[VOZ FALADA]');
+                      return (
+                        <div
+                          key={l.id}
+                          className={`px-2 py-1 rounded-lg border text-[10px] font-mono leading-snug break-words ${
+                            l.level === 'error'
+                              ? 'bg-rose-500/10 border-rose-400/40 text-rose-100'
+                              : isBlocked
+                              ? 'bg-rose-500/15 border-rose-400/50 text-rose-100'
+                              : l.level === 'warn'
+                              ? 'bg-amber-500/10 border-amber-400/35 text-amber-100'
+                              : isSpoken
+                              ? 'bg-cyan-500/10 border-cyan-400/40 text-cyan-100'
+                              : 'bg-emerald-500/10 border-emerald-400/25 text-emerald-100'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[9px] text-slate-300">
+                            <span className="uppercase font-bold">
+                              {isBlocked ? 'BLOQUEADO' : isSpoken ? 'VOZ EXATA' : l.level}
+                            </span>
+                            <span className="tabular-nums">{l.timestamp}</span>
+                          </div>
+                          <div>{l.message}</div>
                         </div>
-                        <div>{l.message}</div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -9030,7 +9103,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                             <button
                               type="button"
                               onClick={() =>
-                                speakAsSara(entry.text, true, { level: 'full', forceSpeak: true })
+                                speakAsSara(entry.text, true, {
+                                  level: 'full',
+                                  forceSpeak: true,
+                                  source: 'user_replay',
+                                })
                               }
                               className="text-cyan-300 hover:text-white cursor-pointer"
                               title="Ouvir resposta"

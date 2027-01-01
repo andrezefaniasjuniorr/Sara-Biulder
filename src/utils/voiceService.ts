@@ -13,6 +13,43 @@ import {
   recordListeningLog,
   registerListeningControls,
 } from './listeningSettings';
+import {
+  createSpeechResponseId,
+  ensureSafeSpokenError,
+  SAFE_SPOKEN_ERROR_FALLBACK,
+  setLastUserQueryForSpeech,
+  shouldBlockBackgroundSpeech,
+  validateAndFilterSpeechText,
+  type SpeechSource,
+} from './speechContentGuard';
+import {
+  prepareSpeechTextNaturalPt,
+  splitIntoShortNaturalPhrases,
+} from './speechTextNormalizerPt';
+import {
+  applyAudioSmoothingChain,
+  triggerShortFadeIn,
+  triggerShortFadeOut,
+} from './voiceAudioChain';
+
+export { createSpeechResponseId, ensureSafeSpokenError, setLastUserQueryForSpeech };
+export type { SpeechSource };
+
+export const SARA_TEST_VOICE_PHRASE = 'Olá, sou a Sara. Estou aqui contigo, fala comigo.';
+
+/**
+ * Perfil fixo e estável de alvo para Sherpa TTS (Piper/VITS) em português.
+ * Valores baixos/moderados determinísticos (nunca aleatórios) para evitar tremida e som metálico.
+ */
+export const SHERPA_TTS_FIXED_PROFILE = {
+  model: 'sherpa-onnx/piper-vits-pt',
+  preferredSpeakerOrder: ['dii', 'leticia', 'letícia', 'cadu', 'faber'] as const,
+  noiseScale: 0.45,
+  noiseScaleW: 0.55,
+  defaultRate: 0.93,
+  defaultSmoothness: 0.65,
+  defaultVolume: 0.95,
+} as const;
 
 export type VoiceLevel = 'short' | 'medium' | 'full';
 
@@ -2726,6 +2763,8 @@ let pauseRecognitionForTtsFn: (() => void) | null = null;
 let clearActiveVoiceBufferFn: (() => void) | null = null;
 let restartAfterSpeechTimer: ReturnType<typeof setTimeout> | null = null;
 let currentSpeechSeq = 0;
+let activeSpeechResponseId = '';
+let activeSpeechSource: SpeechSource | null = null;
 let bargeInEpoch = 0;
 let lastBargeInAt = 0;
 let bargeInAckActive = false;
@@ -2742,6 +2781,8 @@ interface PausedSpeechSnapshot {
   chunks: string[];
   cursor: number;
   enabled: boolean;
+  responseId?: string;
+  source?: SpeechSource;
   options?: SpeakOptions;
 }
 
@@ -3088,25 +3129,31 @@ const TTS_CACHE_MAX_ENTRIES = 40;
 const VOICE_TUNING_STORAGE_KEY = 'sara_voice_tuning_v1';
 
 export interface VoiceTuningSettings {
-  rate: number; // default 0.95
-  pitch: number; // auto default 1.0 (Dii) / 1.05 (Letícia)
+  rate: number; // padrão 0.93 (calma e natural)
+  pitch: number; // padrão auto: 1.0 (Dii/Sherpa) / 1.04 (Letícia/RHVoice)
   pitchManuallySet: boolean;
+  /** Suavidade 0..1 (filtro anti-metálico + reverb discreta). Padrão 0.65 */
+  smoothness: number;
+  /** Volume da voz 0.3..1.0. Padrão 0.95 */
+  volume: number;
   duckMusicOnSpeak: boolean;
   bargeInMusicAction: 'duck' | 'pause';
 }
 
 export function getAutoPitchForVoiceName(voiceName?: string | null): number {
   const name = String(voiceName || '');
-  if (/let[ií]cia|rhvoice/i.test(name)) return 1.05;
+  if (/let[ií]cia|rhvoice/i.test(name)) return 1.04;
   if (/\bdii\b|sherpa/i.test(name)) return 1.0;
   return 1.0;
 }
 
 export function getVoiceTuningSettings(): VoiceTuningSettings {
   const fallback: VoiceTuningSettings = {
-    rate: 0.95,
+    rate: SHERPA_TTS_FIXED_PROFILE.defaultRate,
     pitch: 1.0,
     pitchManuallySet: false,
+    smoothness: SHERPA_TTS_FIXED_PROFILE.defaultSmoothness,
+    volume: SHERPA_TTS_FIXED_PROFILE.defaultVolume,
     duckMusicOnSpeak: true,
     bargeInMusicAction: 'duck',
   };
@@ -3119,12 +3166,20 @@ export function getVoiceTuningSettings(): VoiceTuningSettings {
       rate:
         typeof parsed.rate === 'number' && Number.isFinite(parsed.rate)
           ? Math.max(0.7, Math.min(1.3, parsed.rate))
-          : 0.95,
+          : SHERPA_TTS_FIXED_PROFILE.defaultRate,
       pitch:
         typeof parsed.pitch === 'number' && Number.isFinite(parsed.pitch)
           ? Math.max(0.75, Math.min(1.35, parsed.pitch))
           : 1.0,
       pitchManuallySet: Boolean(parsed.pitchManuallySet),
+      smoothness:
+        typeof parsed.smoothness === 'number' && Number.isFinite(parsed.smoothness)
+          ? Math.max(0, Math.min(1, parsed.smoothness))
+          : SHERPA_TTS_FIXED_PROFILE.defaultSmoothness,
+      volume:
+        typeof parsed.volume === 'number' && Number.isFinite(parsed.volume)
+          ? Math.max(0.3, Math.min(1, parsed.volume))
+          : SHERPA_TTS_FIXED_PROFILE.defaultVolume,
       duckMusicOnSpeak: parsed.duckMusicOnSpeak !== false,
       bargeInMusicAction: parsed.bargeInMusicAction === 'pause' ? 'pause' : 'duck',
     };
@@ -3150,6 +3205,14 @@ export function saveVoiceTuningSettings(patch: Partial<VoiceTuningSettings>): Vo
         : typeof patch.pitch === 'number'
         ? true
         : prev.pitchManuallySet,
+    smoothness:
+      typeof patch.smoothness === 'number' && Number.isFinite(patch.smoothness)
+        ? Math.max(0, Math.min(1, Number(patch.smoothness.toFixed(2))))
+        : prev.smoothness,
+    volume:
+      typeof patch.volume === 'number' && Number.isFinite(patch.volume)
+        ? Math.max(0.3, Math.min(1, Number(patch.volume.toFixed(2))))
+        : prev.volume,
     duckMusicOnSpeak:
       typeof patch.duckMusicOnSpeak === 'boolean' ? patch.duckMusicOnSpeak : prev.duckMusicOnSpeak,
     bargeInMusicAction:
@@ -3171,18 +3234,37 @@ export function resetVoiceTuningSettings(): VoiceTuningSettings {
   const sel = selectFreshNativeVoice();
   const autoPitch = getAutoPitchForVoiceName(sel.voice?.name);
   return saveVoiceTuningSettings({
-    rate: 0.95,
+    rate: SHERPA_TTS_FIXED_PROFILE.defaultRate,
     pitch: autoPitch,
     pitchManuallySet: false,
+    smoothness: SHERPA_TTS_FIXED_PROFILE.defaultSmoothness,
+    volume: SHERPA_TTS_FIXED_PROFILE.defaultVolume,
     duckMusicOnSpeak: true,
     bargeInMusicAction: 'duck',
   });
 }
 
-export function resolveEffectiveVoiceParams(voiceName?: string | null): { rate: number; pitch: number } {
+export function resolveEffectiveVoiceParams(voiceName?: string | null): {
+  rate: number;
+  pitch: number;
+  smoothness: number;
+  volume: number;
+  noiseScale: number;
+  noiseScaleW: number;
+} {
   const tuning = getVoiceTuningSettings();
   const pitch = tuning.pitchManuallySet ? tuning.pitch : getAutoPitchForVoiceName(voiceName);
-  return { rate: tuning.rate, pitch };
+  // Valores estáveis e fixos (nunca aleatórios) ajustados levemente pela suavidade escolhida
+  const noiseScale = Number((SHERPA_TTS_FIXED_PROFILE.noiseScale - tuning.smoothness * 0.08).toFixed(2));
+  const noiseScaleW = Number((SHERPA_TTS_FIXED_PROFILE.noiseScaleW - tuning.smoothness * 0.07).toFixed(2));
+  return {
+    rate: tuning.rate,
+    pitch,
+    smoothness: tuning.smoothness,
+    volume: tuning.volume,
+    noiseScale: Math.max(0.32, Math.min(0.55, noiseScale)),
+    noiseScaleW: Math.max(0.42, Math.min(0.65, noiseScaleW)),
+  };
 }
 
 export function listDetectedPortugueseVoices(): Array<{ name: string; lang: string; tag: string }> {
@@ -3358,8 +3440,8 @@ function pushTtsDiagnostic(level: 'info' | 'warn' | 'error', message: string): v
     paused: flags.paused,
   };
   ttsDiagnosticLogs.unshift(entry);
-  if (ttsDiagnosticLogs.length > 30) {
-    ttsDiagnosticLogs.length = 30;
+  if (ttsDiagnosticLogs.length > 60) {
+    ttsDiagnosticLogs.length = 60;
   }
   if (typeof console !== 'undefined') {
     const line = `[SARA TTS] ${message} | unlocked=${entry.unlocked} | engine=${ttsLastEngine} | server=${ttsLastServerStatus} | play=${ttsLastPlayStatus}`;
@@ -3368,6 +3450,31 @@ function pushTtsDiagnostic(level: 'info' | 'warn' | 'error', message: string): v
     else console.info(line);
   }
   notifyTtsDiagnosticListeners();
+}
+
+function applySpeechContentGuard(
+  rawText: string,
+  source: SpeechSource,
+  responseId: string,
+  allowRestrictedTopics = false
+): string {
+  const res = validateAndFilterSpeechText(rawText, {
+    source,
+    allowRestrictedTopics,
+  });
+  for (const b of res.blockedFragments) {
+    pushTtsDiagnostic(
+      'warn',
+      `[VOZ BLOQUEADO] origem=${source} | resp=${responseId || 'n/a'} | motivo=${b.reason} | trecho="${b.text}"`
+    );
+  }
+  if (!res.allowedText && rawText.trim()) {
+    pushTtsDiagnostic(
+      'warn',
+      `[VOZ BLOQUEADO TOTAL] origem=${source} | resp=${responseId || 'n/a'} | nada enviado para a voz`
+    );
+  }
+  return res.allowedText;
 }
 
 export function isMobileTtsUnlocked(): boolean {
@@ -3561,12 +3668,19 @@ async function requestServerTtsAudio(
   text: string,
   signal?: AbortSignal,
   overrideVoice?: string,
-  lang = 'pt-PT'
+  lang = 'pt-PT',
+  meta?: { source?: SpeechSource; responseId?: string }
 ): Promise<ServerTtsResult> {
-  const trimmedText = String(text || '').trim();
+  const src: SpeechSource = meta?.source || activeSpeechSource || 'assistant_reply';
+  const respId = meta?.responseId || activeSpeechResponseId || 'n/a';
+  const trimmedText = applySpeechContentGuard(String(text || '').trim(), src, respId);
   if (!trimmedText) {
-    return { ok: false, error: 'empty-text' };
+    return { ok: false, error: 'blocked-or-empty-text' };
   }
+  pushTtsDiagnostic(
+    'info',
+    `[VOZ FALADA] motor=${getTtsProviderPreference()} | origem=${src} | resp=${respId} | texto="${trimmedText.slice(0, 260)}"`
+  );
 
   const provider = getTtsProviderPreference();
   const edgeVoice = (overrideVoice && overrideVoice.startsWith('pt-')
@@ -3815,9 +3929,11 @@ function playBlobOnSharedAudioElement(
       }
     };
 
+    let fadeOutTriggered = false;
     audioEl.onplaying = () => {
       if (done || !isStillActive()) return;
       if (!audioEl.paused) {
+        triggerShortFadeIn(audioEl, 0.018);
         notifyPlaying(true);
       }
     };
@@ -3826,6 +3942,16 @@ function playBlobOnSharedAudioElement(
       if (!audioEl.paused && audioEl.currentTime > 0.02 && audioEl.currentTime >= lastCheckedTime) {
         lastCheckedTime = audioEl.currentTime;
         notifyPlaying(true);
+        // Fade-out suave 45ms antes do fim para evitar corte seco entre frases
+        if (
+          !fadeOutTriggered &&
+          Number.isFinite(audioEl.duration) &&
+          audioEl.duration > 0.2 &&
+          audioEl.duration - audioEl.currentTime <= 0.065
+        ) {
+          fadeOutTriggered = true;
+          triggerShortFadeOut(audioEl, 0.032);
+        }
       }
     };
     audioEl.onpause = () => {
@@ -3846,10 +3972,24 @@ function playBlobOnSharedAudioElement(
     };
 
     try {
+      const tuning = getVoiceTuningSettings();
+      const dspActive = applyAudioSmoothingChain(audioEl, {
+        smoothness: tuning.smoothness,
+        volume: tuning.volume,
+      });
       audioEl.src = blobUrl;
-      audioEl.volume = 1;
       audioEl.muted = false;
       audioEl.currentTime = 0;
+      audioEl.playbackRate = Math.max(0.75, Math.min(1.25, tuning.rate));
+      try {
+        (audioEl as any).preservesPitch = true;
+        (audioEl as any).webkitPreservesPitch = true;
+      } catch {
+        // ignore
+      }
+      if (!dspActive) {
+        audioEl.volume = tuning.volume;
+      }
       const p = audioEl.play();
       if (p && typeof p.then === 'function') {
         p.then(() => {
@@ -3857,7 +3997,10 @@ function playBlobOnSharedAudioElement(
           mobileTtsUnlocked = true;
           mobileTtsUnlockState = 'unlocked';
           ttsLastPlayStatus = 'aceite';
-          pushTtsDiagnostic('info', `play() aceite (${sizeKb} KB).`);
+          pushTtsDiagnostic(
+            'info',
+            `play() aceite (${sizeKb} KB) | vel=${tuning.rate.toFixed(2)} | suav=${Math.round(tuning.smoothness * 100)}% | vol=${Math.round(tuning.volume * 100)}% | dsp=${dspActive ? 'filtro+comp+reverb+fade' : 'direto'}`
+          );
         }).catch((err: any) => {
           if (done) return;
           const reason = `${err?.name || 'Erro'}: ${err?.message || String(err)}`;
@@ -3894,11 +4037,20 @@ function getAllSpeechVoicesSafe(): SpeechSynthesisVoice[] {
 }
 
 function pickPreferredVoiceFromList(pool: SpeechSynthesisVoice[]): SpeechSynthesisVoice {
-  // Prioriza vozes naturais em português instaladas localmente (RHVoice Letícia / SherpaTTS Dii) e Google feminina
-  const installedNatural = pool.find((v) =>
-    /\bdii\b|sherpa|let[ií]cia|rhvoice/i.test(v.name)
+  // Seleção determinística da voz feminina mais suave em português (Sherpa Piper/VITS Dii -> RHVoice Letícia -> Google feminina)
+  const sherpaDii = pool.find((v) => /\bdii\b/i.test(v.name));
+  if (sherpaDii) return sherpaDii;
+
+  const sherpaOther = pool.find(
+    (v) => /sherpa|piper|vits/i.test(v.name) && !/male|duarte|antonio|antónio|daniel|pedro/i.test(v.name)
   );
-  if (installedNatural) return installedNatural;
+  if (sherpaOther) return sherpaOther;
+
+  const rhvoiceLeticia = pool.find((v) => /let[ií]cia/i.test(v.name));
+  if (rhvoiceLeticia) return rhvoiceLeticia;
+
+  const rhvoiceAny = pool.find((v) => /rhvoice/i.test(v.name));
+  if (rhvoiceAny) return rhvoiceAny;
 
   const googleFemale = pool.find(
     (v) =>
@@ -4058,7 +4210,8 @@ function waitForSpeechVoices(timeoutMs = 1500): Promise<SpeechSynthesisVoice[]> 
 function speakRealSentenceNativeFallback(
   phrase: string,
   isStillActive: () => boolean,
-  onPlaybackState?: (playing: boolean) => void
+  onPlaybackState?: (playing: boolean) => void,
+  meta?: { source?: SpeechSource; responseId?: string }
 ): Promise<{ played: boolean; reason: string }> {
   return new Promise((resolve) => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window) || !isStillActive()) {
@@ -4067,11 +4220,17 @@ function speakRealSentenceNativeFallback(
     }
 
     ttsLastEngine = 'native';
-    const cleanText = String(phrase || '').trim();
+    const src: SpeechSource = meta?.source || activeSpeechSource || 'assistant_reply';
+    const respId = meta?.responseId || activeSpeechResponseId || 'n/a';
+    const cleanText = applySpeechContentGuard(String(phrase || '').trim(), src, respId);
     if (!cleanText) {
-      resolve({ played: false, reason: 'empty-text' });
+      resolve({ played: false, reason: 'blocked-or-empty-text' });
       return;
     }
+    pushTtsDiagnostic(
+      'info',
+      `[VOZ FALADA] motor=native | origem=${src} | resp=${respId} | texto="${cleanText.slice(0, 260)}"`
+    );
 
     void (async () => {
       const voices = await waitForSpeechVoices(1500);
@@ -4102,10 +4261,15 @@ function speakRealSentenceNativeFallback(
       const selectedVoice = selection.voice!;
       const chosenLabel = `${selectedVoice.name} (${selectedVoice.lang})`;
       const effectiveParams = resolveEffectiveVoiceParams(selectedVoice.name);
+      const engineKind = /sherpa|piper|vits|\bdii\b/i.test(selectedVoice.name)
+        ? SHERPA_TTS_FIXED_PROFILE.model
+        : /rhvoice|let[ií]cia/i.test(selectedVoice.name)
+        ? 'rhvoice-pt'
+        : 'system-tts-pt';
       ttsLastVoiceUsed = chosenLabel;
       pushTtsDiagnostic(
         'info',
-        `Nativo válido | total=${totalCount} vozes | pt=${ptCount}: ${ptListLog} | escolhida [${selection.tier}]: ${chosenLabel} | lang=pt-BR | vel=${effectiveParams.rate} | tom=${effectiveParams.pitch}`
+        `Nativo válido | modelo=${engineKind} | speaker="${selectedVoice.name}" | lang=pt-BR | vel=${effectiveParams.rate.toFixed(2)} | tom=${effectiveParams.pitch.toFixed(2)} | vol=${Math.round(effectiveParams.volume * 100)}% | suav=${Math.round(effectiveParams.smoothness * 100)}% | noiseScale=${effectiveParams.noiseScale} | noiseScaleW=${effectiveParams.noiseScaleW} | total=${totalCount} vozes | pt=${ptCount}: ${ptListLog}`
       );
 
       let done = false;
@@ -4113,11 +4277,11 @@ function speakRealSentenceNativeFallback(
       let keepAlive: ReturnType<typeof setInterval> | null = null;
       let safetyTimer: ReturnType<typeof setTimeout> | null = null;
 
-      // SEMPRE lang pt-BR (nunca pt-MZ nem idioma do sistema) com parâmetros suaves dos sliders
+      // SEMPRE lang pt-BR (nunca pt-MZ nem idioma do sistema) com parâmetros suaves fixos dos sliders
       const utterance = new SpeechSynthesisUtterance(cleanText);
       utterance.lang = 'pt-BR';
       utterance.voice = selectedVoice;
-      utterance.volume = 1;
+      utterance.volume = effectiveParams.volume;
       utterance.rate = effectiveParams.rate;
       utterance.pitch = effectiveParams.pitch;
       anchorUtterance(utterance);
@@ -4273,14 +4437,12 @@ function splitFirstNaturalSpeechBlock(
 }
 
 function splitSpeechIntoQueuedBlocks(fullText: string): string[] {
+  const shortPhrases = splitIntoShortNaturalPhrases(fullText, 128);
+  if (shortPhrases.length === 0) return [];
   const blocks: string[] = [];
-  let remaining = String(fullText || '').replace(/\s+/g, ' ').trim();
-  while (remaining && blocks.length < MAX_TTS_BLOCKS_PER_TURN) {
-    const maxLen = blocks.length === 0 ? TTS_FIRST_BLOCK_MAX_CHARS : TTS_NEXT_BLOCK_MAX_CHARS;
-    const { primaryBlock, tailText } = splitFirstNaturalSpeechBlock(remaining, maxLen);
-    if (!primaryBlock) break;
-    blocks.push(primaryBlock);
-    remaining = tailText;
+  for (const phrase of shortPhrases) {
+    if (blocks.length >= MAX_TTS_BLOCKS_PER_TURN) break;
+    blocks.push(phrase);
   }
   return blocks;
 }
@@ -4295,6 +4457,10 @@ function createServerAudioStreamingSession(
 
   pausedSpeechState = null;
   const mySeq = ++currentSpeechSeq;
+  const myResponseId = opts.responseId || createSpeechResponseId('stream');
+  const mySource: SpeechSource = opts.source || 'assistant_stream';
+  activeSpeechResponseId = myResponseId;
+  activeSpeechSource = mySource;
   queuedSpeeches.length = 0;
 
   const sessionStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -4423,7 +4589,8 @@ function createServerAudioStreamingSession(
     opts.onFinished?.();
   };
 
-  const isStillActive = () => !aborted && !finalized && mySeq === currentSpeechSeq;
+  const isStillActive = () =>
+    !aborted && !finalized && mySeq === currentSpeechSeq && myResponseId === activeSpeechResponseId;
 
   const handleRealPlaybackState = (playing: boolean) => {
     if (!isStillActive()) {
@@ -4449,17 +4616,24 @@ function createServerAudioStreamingSession(
   };
 
   const enqueueServerBlock = (blockText: string) => {
-    const clean = String(blockText || '').replace(/\s+/g, ' ').trim();
-    if (!clean || !isStillActive()) return;
+    const guarded = applySpeechContentGuard(
+      String(blockText || '').replace(/\s+/g, ' ').trim(),
+      mySource,
+      myResponseId
+    );
+    if (!guarded || !isStillActive()) return;
     if (queuedBlockCount >= MAX_TTS_BLOCKS_PER_TURN) return;
     queuedBlockCount += 1;
 
     const controller = new AbortController();
     abortControllers.add(controller);
-    const fetchPromise = requestServerTtsAudio(clean, controller.signal).finally(() => {
+    const fetchPromise = requestServerTtsAudio(guarded, controller.signal, undefined, 'pt-PT', {
+      source: mySource,
+      responseId: myResponseId,
+    }).finally(() => {
       abortControllers.delete(controller);
     });
-    queue.push({ text: clean, mode: 'server', fetchPromise });
+    queue.push({ text: guarded, mode: 'server', fetchPromise });
     void runPump();
   };
 
@@ -4478,7 +4652,8 @@ function createServerAudioStreamingSession(
           const fbRes = await speakRealSentenceNativeFallback(
             item.text,
             isStillActive,
-            handleRealPlaybackState
+            handleRealPlaybackState,
+            { source: mySource, responseId: myResponseId }
           );
           if (!fbRes.played && isStillActive()) {
             pushTtsDiagnostic('error', `Voz nativa (fallback) falhou: ${fbRes.reason}`);
@@ -4521,7 +4696,8 @@ function createServerAudioStreamingSession(
           const fbRes = await speakRealSentenceNativeFallback(
             item.text,
             isStillActive,
-            handleRealPlaybackState
+            handleRealPlaybackState,
+            { source: mySource, responseId: myResponseId }
           );
           if (!fbRes.played && isStillActive()) {
             pushTtsDiagnostic('error', `Voz falhou (servidor + nativo): ${fbRes.reason}`);
@@ -4540,7 +4716,9 @@ function createServerAudioStreamingSession(
   return {
     pushSentence: (rawSentence: string) => {
       if (!isStillActive()) return;
-      const clean = resumirParaVoz(rawSentence, 'full', {
+      const guarded = applySpeechContentGuard(rawSentence, mySource, myResponseId);
+      if (!guarded) return;
+      const clean = resumirParaVoz(guarded, 'full', {
         allowInfraMention: opts.allowInfraMention,
       });
       if (!clean) return;
@@ -4576,7 +4754,9 @@ function createServerAudioStreamingSession(
       if (realSentenceCount === 0 && fallbackRemainingText) {
         const extracted = extractReadySentences(fallbackRemainingText, 0, true);
         for (const s of extracted.sentences) {
-          const clean = resumirParaVoz(s, 'full', {
+          const guarded = applySpeechContentGuard(s, mySource, myResponseId);
+          if (!guarded) continue;
+          const clean = resumirParaVoz(guarded, 'full', {
             allowInfraMention: opts.allowInfraMention,
           });
           if (clean) {
@@ -4611,9 +4791,9 @@ function createServerAudioStreamingSession(
  * Botão "Testar voz": testa EXATAMENTE o caminho nativo speechSynthesis com lang pt-BR
  * (espera voiceschanged, escolhe pt-BR -> pt-PT -> qualquer pt, lista vozes pt no Log e erro completo se falhar).
  */
-export function testSaraVoice(phrase = 'Olá, eu sou a Sara'): void {
+export function testSaraVoice(phrase = SARA_TEST_VOICE_PHRASE): void {
   if (typeof window === 'undefined') return;
-  const cleanText = String(phrase || 'Olá, eu sou a Sara').trim();
+  const cleanText = prepareSpeechTextNaturalPt(String(phrase || SARA_TEST_VOICE_PHRASE).trim());
 
   if (sharedTtsTestAbort) {
     stopSharedTtsAudioElement();
@@ -4630,6 +4810,10 @@ export function testSaraVoice(phrase = 'Olá, eu sou a Sara'): void {
     }
   };
 
+  const prevSource = activeSpeechSource;
+  const prevResp = activeSpeechResponseId;
+  activeSpeechSource = 'voice_test';
+  activeSpeechResponseId = createSpeechResponseId('test');
   ttsLastEngine = 'native';
   ttsCallsThisTurn = 0;
   pushTtsDiagnostic(
@@ -4644,8 +4828,13 @@ export function testSaraVoice(phrase = 'Olá, eu sou a Sara'): void {
         () => !cancelled,
         (playing) => {
           if (!cancelled) speakingStateListener?.(playing);
-        }
+        },
+        { source: 'voice_test', responseId: activeSpeechResponseId }
       );
+      if (activeSpeechSource === 'voice_test') {
+        activeSpeechSource = prevSource;
+        activeSpeechResponseId = prevResp;
+      }
       if (!fbRes.played && !cancelled) {
         const allVoices = getAllSpeechVoicesSafe();
         pushTtsDiagnostic(
@@ -5350,14 +5539,16 @@ export function resumirParaVoz(
       .trim();
   }
 
-  const normalizedText = sanitizeOutgoingFormalText(
-    cleaned
-      .replace(/(?:^|\s)(?:h\s*m\s*m+|hm+|hum+|ahn+|ehh+|uhm+|uhh+)(?=[,!?\s.]|$)/gi, ' ')
-      .replace(/Eletro-Jr\b/gi, 'Eletro-Júnior')
-      .replace(/\s+/g, ' ')
-      .replace(/\s+([!?,.;:])/g, '$1')
-      .replace(/^[,;\s]+/, '')
-      .trim()
+  const normalizedText = prepareSpeechTextNaturalPt(
+    sanitizeOutgoingFormalText(
+      cleaned
+        .replace(/(?:^|\s)(?:h\s*m\s*m+|hm+|hum+|ahn+|ehh+|uhm+|uhh+)(?=[,!?\s.]|$)/gi, ' ')
+        .replace(/Eletro-Jr\b/gi, 'Eletro-Júnior')
+        .replace(/\s+/g, ' ')
+        .replace(/\s+([!?,.;:])/g, '$1')
+        .replace(/^[,;\s]+/, '')
+        .trim()
+    )
   );
 
   if (!normalizedText) return '';
@@ -6508,11 +6699,19 @@ export function setRealAudioStartListener(cb: ((atPerfMs: number) => void) | nul
   realAudioStartListener = cb;
 }
 
-const queuedSpeeches: Array<{ text: string; enabled: boolean; options?: SpeakOptions }> = [];
+const queuedSpeeches: Array<{
+  text: string;
+  enabled: boolean;
+  responseId: string;
+  source: SpeechSource;
+  options?: SpeakOptions;
+}> = [];
 
 export function stopSaraSpeech(preservePaused = false): void {
   pauseRecognitionForTtsFn?.();
   currentSpeechSeq += 1;
+  activeSpeechResponseId = '';
+  activeSpeechSource = null;
   queuedSpeeches.length = 0;
   activeStreamingAbortFn?.();
   activeStreamingAbortFn = null;
@@ -6570,7 +6769,15 @@ export function pauseSaraSpeech(): boolean {
         chunks: remaining,
         cursor: 0,
         enabled: true,
-        options: { level: 'full', forceSpeak: true, isQuestionReply: true },
+        responseId: activeSpeechResponseId || createSpeechResponseId('paused'),
+        source: activeSpeechSource || 'assistant_reply',
+        options: {
+          level: 'full',
+          forceSpeak: true,
+          isQuestionReply: true,
+          responseId: activeSpeechResponseId || undefined,
+          source: activeSpeechSource || 'assistant_reply',
+        },
       };
       captured = true;
     }
@@ -6596,6 +6803,8 @@ export function resumePausedSaraSpeech(): boolean {
   if (!remainingText) return false;
   speakAsSara(remainingText, snap.enabled, {
     ...(snap.options || {}),
+    responseId: snap.responseId || createSpeechResponseId('resume'),
+    source: snap.source || 'assistant_reply',
     level: 'full',
     forceSpeak: true,
     bypassSilence: true,
@@ -6628,6 +6837,8 @@ export interface SpeakOptions {
   queueIfSpeaking?: boolean;
   isBargeInAck?: boolean;
   preservePausedSpeech?: boolean;
+  source?: SpeechSource;
+  responseId?: string;
   onFinished?: () => void;
 }
 
@@ -6749,17 +6960,50 @@ export function speakAsSara(
     return;
   }
 
-  // Se pedido queueIfSpeaking e já há fala ativa no momento, coloca em fila sem cortar o início
+  const mySource: SpeechSource =
+    opts.source || (opts.isQuestionReply ? 'assistant_reply' : 'command_ack');
+  const myResponseId = opts.responseId || createSpeechResponseId(mySource === 'assistant_reply' ? 'reply' : 'spk');
+
+  // NUNCA interromper uma resposta ativa da Sara com avisos de sistema ou notificações
+  if (shouldBlockBackgroundSpeech(mySource, activeSpeechSource, saraEstaAFalar)) {
+    pushTtsDiagnostic(
+      'warn',
+      `[VOZ BLOQUEADO] aviso ignorado para não interromper resposta ativa (ativa=${activeSpeechSource}/${activeSpeechResponseId}) | origem=${mySource} | trecho="${String(text || '').slice(0, 120)}"`
+    );
+    opts.onFinished?.();
+    return;
+  }
+
+  // Fila limpa: só enfileira se pertencer à MESMA resposta (nunca mistura duas respostas diferentes!)
   if (opts.queueIfSpeaking && saraEstaAFalar) {
-    queuedSpeeches.push({ text, enabled, options: { ...opts, queueIfSpeaking: false } });
+    if (activeSpeechResponseId && opts.responseId && opts.responseId === activeSpeechResponseId) {
+      queuedSpeeches.push({
+        text,
+        enabled,
+        responseId: myResponseId,
+        source: mySource,
+        options: { ...opts, queueIfSpeaking: false, responseId: myResponseId, source: mySource },
+      });
+    } else {
+      pushTtsDiagnostic(
+        'warn',
+        `[VOZ BLOQUEADO] tentativa de misturar resposta diferente na fila ativa (ativa=${activeSpeechResponseId}, nova=${myResponseId})`
+      );
+      opts.onFinished?.();
+    }
     return;
   }
 
   try {
+    const guardedRaw = applySpeechContentGuard(text, mySource, myResponseId);
     const resolvedLevel: VoiceLevel = opts.level || (opts.isQuestionReply ? 'full' : 'short');
-    const spoken = resumirParaVoz(text, resolvedLevel, {
-      allowInfraMention: opts.allowInfraMention,
-    });
+    const spoken = guardedRaw
+      ? resumirParaVoz(guardedRaw, resolvedLevel, {
+          allowInfraMention: opts.allowInfraMention,
+        })
+      : mySource === 'error_notice'
+      ? SAFE_SPOKEN_ERROR_FALLBACK
+      : '';
     if (!spoken) {
       opts.onFinished?.();
       return;
@@ -6808,6 +7052,8 @@ export function speakAsSara(
       const serverSession = createServerAudioStreamingSession({
         allowInfraMention: opts.allowInfraMention,
         isQuestionReply: opts.isQuestionReply,
+        source: mySource,
+        responseId: myResponseId,
         onFinished: opts.onFinished,
       });
       serverSession.pushSentence(spoken);
@@ -6829,6 +7075,8 @@ export function speakAsSara(
     activeStreamingPauseFn = null;
 
     const mySpeechSeq = ++currentSpeechSeq;
+    activeSpeechResponseId = myResponseId;
+    activeSpeechSource = mySource;
     const isAckSpeech = Boolean(opts.isBargeInAck);
     saraEstaAFalar = true;
     bargeInAckActive = isAckSpeech;
@@ -6865,7 +7113,9 @@ export function speakAsSara(
         chunks: tailChunks,
         cursor: 0,
         enabled,
-        options: { ...opts, level: 'full', forceSpeak: true },
+        responseId: myResponseId,
+        source: mySource,
+        options: { ...opts, level: 'full', forceSpeak: true, responseId: myResponseId, source: mySource },
       };
       return true;
     };
@@ -6949,7 +7199,7 @@ export function speakAsSara(
       utterance.lang = 'pt-BR';
       utterance.rate = eff.rate;
       utterance.pitch = eff.pitch;
-      utterance.volume = 1;
+      utterance.volume = eff.volume;
 
       if (voice) {
         utterance.voice = voice;
@@ -7036,11 +7286,7 @@ export function speakAsSara(
           } catch {
             // ignore
           }
-          speechChunks.splice(
-            chunkIdx,
-            0,
-            'Opa, deu uma falhazinha aqui, mas já estou a continuar.'
-          );
+          // Retoma exatamente no mesmo trecho da mesma resposta (sem frases extras)
           setTimeout(() => speakChunkAt(chunkIdx), 120);
           return;
         }
@@ -7051,6 +7297,10 @@ export function speakAsSara(
       activeChunkTimer = setTimeout(() => onChunkFinished('timeout'), chunkSafetyMs);
 
       try {
+        pushTtsDiagnostic(
+          'info',
+          `[VOZ FALADA] motor=native | origem=${mySource} | resp=${myResponseId} | texto="${chunkText.slice(0, 260)}"`
+        );
         window.speechSynthesis.speak(utterance);
         if (window.speechSynthesis.paused) {
           window.speechSynthesis.resume();
@@ -7222,6 +7472,8 @@ export interface StreamingSpeechOptions {
   enableThinkingFiller?: boolean;
   firstSoundDelayMs?: number;
   gapFillerDelayMs?: number;
+  source?: SpeechSource;
+  responseId?: string;
   onFinished?: () => void;
 }
 
@@ -7290,6 +7542,10 @@ export function createStreamingSpeechSession(
 
   pausedSpeechState = null;
   const mySeq = ++currentSpeechSeq;
+  const myResponseId = opts.responseId || createSpeechResponseId('stream');
+  const mySource: SpeechSource = opts.source || 'assistant_stream';
+  activeSpeechResponseId = myResponseId;
+  activeSpeechSource = mySource;
   queuedSpeeches.length = 0;
 
   let aborted = false;
@@ -7438,7 +7694,7 @@ export function createStreamingSpeechSession(
     utterance.lang = 'pt-BR';
     utterance.rate = eff.rate;
     utterance.pitch = eff.pitch;
-    utterance.volume = 1;
+    utterance.volume = eff.volume;
     if (voice) {
       utterance.voice = voice;
     }
@@ -7542,11 +7798,8 @@ export function createStreamingSpeechSession(
           } catch {
             // ignore
           }
-          const recoveryText = 'Opa, deu uma falhazinha aqui, mas já estou a continuar.';
-          preparedQueue.unshift(
-            { text: recoveryText, utterance: buildUtterance(recoveryText) },
-            { text: item.text, utterance: buildUtterance(item.text) }
-          );
+          // Retoma exatamente no mesmo trecho da mesma resposta (sem frases extras)
+          preparedQueue.unshift({ text: item.text, utterance: buildUtterance(item.text) });
           const recTimer = setTimeout(() => {
             activeTimers.delete(recTimer);
             pumpQueue();
@@ -7558,8 +7811,12 @@ export function createStreamingSpeechSession(
       };
 
       const dispatchSpeak = () => {
-        if (itemDone || aborted || finalized || mySeq !== currentSpeechSeq) return;
+        if (itemDone || aborted || finalized || mySeq !== currentSpeechSeq || myResponseId !== activeSpeechResponseId) return;
         try {
+          pushTtsDiagnostic(
+            'info',
+            `[VOZ FALADA] motor=native | origem=${mySource} | resp=${myResponseId} | texto="${item.text.slice(0, 260)}"`
+          );
           window.speechSynthesis.speak(item.utterance);
           if (window.speechSynthesis.paused) {
             window.speechSynthesis.resume();
@@ -7595,8 +7852,10 @@ export function createStreamingSpeechSession(
 
   return {
     pushSentence: (rawSentence: string) => {
-      if (aborted || finalized || mySeq !== currentSpeechSeq) return;
-      const clean = resumirParaVoz(rawSentence, 'full', {
+      if (aborted || finalized || mySeq !== currentSpeechSeq || myResponseId !== activeSpeechResponseId) return;
+      const guarded = applySpeechContentGuard(rawSentence, mySource, myResponseId);
+      if (!guarded) return;
+      const clean = resumirParaVoz(guarded, 'full', {
         allowInfraMention: opts.allowInfraMention,
       });
       if (!clean) return;
@@ -7609,11 +7868,13 @@ export function createStreamingSpeechSession(
     },
 
     finish: (fallbackRemainingText?: string) => {
-      if (aborted || finalized || mySeq !== currentSpeechSeq) return;
+      if (aborted || finalized || mySeq !== currentSpeechSeq || myResponseId !== activeSpeechResponseId) return;
       if (realSentenceCount === 0 && fallbackRemainingText) {
         const extracted = extractReadySentences(fallbackRemainingText, 0, true);
         for (const s of extracted.sentences) {
-          const clean = resumirParaVoz(s, 'full', {
+          const guarded = applySpeechContentGuard(s, mySource, myResponseId);
+          if (!guarded) continue;
+          const clean = resumirParaVoz(guarded, 'full', {
             allowInfraMention: opts.allowInfraMention,
           });
           if (clean) {
@@ -7805,6 +8066,10 @@ function speakNextReadingChunk(mySeq: number): void {
 
   const guardTimer = setTimeout(finishChunk, Math.min(22000, Math.max(4200, chunk.length * 115)));
   try {
+    pushTtsDiagnostic(
+      'info',
+      `[VOZ FALADA] motor=native | origem=voice_reading | resp=${activeSpeechResponseId || 'read'} | texto="${chunk.slice(0, 260)}"`
+    );
     window.speechSynthesis.cancel();
     window.speechSynthesis.speak(utter);
   } catch {
@@ -7814,10 +8079,15 @@ function speakNextReadingChunk(mySeq: number): void {
 
 export function startVoiceReading(title: string, text: string): boolean {
   if (saraSilenciada || saraModoChamada) return false;
-  const chunks = splitTextForVoiceReading(text);
+  const readRespId = createSpeechResponseId('read');
+  const guardedText = applySpeechContentGuard(text, 'voice_reading', readRespId);
+  if (!guardedText) return false;
+  const chunks = splitTextForVoiceReading(guardedText);
   if (chunks.length === 0) return false;
   readingSeq += 1;
   currentSpeechSeq += 1;
+  activeSpeechResponseId = readRespId;
+  activeSpeechSource = 'voice_reading';
   queuedSpeeches.length = 0;
   readingChunks = chunks;
   readingCursor = 0;

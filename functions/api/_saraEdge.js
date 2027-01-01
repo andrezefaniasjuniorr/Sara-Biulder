@@ -145,6 +145,7 @@ export function buildIdentityAndSecrecyInstruction(userIdentity, body = {}) {
 - ${areaRule}
 - PROIBIDO ASSUMIR ELETRICIDADE: NUNCA menciones eletricidade, cabos, disjuntores, tensão, Lei de Ohm ou IICEM a menos que o utilizador pergunte explicitamente sobre eletricidade.
 - PROIBIDO MENCIONAR INHAMBANE OU CLIMA SEM PEDIDO: NUNCA fales de Inhambane, temperatura, meteorologia ou localização se o utilizador não tiver pedido.
+- PROIBIDO ASSUNTOS NÃO PEDIDOS: Responde exclusivamente ao que o utilizador perguntou. NUNCA menciones assinatura, subscrição, Google Play, pagamentos, compras, plano premium, atualizações de app, permissões do sistema, acesso remoto ou avisos técnicos, a menos que o utilizador pergunte diretamente sobre isso.
 - PROIBIDO REPETIR A PERGUNTA: Vai direto à resposta sem repetir ou ecoar a pergunta do utilizador. Varia sempre aberturas e nunca repitas "Claro!", "Entendido!" ou "Perfeito!".
 - ${humorRule}`;
 

@@ -110,7 +110,9 @@ export const SaraAuditPanel: React.FC<SaraAuditPanelProps> = ({
       status: 'pass',
       detail: `Vel=${tuning.rate} | Tom=${tuning.pitch}${
         tuning.pitchManuallySet ? ' (manual)' : ' (auto)'
-      } | Ducking=${tuning.duckMusicOnSpeak ? 'On' : 'Off'} | Fala=${speechStyle}`,
+      } | Suav=${Math.round(tuning.smoothness * 100)}% | Vol=${Math.round(
+        tuning.volume * 100
+      )}% | Ducking=${tuning.duckMusicOnSpeak ? 'On' : 'Off'} | Fala=${speechStyle}`,
     });
 
     // 5. Ping servidor Pensar/Responder
