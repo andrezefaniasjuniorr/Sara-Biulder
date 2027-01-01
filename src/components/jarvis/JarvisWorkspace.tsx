@@ -7943,6 +7943,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                       isThinking={isThinking}
                       isPaused={effectivePaused}
                       isSuspended={!isHologramVisible}
+                      hasError={!telemetry.online}
                       conversationPhase={conversationPhase}
                       size="full"
                       onClickHead={() => {
@@ -8089,6 +8090,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                         isThinking={isThinking}
                         isPaused={effectivePaused}
                         isSuspended={!isAssistenteVisible}
+                        hasError={!telemetry.online}
                         conversationPhase={conversationPhase}
                         size="split"
                         onClickHead={() => setStageLayout('focus')}
@@ -8372,6 +8374,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                       isListening={isListening}
                       isThinking={isThinking}
                       isSuspended={!isAssistenteVisible}
+                      hasError={!telemetry.online}
                       size="corner"
                       onClickHead={() => setStageLayout('split')}
                     />

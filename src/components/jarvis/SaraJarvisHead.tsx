@@ -1,46 +1,238 @@
-import React, { useEffect, useRef, useState } from 'react';
-import * as THREE from 'three';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import React, { useEffect, useRef } from 'react';
 import type { JarvisHeadMood } from '../../types/jarvis';
 import { getSmartPerfProfile } from '../../utils/devicePerf';
+import {
+  CHEST_CORE,
+  DESIGN_H,
+  DESIGN_W,
+  HEAD_CENTER,
+  PROJECTOR_BASE,
+  SARA_JOINTS,
+  SARA_MESH,
+  SARA_ORBITALS,
+  THINKING_SPINE_PATHS,
+  type HolOrbitalRing,
+  type HolVertex,
+} from './saraHologramData';
 
-interface SaraJarvisHeadProps {
+export interface SaraJarvisHeadProps {
   mood: JarvisHeadMood;
   isSpeaking: boolean;
   isListening: boolean;
   isThinking: boolean;
   isPaused?: boolean;
   isSuspended?: boolean;
+  /** Quando true (erro / sem rede), o brilho vermelho domina, anéis param e surge interferência leve. */
+  hasError?: boolean;
   conversationPhase?: 'off' | 'listening' | 'transcribing' | 'thinking' | 'speaking';
   size?: 'full' | 'split' | 'corner';
   onClickHead?: () => void;
 }
 
-const _vTmp = new THREE.Vector3();
-const _cCyan = new THREE.Color('#00E5FF');
-const _cCrimson = new THREE.Color('#FF2A4B');
-const _cEmerald = new THREE.Color('#10B981');
-const _cIce = new THREE.Color('#E0F7FF');
+interface Particle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  r: number;
+  alpha: number;
+  tint: 'cyan' | 'ice' | 'pink';
+  phase: number;
+}
 
-function probeWebGLSupport(): { supported: boolean; isSoftware: boolean } {
-  if (typeof document === 'undefined') return { supported: false, isSoftware: true };
-  try {
-    const testCanvas = document.createElement('canvas');
-    const gl =
-      (testCanvas.getContext('webgl2') as WebGL2RenderingContext | null) ||
-      (testCanvas.getContext('webgl') as WebGLRenderingContext | null);
-    if (!gl) return { supported: false, isSoftware: true };
-    const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
-    const renderer = debugInfo
-      ? String(gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) || '')
-      : '';
-    const isSoftware = /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(renderer);
-    const loseExt = gl.getExtension('WEBGL_lose_context');
-    loseExt?.loseContext();
-    return { supported: true, isSoftware };
-  } catch {
-    return { supported: false, isSoftware: true };
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+function rgbStr(r: number, g: number, b: number, a: number): string {
+  return `rgba(${Math.round(r)},${Math.round(g)},${Math.round(b)},${clamp01(a).toFixed(3)})`;
+}
+
+function createParticles(count: number): Particle[] {
+  const arr: Particle[] = [];
+  for (let i = 0; i < count; i++) {
+    const r = Math.random();
+    arr.push({
+      x: (Math.random() * 2 - 1) * 124,
+      y: 40 + Math.random() * 488,
+      vx: (Math.random() - 0.5) * 3.5,
+      vy: -(10 + Math.random() * 19),
+      r: 0.7 + Math.random() * 1.45,
+      alpha: 0.25 + Math.random() * 0.65,
+      tint: r < 0.68 ? 'cyan' : r < 0.88 ? 'ice' : 'pink',
+      phase: Math.random() * Math.PI * 2,
+    });
   }
+  return arr;
+}
+
+/** Calcula o vértice animado (flutuação, respiração, inclinação da cabeça e paralaxe 2.5D). */
+function projectVert(
+  v: HolVertex,
+  floatY: number,
+  breath: number,
+  headTiltRad: number,
+  yawOffset: number,
+  pitchOffset: number,
+  glitchOffsetX: number,
+  out: { x: number; y: number }
+) {
+  let x = v.x;
+  let y = v.y;
+  const z = v.z;
+
+  // Respiração subtil no tronco e ligeiro levantar dos ombros/braços
+  if (v.part === 'torso') {
+    const chestFactor = Math.max(0, 1 - Math.abs(y - 178) / 56);
+    x *= 1 + breath * 0.022 * chestFactor;
+    y -= breath * 1.3 * chestFactor;
+  } else if (v.part === 'armL' || v.part === 'armR') {
+    const shoulderFactor = Math.max(0, 1 - (y - 148) / 140);
+    y -= breath * 1.2 * shoulderFactor;
+    x += (v.part === 'armL' ? -1 : 1) * breath * 0.8 * shoulderFactor;
+  } else if (v.part === 'head') {
+    // Inclinação acolhedora da cabeça (ex: quando está a ouvir)
+    const dx = x - HEAD_CENTER.x;
+    const dy = y - (HEAD_CENTER.y + 28);
+    const c = Math.cos(headTiltRad);
+    const s = Math.sin(headTiltRad);
+    x = HEAD_CENTER.x + dx * c - dy * s;
+    y = HEAD_CENTER.y + 28 + dx * s + dy * c;
+  } else if (v.part === 'neck') {
+    const frac = Math.max(0, 1 - (y - 112) / 30);
+    x += Math.sin(headTiltRad) * 4.2 * frac;
+  }
+
+  // Paralaxe 2.5D ligeira com ponteiro (PC)
+  x += z * yawOffset;
+  y += z * pitchOffset;
+
+  out.x = x + glitchOffsetX;
+  out.y = y + floatY;
+}
+
+/** Desenha metade traseira ou dianteira de um anel orbital inclinado (profundidade real!). */
+function drawOrbitalHalf(
+  ctx: CanvasRenderingContext2D,
+  ring: HolOrbitalRing,
+  angleOffset: number,
+  half: 'back' | 'front',
+  floatY: number,
+  colorBlendErr: number,
+  colorBlendPause: number,
+  glowBoost: number,
+  glitchOffsetX: number,
+  isLowEnd: boolean
+) {
+  const segs = isLowEnd ? 40 : 60;
+  const cx = ring.cx + glitchOffsetX * 0.6;
+  const cy = ring.cy + floatY * 0.35;
+  const cosT = Math.cos(ring.tilt);
+  const sinT = Math.sin(ring.tilt);
+
+  // Cor base do anel misturada com estado de erro / pausa
+  let cr: number;
+  let cg: number;
+  let cb: number;
+  if (ring.color === 'cyan') {
+    cr = lerp(lerp(0, 245, colorBlendPause), 255, colorBlendErr);
+    cg = lerp(lerp(229, 178, colorBlendPause), 54, colorBlendErr);
+    cb = lerp(lerp(255, 64, colorBlendPause), 82, colorBlendErr);
+  } else {
+    cr = lerp(lerp(255, 245, colorBlendPause), 255, colorBlendErr);
+    cg = lerp(lerp(66, 158, colorBlendPause), 40, colorBlendErr);
+    cb = lerp(lerp(108, 48, colorBlendPause), 68, colorBlendErr);
+  }
+
+  const baseAlpha = ring.alpha * (0.85 + glowBoost * 0.32);
+
+  // Amostra e traça arcos contínuos apenas do lado pretendido (back: sin < 0, front: sin >= 0)
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  const startBase = ring.arcOnly ? ring.arcOnly.start + angleOffset : 0;
+  const span = ring.arcOnly ? ring.arcOnly.span : Math.PI * 2;
+
+  const traceSegments = (lw: number, alpha: number, dashed: boolean) => {
+    ctx.lineWidth = lw;
+    ctx.strokeStyle = rgbStr(cr, cg, cb, alpha);
+    if (dashed) {
+      ctx.setLineDash([2.2, 4.4]);
+      ctx.lineDashOffset = -angleOffset * 28;
+    } else {
+      ctx.setLineDash([]);
+    }
+
+    ctx.beginPath();
+    let drawing = false;
+    for (let i = 0; i <= segs; i++) {
+      const t = startBase + (i / segs) * span;
+      const sx = Math.cos(t);
+      const sy = Math.sin(t);
+      const inHalf = half === 'back' ? sy < 0.02 : sy >= -0.02;
+      if (!inHalf) {
+        drawing = false;
+        continue;
+      }
+      const ex = sx * ring.rx;
+      const ey = sy * ring.ry;
+      const px = cx + ex * cosT - ey * sinT;
+      const py = cy + ex * sinT + ey * cosT;
+      if (!drawing) {
+        ctx.moveTo(px, py);
+        drawing = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+    }
+    ctx.stroke();
+  };
+
+  // Brilho exterior suave (sem shadowBlur!) + traço nítido central
+  if (!ring.dashed) {
+    traceSegments(ring.lineWidth * (half === 'front' ? 3.2 : 2.3), baseAlpha * (half === 'front' ? 0.22 : 0.14), false);
+  }
+  traceSegments(
+    ring.lineWidth * (half === 'front' ? 1.05 : 0.72),
+    baseAlpha * (half === 'front' ? 0.95 : 0.45),
+    Boolean(ring.dashed)
+  );
+
+  // Pequenos pontos luminosos em órbita no anel
+  if (ring.nodes && ring.nodes.length > 0) {
+    ctx.setLineDash([]);
+    for (const nd of ring.nodes) {
+      const nt = nd.phase + angleOffset * ring.direction;
+      const sy = Math.sin(nt);
+      const inHalf = half === 'back' ? sy < 0 : sy >= 0;
+      if (!inHalf) continue;
+      const ex = Math.cos(nt) * ring.rx;
+      const ey = sy * ring.ry;
+      const px = cx + ex * cosT - ey * sinT;
+      const py = cy + ex * sinT + ey * cosT;
+
+      const grad = ctx.createRadialGradient(px, py, 0, px, py, nd.r * 3.8);
+      grad.addColorStop(0, rgbStr(235, 252, 255, 0.95));
+      grad.addColorStop(0.35, rgbStr(cr, cg, cb, 0.75));
+      grad.addColorStop(1, rgbStr(cr, cg, cb, 0));
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(px, py, nd.r * 3.8, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = rgbStr(240, 252, 255, 0.95);
+      ctx.beginPath();
+      ctx.arc(px, py, nd.r * 0.65, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
 }
 
 export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
@@ -50,16 +242,14 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
   isThinking,
   isPaused = false,
   isSuspended = false,
+  hasError = false,
   conversationPhase,
   size = 'full',
   onClickHead,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const mountRef = useRef<HTMLDivElement | null>(null);
-  const fallbackCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [useCanvasFallback, setUseCanvasFallback] = useState(false);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Refs mutáveis para ler estado reativo dentro do loop 3D sem recriar a cena WebGL
   const stateRef = useRef({
     mood,
     isSpeaking,
@@ -67,11 +257,13 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
     isThinking,
     isPaused,
     isSuspended,
+    hasError,
+    conversationPhase,
     targetYaw: 0,
     targetPitch: 0,
   });
-  const resumeWebglLoopRef = useRef<(() => void) | null>(null);
-  const resumeCanvasLoopRef = useRef<(() => void) | null>(null);
+
+  const resumeLoopRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     stateRef.current.mood = mood;
@@ -80,912 +272,1013 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
     stateRef.current.isThinking = isThinking;
     stateRef.current.isPaused = isPaused;
     stateRef.current.isSuspended = isSuspended;
+    stateRef.current.hasError = hasError;
+    stateRef.current.conversationPhase = conversationPhase;
     if (!isSuspended) {
-      resumeWebglLoopRef.current?.();
-      resumeCanvasLoopRef.current?.();
+      resumeLoopRef.current?.();
     }
-  }, [mood, isSpeaking, isListening, isThinking, isPaused, isSuspended]);
+  }, [mood, isSpeaking, isListening, isThinking, isPaused, isSuspended, hasError, conversationPhase]);
 
-  // Cena WebGL Three.js Real 3D (Cabeça feminina aos ombros + anéis orbitais + diamante + olhos + voz)
   useEffect(() => {
-    const mountEl = mountRef.current;
-    if (!mountEl) return;
-
-    const { supported, isSoftware } = probeWebGLSupport();
-    if (!supported) {
-      setUseCanvasFallback(true);
-      return;
-    }
-
-    const perf = getSmartPerfProfile();
-    const lightweightGpu = isSoftware || perf.isLowEnd || perf.isMobile;
-
-    let renderer: THREE.WebGLRenderer;
-    try {
-      renderer = new THREE.WebGLRenderer({
-        antialias: !lightweightGpu,
-        alpha: true,
-        powerPreference: lightweightGpu ? 'low-power' : 'high-performance',
-      });
-    } catch {
-      setUseCanvasFallback(true);
-      return;
-    }
-
-    const width = Math.max(120, mountEl.clientWidth || (size === 'corner' ? 124 : size === 'split' ? 240 : 380));
-    const height = Math.max(130, mountEl.clientHeight || (size === 'corner' ? 132 : size === 'split' ? 275 : 400));
-
-    renderer.setPixelRatio(isSoftware ? 1 : Math.min(window.devicePixelRatio || 1, perf.maxDpr));
-    renderer.setSize(width, height, false);
-    renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.15;
-    renderer.domElement.style.width = '100%';
-    renderer.domElement.style.height = '100%';
-    renderer.domElement.style.display = 'block';
-
-    mountEl.innerHTML = '';
-    mountEl.appendChild(renderer.domElement);
-
-    const handleContextLost = (e: Event) => {
-      e.preventDefault();
-      setUseCanvasFallback(true);
-    };
-    renderer.domElement.addEventListener('webglcontextlost', handleContextLost);
-
-    const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(35, width / height, 0.1, 40);
-    camera.position.set(0, 0.08, size === 'corner' ? 4.4 : 4.25);
-
-    let pmremGenerator: THREE.PMREMGenerator | null = null;
-    let envTarget: THREE.WebGLRenderTarget | null = null;
-    if (!lightweightGpu) {
-      pmremGenerator = new THREE.PMREMGenerator(renderer);
-      const roomEnv = new RoomEnvironment();
-      envTarget = pmremGenerator.fromScene(roomEnv, 0.04);
-      scene.environment = envTarget.texture;
-      roomEnv.dispose();
-    }
-
-    // Iluminação cinematográfica Stark
-    const hemiLight = new THREE.HemisphereLight('#67E8F9', '#1E1B4B', lightweightGpu ? 1.15 : 0.9);
-    scene.add(hemiLight);
-
-    const keyLight = new THREE.DirectionalLight('#00E5FF', 2.0);
-    keyLight.position.set(2.4, 2.8, 3.2);
-    scene.add(keyLight);
-
-    const rimCrimson = new THREE.DirectionalLight('#FF2A4B', 1.65);
-    rimCrimson.position.set(-2.6, 0.6, -2.0);
-    scene.add(rimCrimson);
-
-    const coreLight = new THREE.PointLight('#00E5FF', 1.8, 6);
-    coreLight.position.set(0, -0.78, 0.9);
-    scene.add(coreLight);
-
-    const disposables: Array<{ dispose: () => void }> = [];
-    const track = <T extends { dispose: () => void }>(item: T): T => {
-      disposables.push(item);
-      return item;
-    };
-
-    const rootGroup = new THREE.Group();
-    scene.add(rootGroup);
-
-    // Materiais holográficos partilhados (modo leve em smartwatch mantém exatamente a mesma estética sem multi-pass transmission)
-    const holoSkinMat = track(
-      lightweightGpu
-        ? new THREE.MeshStandardMaterial({
-            color: new THREE.Color('#073250'),
-            emissive: new THREE.Color('#00749A'),
-            emissiveIntensity: 0.56,
-            roughness: 0.22,
-            metalness: 0.2,
-            transparent: true,
-            opacity: 0.6,
-            side: THREE.DoubleSide,
-          })
-        : new THREE.MeshPhysicalMaterial({
-            color: new THREE.Color('#073250'),
-            emissive: new THREE.Color('#006B8F'),
-            emissiveIntensity: 0.48,
-            roughness: 0.2,
-            metalness: 0.18,
-            transmission: 0.38,
-            transparent: true,
-            opacity: 0.56,
-            clearcoat: 0.85,
-            clearcoatRoughness: 0.15,
-            side: THREE.DoubleSide,
-          })
-    );
-
-    const holoWireMat = track(
-      new THREE.LineBasicMaterial({
-        color: '#00E5FF',
-        transparent: true,
-        opacity: 0.42,
-      })
-    );
-
-    const crimsonWireMat = track(
-      new THREE.LineBasicMaterial({
-        color: '#FF2A4B',
-        transparent: true,
-        opacity: 0.72,
-      })
-    );
-
-    const armorMat = track(
-      lightweightGpu
-        ? new THREE.MeshStandardMaterial({
-            color: new THREE.Color('#061D36'),
-            emissive: new THREE.Color('#00486E'),
-            emissiveIntensity: 0.48,
-            roughness: 0.25,
-            metalness: 0.55,
-            transparent: true,
-            opacity: 0.74,
-            side: THREE.DoubleSide,
-          })
-        : new THREE.MeshPhysicalMaterial({
-            color: new THREE.Color('#061D36'),
-            emissive: new THREE.Color('#00486E'),
-            emissiveIntensity: 0.42,
-            roughness: 0.25,
-            metalness: 0.55,
-            transparent: true,
-            opacity: 0.72,
-            side: THREE.DoubleSide,
-          })
-    );
-
-    // =========================================================
-    // 1. GRUPO DA CABEÇA FEMININA ESCULPIDA EM 3D
-    // =========================================================
-    const headPivot = new THREE.Group();
-    headPivot.position.set(0, 0.28, 0);
-    rootGroup.add(headPivot);
-
-    // Perfil Lathe delicado (queixo -> maxilar -> maçãs do rosto -> testa -> coroa)
-    const faceProfile: THREE.Vector2[] = [
-      new THREE.Vector2(0.01, -0.62),
-      new THREE.Vector2(0.14, -0.6),
-      new THREE.Vector2(0.28, -0.5),
-      new THREE.Vector2(0.39, -0.32),
-      new THREE.Vector2(0.47, -0.1),
-      new THREE.Vector2(0.51, 0.12),
-      new THREE.Vector2(0.5, 0.34),
-      new THREE.Vector2(0.43, 0.54),
-      new THREE.Vector2(0.29, 0.68),
-      new THREE.Vector2(0.12, 0.75),
-      new THREE.Vector2(0.0, 0.77),
-    ];
-    const headGeo = track(new THREE.LatheGeometry(faceProfile, isSoftware ? 22 : 30));
-    // Afinar lateralmente e alongar ligeiramente em Z para formato cranial feminino realista
-    const posAttr = headGeo.attributes.position;
-    for (let i = 0; i < posAttr.count; i++) {
-      const x = posAttr.getX(i);
-      const y = posAttr.getY(i);
-      const z = posAttr.getZ(i);
-      const jawTaper = y < 0 ? 0.88 + 0.12 * ((y + 0.62) / 0.62) : 1.0;
-      const frontFlatten = z > 0 ? 0.94 : 1.05;
-      posAttr.setXYZ(i, x * 0.84 * jawTaper, y, z * 0.96 * frontFlatten);
-    }
-    headGeo.computeVertexNormals();
-
-    const headMesh = new THREE.Mesh(headGeo, holoSkinMat);
-    headPivot.add(headMesh);
-
-    const headWireGeo = track(new THREE.WireframeGeometry(headGeo));
-    const headWire = new THREE.LineSegments(headWireGeo, holoWireMat);
-    headWire.scale.setScalar(1.006);
-    headPivot.add(headWire);
-
-    // Aura de pontos neurais na superfície da cabeça
-    const headPtsMat = track(
-      new THREE.PointsMaterial({
-        color: '#67E8F9',
-        size: size === 'corner' ? 0.022 : 0.017,
-        transparent: true,
-        opacity: 0.7,
-      })
-    );
-    const headPoints = new THREE.Points(headGeo, headPtsMat);
-    headPoints.scale.setScalar(1.012);
-    headPivot.add(headPoints);
-
-    // Cabelo / Diadema holográfico lateral e posterior Stark feminino
-    const crownArcGeo = track(new THREE.TorusGeometry(0.49, 0.024, 10, 40, Math.PI * 1.28));
-    const crownArc = new THREE.Mesh(crownArcGeo, armorMat);
-    crownArc.position.set(0, 0.24, -0.02);
-    crownArc.rotation.set(0.32, 0, -Math.PI * 0.14);
-    headPivot.add(crownArc);
-
-    const hairPlateGeo = track(
-      new THREE.SphereGeometry(0.555, 22, 18, Math.PI * 0.68, Math.PI * 1.64, 0.18, Math.PI * 0.72)
-    );
-    const hairPlate = new THREE.Mesh(hairPlateGeo, armorMat);
-    hairPlate.position.set(0, 0.1, -0.06);
-    hairPlate.scale.set(0.88, 1.12, 0.95);
-    headPivot.add(hairPlate);
-
-    const hairWireGeo = track(new THREE.WireframeGeometry(hairPlateGeo));
-    const hairWire = new THREE.LineSegments(hairWireGeo, crimsonWireMat);
-    hairWire.position.copy(hairPlate.position);
-    hairWire.scale.copy(hairPlate.scale).multiplyScalar(1.01);
-    headPivot.add(hairWire);
-
-    // Transdutores auriculares Stark (esquerdo e direito)
-    const earGeo = track(new THREE.CylinderGeometry(0.085, 0.065, 0.06, 6));
-    const earMat = track(
-      new THREE.MeshStandardMaterial({
-        color: '#FF2A4B',
-        emissive: '#FF2A4B',
-        emissiveIntensity: 0.85,
-        roughness: 0.25,
-        metalness: 0.7,
-      })
-    );
-    const leftEar = new THREE.Mesh(earGeo, earMat);
-    leftEar.rotation.z = Math.PI / 2;
-    leftEar.position.set(-0.46, 0.02, -0.02);
-    headPivot.add(leftEar);
-
-    const rightEar = new THREE.Mesh(earGeo, earMat);
-    rightEar.rotation.z = Math.PI / 2;
-    rightEar.position.set(0.46, 0.02, -0.02);
-    headPivot.add(rightEar);
-
-    // Ponte nasal delicada em 3D
-    const noseGeo = track(new THREE.ConeGeometry(0.045, 0.22, 4));
-    const noseMesh = new THREE.Mesh(noseGeo, holoSkinMat);
-    noseMesh.position.set(0, -0.04, 0.465);
-    noseMesh.rotation.x = 0.24;
-    noseMesh.scale.set(0.75, 1.0, 0.9);
-    headPivot.add(noseMesh);
-
-    // Diamante luminoso na testa (pulsa quando isThinking)
-    const diamondGeo = track(new THREE.OctahedronGeometry(0.068, 0));
-    const diamondMat = track(
-      new THREE.MeshStandardMaterial({
-        color: '#00E5FF',
-        emissive: '#00E5FF',
-        emissiveIntensity: 2.1,
-        roughness: 0.1,
-        metalness: 0.3,
-      })
-    );
-    const foreheadDiamond = new THREE.Mesh(diamondGeo, diamondMat);
-    foreheadDiamond.position.set(0, 0.39, 0.445);
-    foreheadDiamond.scale.set(0.75, 1.25, 0.55);
-    headPivot.add(foreheadDiamond);
-
-    // =========================================================
-    // 2. OLHOS CIANO SIMÉTRICOS (PISCAM E SEGUEM O OLHAR)
-    // =========================================================
-    const eyeSocketGeo = track(new THREE.TorusGeometry(0.068, 0.011, 8, 24));
-    const eyeRimMat = track(
-      new THREE.MeshStandardMaterial({
-        color: '#00E5FF',
-        emissive: '#00E5FF',
-        emissiveIntensity: 1.4,
-      })
-    );
-    const irisGeo = track(new THREE.SphereGeometry(0.046, 16, 12));
-    const irisMat = track(
-      new THREE.MeshStandardMaterial({
-        color: '#ECFEFF',
-        emissive: '#00E5FF',
-        emissiveIntensity: 2.2,
-      })
-    );
-    const browGeo = track(new THREE.BoxGeometry(0.16, 0.015, 0.02));
-
-    const createEyeAssembly = (side: -1 | 1) => {
-      const group = new THREE.Group();
-      group.position.set(side * 0.175, 0.11, 0.415);
-      group.rotation.y = side * 0.22;
-
-      const rim = new THREE.Mesh(eyeSocketGeo, eyeRimMat);
-      rim.scale.set(1.25, 0.72, 0.5);
-      group.add(rim);
-
-      const iris = new THREE.Mesh(irisGeo, irisMat);
-      iris.scale.set(1, 1, 0.45);
-      iris.position.z = 0.01;
-      group.add(iris);
-
-      const brow = new THREE.Mesh(browGeo, eyeRimMat);
-      brow.position.set(0, 0.095, 0.01);
-      brow.rotation.z = side * -0.14;
-      group.add(brow);
-
-      headPivot.add(group);
-      return { group, rim, iris };
-    };
-
-    const leftEye = createEyeAssembly(-1);
-    const rightEye = createEyeAssembly(1);
-
-    // =========================================================
-    // 3. BOCA HOLOGRÁFICA E BARRAS SINCRONIZADAS À VOZ
-    // =========================================================
-    const mouthGroup = new THREE.Group();
-    mouthGroup.position.set(0, -0.27, 0.43);
-    headPivot.add(mouthGroup);
-
-    const lipLineGeo = track(new THREE.BoxGeometry(0.24, 0.01, 0.02));
-    const lipLineMat = track(
-      new THREE.MeshStandardMaterial({
-        color: '#38BDF8',
-        emissive: '#00E5FF',
-        emissiveIntensity: 1.3,
-      })
-    );
-    const lipLine = new THREE.Mesh(lipLineGeo, lipLineMat);
-    mouthGroup.add(lipLine);
-
-    const mouthBars: THREE.Mesh[] = [];
-    const barGeo = track(new THREE.BoxGeometry(0.018, 0.016, 0.024));
-    const barCyanMat = track(
-      new THREE.MeshStandardMaterial({
-        color: '#00E5FF',
-        emissive: '#00E5FF',
-        emissiveIntensity: 1.8,
-      })
-    );
-    const barRedMat = track(
-      new THREE.MeshStandardMaterial({
-        color: '#FF2A4B',
-        emissive: '#FF2A4B',
-        emissiveIntensity: 1.8,
-      })
-    );
-
-    for (let i = -3; i <= 3; i++) {
-      const m = new THREE.Mesh(barGeo, Math.abs(i) === 2 ? barRedMat : barCyanMat);
-      m.position.set(i * 0.032, 0, 0.008);
-      mouthGroup.add(m);
-      mouthBars.push(m);
-    }
-
-    // =========================================================
-    // 4. PESCOÇO, OMBROS, BUSTO & NÚCLEO ARC REACTOR STARK
-    // =========================================================
-    const torsoGroup = new THREE.Group();
-    torsoGroup.position.set(0, -0.42, 0);
-    rootGroup.add(torsoGroup);
-
-    const neckGeo = track(new THREE.CylinderGeometry(0.16, 0.21, 0.42, 20, 4, true));
-    const neckMesh = new THREE.Mesh(neckGeo, holoSkinMat);
-    neckMesh.position.set(0, 0.1, -0.02);
-    torsoGroup.add(neckMesh);
-
-    const neckWireGeo = track(new THREE.WireframeGeometry(neckGeo));
-    const neckWire = new THREE.LineSegments(neckWireGeo, holoWireMat);
-    neckWire.position.copy(neckMesh.position);
-    torsoGroup.add(neckWire);
-
-    // Busto & Ombros esculpidos via Lathe elíptica
-    const chestGeo = track(new THREE.CylinderGeometry(0.32, 0.72, 0.74, 24, 5, true));
-    const chestPos = chestGeo.attributes.position;
-    for (let i = 0; i < chestPos.count; i++) {
-      const x = chestPos.getX(i);
-      const y = chestPos.getY(i);
-      const z = chestPos.getZ(i);
-      // Abrir largura dos ombros e suavizar profundidade
-      const shoulderFlare = y > -0.1 ? 1.55 : 1.35;
-      chestPos.setXYZ(i, x * shoulderFlare, y, z * 0.56);
-    }
-    chestGeo.computeVertexNormals();
-
-    const chestMesh = new THREE.Mesh(chestGeo, armorMat);
-    chestMesh.position.set(0, -0.44, -0.03);
-    torsoGroup.add(chestMesh);
-
-    const chestWireGeo = track(new THREE.WireframeGeometry(chestGeo));
-    const chestWire = new THREE.LineSegments(chestWireGeo, holoWireMat);
-    chestWire.position.copy(chestMesh.position);
-    chestWire.scale.setScalar(1.006);
-    torsoGroup.add(chestWire);
-
-    // Ombreiras luminosas esquerda/direita em ciano + vermelho
-    const pauldronGeo = track(new THREE.TorusGeometry(0.28, 0.018, 8, 20, Math.PI * 0.85));
-    const pauldronMat = track(
-      new THREE.MeshStandardMaterial({
-        color: '#FF2A4B',
-        emissive: '#FF2A4B',
-        emissiveIntensity: 1.5,
-      })
-    );
-    const leftPauldron = new THREE.Mesh(pauldronGeo, pauldronMat);
-    leftPauldron.position.set(-0.66, -0.26, 0.04);
-    leftPauldron.rotation.set(0.25, 0.45, Math.PI * 0.65);
-    torsoGroup.add(leftPauldron);
-
-    const rightPauldron = new THREE.Mesh(pauldronGeo, pauldronMat);
-    rightPauldron.position.set(0.66, -0.26, 0.04);
-    rightPauldron.rotation.set(0.25, -0.45, Math.PI * 0.35);
-    torsoGroup.add(rightPauldron);
-
-    // Núcleo Arc Reactor no peito
-    const reactorRingGeo = track(new THREE.TorusGeometry(0.145, 0.016, 10, 28));
-    const reactorRing = new THREE.Mesh(reactorRingGeo, eyeRimMat);
-    reactorRing.position.set(0, -0.46, 0.35);
-    torsoGroup.add(reactorRing);
-
-    const reactorTriGeo = track(new THREE.CircleGeometry(0.105, 3));
-    const reactorTriMat = track(
-      new THREE.MeshStandardMaterial({
-        color: '#E0F2FE',
-        emissive: '#00E5FF',
-        emissiveIntensity: 2.3,
-        side: THREE.DoubleSide,
-      })
-    );
-    const reactorCore = new THREE.Mesh(reactorTriGeo, reactorTriMat);
-    reactorCore.position.set(0, -0.46, 0.355);
-    reactorCore.rotation.z = Math.PI;
-    torsoGroup.add(reactorCore);
-
-    // Feixe de varrimento horizontal que sobe pelo holograma
-    const scanRingGeo = track(new THREE.TorusGeometry(0.76, 0.008, 6, 48));
-    const scanRingMat = track(
-      new THREE.MeshBasicMaterial({
-        color: '#00E5FF',
-        transparent: true,
-        opacity: 0.42,
-      })
-    );
-    const scanRing = new THREE.Mesh(scanRingGeo, scanRingMat);
-    scanRing.rotation.x = Math.PI / 2;
-    rootGroup.add(scanRing);
-
-    // =========================================================
-    // 5. TRÊS ANÉIS ORBITAIS HUD STARK + PARTÍCULAS
-    // =========================================================
-    const orbitGroup = new THREE.Group();
-    rootGroup.add(orbitGroup);
-
-    const ring1Geo = track(new THREE.TorusGeometry(1.18, 0.011, 8, 72));
-    const ring1Mat = track(
-      new THREE.MeshBasicMaterial({ color: '#00E5FF', transparent: true, opacity: 0.48 })
-    );
-    const ring1 = new THREE.Mesh(ring1Geo, ring1Mat);
-    ring1.rotation.set(Math.PI * 0.42, 0.18, 0);
-    orbitGroup.add(ring1);
-
-    const ring2Geo = track(new THREE.TorusGeometry(1.36, 0.009, 8, 72));
-    const ring2Mat = track(
-      new THREE.MeshBasicMaterial({ color: '#FF2A4B', transparent: true, opacity: 0.44 })
-    );
-    const ring2 = new THREE.Mesh(ring2Geo, ring2Mat);
-    ring2.rotation.set(-Math.PI * 0.36, -0.24, 0.3);
-    orbitGroup.add(ring2);
-
-    const ring3Geo = track(new THREE.TorusGeometry(1.52, 0.007, 8, 84));
-    const ring3Mat = track(
-      new THREE.MeshBasicMaterial({ color: '#38BDF8', transparent: true, opacity: 0.28 })
-    );
-    const ring3 = new THREE.Mesh(ring3Geo, ring3Mat);
-    ring3.rotation.set(Math.PI * 0.48, -0.08, 0);
-    orbitGroup.add(ring3);
-
-    // Marcadores luminosos nos anéis orbitais
-    const markerGeo = track(new THREE.SphereGeometry(0.032, 10, 10));
-    const markerCyan = new THREE.Mesh(markerGeo, eyeRimMat);
-    markerCyan.position.set(1.18, 0, 0);
-    ring1.add(markerCyan);
-
-    const markerRed = new THREE.Mesh(markerGeo, earMat);
-    markerRed.position.set(-1.36, 0, 0);
-    ring2.add(markerRed);
-
-    // Partículas holográficas ao redor (escaladas no modo leve para manter fluidez no relógio sem perder estética)
-    const baseParticles = isSoftware ? 70 : size === 'corner' ? 50 : 120;
-    const particleCount = Math.max(28, Math.round(baseParticles * perf.particleScale));
-    const pPositions = new Float32Array(particleCount * 3);
-    const pColors = new Float32Array(particleCount * 3);
-    for (let i = 0; i < particleCount; i++) {
-      const ang = (i / particleCount) * Math.PI * 2 * 3;
-      const rad = 0.85 + Math.random() * 0.85;
-      pPositions[i * 3] = Math.cos(ang) * rad;
-      pPositions[i * 3 + 1] = (Math.random() - 0.5) * 2.1;
-      pPositions[i * 3 + 2] = Math.sin(ang) * rad;
-      const col = i % 4 === 0 ? _cCrimson : _cCyan;
-      pColors[i * 3] = col.r;
-      pColors[i * 3 + 1] = col.g;
-      pColors[i * 3 + 2] = col.b;
-    }
-    const pGeo = track(new THREE.BufferGeometry());
-    pGeo.setAttribute('position', new THREE.BufferAttribute(pPositions, 3));
-    pGeo.setAttribute('color', new THREE.BufferAttribute(pColors, 3));
-    const pMat = track(
-      new THREE.PointsMaterial({
-        size: size === 'corner' ? 0.035 : 0.025,
-        vertexColors: true,
-        transparent: true,
-        opacity: 0.72,
-      })
-    );
-    const particleCloud = new THREE.Points(pGeo, pMat);
-    orbitGroup.add(particleCloud);
-
-    // Redimensionamento responsivo com ResizeObserver
-    const handleResize = () => {
-      if (!mountEl) return;
-      const w = Math.max(120, mountEl.clientWidth);
-      const h = Math.max(130, mountEl.clientHeight);
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
-      renderer.setSize(w, h, false);
-    };
-    const resizeObs =
-      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null;
-    resizeObs?.observe(mountEl);
-
-    // Estado de piscar natural & loop de animação (congelável ao pausar/ocultar sem apagar nada)
-    let rafId = 0;
-    let isDisposed = false;
-    let nextBlinkAt = 1.8 + Math.random() * 2.8;
-    let blinkProgress = 0;
-    let lastNowMs = performance.now();
-    let lastRenderMs = 0;
-    let animClockSec = 0;
-    let currentYaw = 0;
-    let currentPitch = 0;
-    let renderedFrozenFrame = false;
-    const minFrameMs = perf.targetFps < 55 ? 1000 / perf.targetFps : 0;
-
-    const isHiddenNow = () =>
-      (typeof document !== 'undefined' && document.hidden) || stateRef.current.isSuspended;
-
-    const stopLoop = () => {
-      if (rafId) {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
-    };
-
-    const animate = (nowMs: number) => {
-      rafId = 0;
-      if (isDisposed || isHiddenNow()) {
-        return;
-      }
-      rafId = requestAnimationFrame(animate);
-
-      const s = stateRef.current;
-      if (s.isPaused) {
-        lastNowMs = nowMs;
-        if (!renderedFrozenFrame) {
-          renderedFrozenFrame = true;
-          renderer.render(scene, camera);
-        }
-        return;
-      }
-      renderedFrozenFrame = false;
-
-      if (minFrameMs > 0 && nowMs - lastRenderMs < minFrameMs) {
-        return;
-      }
-      lastRenderMs = nowMs;
-
-      const dt = Math.min(0.05, Math.max(0.001, (nowMs - lastNowMs) * 0.001));
-      lastNowMs = nowMs;
-      animClockSec += dt;
-      const t = animClockSec;
-
-      // Flutuação holográfica suave
-      rootGroup.position.y = Math.sin(t * 1.9) * 0.045;
-
-      // Piscar natural dos olhos
-      if (t >= nextBlinkAt) {
-        blinkProgress += dt * 9.5;
-        if (blinkProgress >= Math.PI) {
-          blinkProgress = 0;
-          nextBlinkAt = t + 2.3 + Math.random() * 3.1;
-        }
-      }
-      const blinkScale = blinkProgress > 0 ? Math.max(0.08, Math.cos(blinkProgress * 0.5) ** 2) : 1;
-
-      // Olhar e inclinação suave da cabeça
-      const goalYaw = s.isThinking
-        ? Math.sin(t * 2.1) * 0.16
-        : s.isSpeaking
-        ? Math.sin(t * 2.8) * 0.09 + s.targetYaw * 0.65
-        : s.targetYaw;
-      const goalPitch = s.isSpeaking
-        ? Math.sin(t * 4.2) * 0.045 + s.targetPitch * 0.6
-        : s.isThinking
-        ? -0.06
-        : s.targetPitch;
-
-      currentYaw += (goalYaw - currentYaw) * Math.min(1, dt * 6);
-      currentPitch += (goalPitch - currentPitch) * Math.min(1, dt * 6);
-      headPivot.rotation.y = currentYaw;
-      headPivot.rotation.x = currentPitch;
-
-      leftEye.rim.scale.y = 0.72 * blinkScale;
-      rightEye.rim.scale.y = 0.72 * blinkScale;
-      leftEye.iris.scale.y = blinkScale;
-      rightEye.iris.scale.y = blinkScale;
-      leftEye.iris.position.x = currentYaw * 0.045;
-      rightEye.iris.position.x = currentYaw * 0.045;
-      leftEye.iris.position.y = -currentPitch * 0.03;
-      rightEye.iris.position.y = -currentPitch * 0.03;
-
-      // Cores e brilho reativos ao estado (Pensando / Falando / Ouvindo)
-      const targetColor = s.isThinking ? _cCrimson : s.isListening ? _cEmerald : _cCyan;
-      diamondMat.color.lerp(targetColor, dt * 6);
-      diamondMat.emissive.lerp(targetColor, dt * 6);
-      diamondMat.emissiveIntensity = s.isThinking
-        ? 1.9 + Math.abs(Math.sin(t * 8)) * 2.1
-        : s.isSpeaking
-        ? 2.2
-        : 1.5;
-      foreheadDiamond.rotation.y = t * (s.isThinking ? 3.5 : 1.1);
-
-      eyeRimMat.color.lerp(s.isListening ? _cEmerald : _cCyan, dt * 5);
-      eyeRimMat.emissive.lerp(s.isThinking ? _cCrimson : s.isListening ? _cEmerald : _cCyan, dt * 5);
-      irisMat.emissive.lerp(s.isThinking ? _cCrimson : _cIce, dt * 4);
-
-      coreLight.color.lerp(targetColor, dt * 5);
-      coreLight.intensity = s.isSpeaking
-        ? 2.1 + Math.abs(Math.sin(t * 10)) * 1.1
-        : s.isThinking
-        ? 2.4
-        : 1.6;
-      reactorCore.rotation.z = Math.PI + t * (s.isThinking ? 1.8 : 0.3);
-
-      // Boca: imóvel e serena em silêncio; equalizador vivo ONLY when isSpeaking === true
-      if (s.isSpeaking) {
-        const amp = 0.45 + 0.55 * Math.abs(Math.sin(t * 14));
-        lipLine.scale.y = 1 + amp * 0.6;
-        for (let i = 0; i < mouthBars.length; i++) {
-          const distCenter = 1 - Math.abs(i - 3) / 4.2;
-          const wave = Math.abs(Math.sin(t * 18 + i * 0.9));
-          mouthBars[i].scale.y = 1 + distCenter * (2.2 + wave * 5.2) * amp;
-        }
-      } else {
-        lipLine.scale.y = 1;
-        for (let i = 0; i < mouthBars.length; i++) {
-          mouthBars[i].scale.y += (1 - mouthBars[i].scale.y) * Math.min(1, dt * 12);
-        }
-      }
-
-      // Rotação dos anéis HUD orbitais e partículas
-      const ringSpeed = s.isThinking ? 2.4 : s.isSpeaking ? 1.55 : 0.7;
-      ring1.rotation.z += dt * 0.45 * ringSpeed;
-      ring2.rotation.z -= dt * 0.36 * ringSpeed;
-      ring3.rotation.z += dt * 0.22 * ringSpeed;
-      particleCloud.rotation.y += dt * 0.25 * ringSpeed;
-
-      // Varrimento holográfico vertical
-      const scanPhase = ((t * (s.isThinking ? 0.65 : 0.28)) % 1) * 1.75 - 0.85;
-      scanRing.position.y = scanPhase;
-      const scanRadiusScale = scanPhase > 0 ? 0.74 : 0.98;
-      scanRing.scale.setScalar(scanRadiusScale);
-      scanRingMat.color.lerp(s.isThinking ? _cCrimson : _cCyan, dt * 6);
-      scanRingMat.opacity = s.isThinking ? 0.62 : 0.34;
-
-      renderer.render(scene, camera);
-    };
-
-    const startLoop = () => {
-      if (isDisposed || rafId || isHiddenNow()) return;
-      lastNowMs = performance.now();
-      rafId = requestAnimationFrame(animate);
-    };
-
-    resumeWebglLoopRef.current = startLoop;
-
-    const handleVisibility = () => {
-      if (isHiddenNow()) {
-        stopLoop();
-      } else {
-        startLoop();
-      }
-    };
-    document.addEventListener('visibilitychange', handleVisibility);
-
-    // Render 1 initial frame immediately even if starting suspended on background tab, then loop only when visible
-    renderer.render(scene, camera);
-    startLoop();
-
-    return () => {
-      isDisposed = true;
-      resumeWebglLoopRef.current = null;
-      stopLoop();
-      document.removeEventListener('visibilitychange', handleVisibility);
-      resizeObs?.disconnect();
-      renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
-      for (const d of disposables) {
-        try {
-          d.dispose();
-        } catch {
-          // ignore
-        }
-      }
-      envTarget?.dispose();
-      pmremGenerator?.dispose();
-      renderer.dispose();
-    };
-  }, [size]);
-
-  // Fallback Canvas 2D com projeção 3D em perspectiva caso WebGL seja bloqueado
-  useEffect(() => {
-    if (!useCanvasFallback) return;
-    const canvas = fallbackCanvasRef.current;
+    const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: true });
     if (!ctx) return;
 
     const perf = getSmartPerfProfile();
-    const minFrameMs = perf.targetFps < 55 ? 1000 / perf.targetFps : 0;
-    let raf = 0;
-    let isDisposed = false;
-    let lastMs = performance.now();
-    let lastDrawMs = 0;
-    let canvasClock = 0;
-    let drewFrozen = false;
+    const isCorner = size === 'corner';
+    const baseParticles = isCorner ? 10 : perf.isWatch ? 14 : perf.isLowEnd ? 18 : perf.isMobile ? 24 : 44;
+    const particles = createParticles(Math.max(8, Math.round(baseParticles * perf.particleScale)));
 
-    const isHiddenNow = () =>
-      (typeof document !== 'undefined' && document.hidden) || stateRef.current.isSuspended;
+    // Cache de vértices projetados (evita GC por frame)
+    const proj: Array<{ x: number; y: number }> = SARA_MESH.verts.map(() => ({ x: 0, y: 0 }));
 
-    const stopLoop = () => {
-      if (raf) {
-        cancelAnimationFrame(raf);
-        raf = 0;
+    let cssW = 1;
+    let cssH = 1;
+    let dpr = 1;
+
+    const resize = () => {
+      const rect = canvas.getBoundingClientRect();
+      cssW = Math.max(2, Math.floor(rect.width));
+      cssH = Math.max(2, Math.floor(rect.height));
+      dpr = Math.min(window.devicePixelRatio || 1, perf.maxDpr);
+      const pw = Math.floor(cssW * dpr);
+      const ph = Math.floor(cssH * dpr);
+      if (canvas.width !== pw || canvas.height !== ph) {
+        canvas.width = pw;
+        canvas.height = ph;
       }
     };
+    resize();
 
-    const draw = (ms: number) => {
-      raf = 0;
-      if (isDisposed || isHiddenNow()) return;
-      raf = requestAnimationFrame(draw);
-      const s = stateRef.current;
-      if (s.isPaused) {
-        lastMs = ms;
-        if (drewFrozen) return;
-        drewFrozen = true;
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(resize) : null;
+    ro?.observe(canvas);
+
+    // Estado contínuo suavizado para transições naturais entre estados
+    let rafId = 0;
+    let disposed = false;
+    let lastTime = performance.now();
+    let simTime = 0;
+    let orbitClock = 0;
+    let speakWavePhase = 0;
+    let baseRingAngle = 0;
+
+    let blendListening = 0;
+    let blendThinking = 0;
+    let blendSpeaking = 0;
+    let blendError = 0;
+    let blendPause = 0;
+    let yaw = 0;
+    let pitch = 0;
+
+    // Piscar natural dos olhos
+    let nextBlinkAt = 2.6 + Math.random() * 2.4;
+    let blinkTimer = -1;
+
+    // Interferência / glitch no modo erro
+    let glitchClock = 0;
+    let glitchOffsetX = 0;
+    let glitchSliceY = -100;
+    let glitchSliceH = 0;
+    let glitchSliceDX = 0;
+
+    // Ondas de luz emitidas do núcleo ao falar
+    const chestWaves: Array<{ r: number; alpha: number }> = [];
+    let waveCooldown = 0;
+
+    const minFrameMs = 1000 / Math.max(15, perf.targetFps);
+
+    const drawBackgroundGrid = (errB: number, pauseB: number) => {
+      const pr = lerp(lerp(0, 220, pauseB), 255, errB);
+      const pg = lerp(lerp(205, 165, pauseB), 48, errB);
+      const pb = lerp(lerp(245, 70, pauseB), 78, errB);
+
+      // Halo escuro azul-petróleo suave com máscara radial (nunca tampa botões com caixa dura!)
+      const bgGrad = ctx.createRadialGradient(
+        cssW * 0.5,
+        cssH * 0.48,
+        Math.min(cssW, cssH) * 0.04,
+        cssW * 0.5,
+        cssH * 0.5,
+        Math.max(cssW, cssH) * 0.56
+      );
+      if (errB > 0.25) {
+        bgGrad.addColorStop(0, `rgba(60, 12, 24, ${(0.45 * errB + 0.12).toFixed(3)})`);
+        bgGrad.addColorStop(0.58, `rgba(18, 6, 16, ${(0.32 * errB + 0.08).toFixed(3)})`);
       } else {
-        drewFrozen = false;
-        if (minFrameMs > 0 && ms - lastDrawMs < minFrameMs) return;
-        lastDrawMs = ms;
-        canvasClock += Math.min(0.05, Math.max(0.001, (ms - lastMs) * 0.001));
-        lastMs = ms;
+        bgGrad.addColorStop(0, 'rgba(6, 36, 56, 0.52)');
+        bgGrad.addColorStop(0.58, 'rgba(4, 18, 34, 0.26)');
       }
+      bgGrad.addColorStop(1, 'rgba(2, 8, 18, 0)');
+      ctx.fillStyle = bgGrad;
+      ctx.fillRect(0, 0, cssW, cssH);
 
-      const t = canvasClock;
-      const w = canvas.clientWidth || 320;
-      const h = canvas.clientHeight || 360;
-      const dpr = Math.min(window.devicePixelRatio || 1, perf.maxDpr);
-      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-        canvas.width = Math.round(w * dpr);
-        canvas.height = Math.round(h * dpr);
-      }
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, w, h);
+      if (isCorner) return;
 
-      const cx = w / 2;
-      const cy = h * 0.46 + Math.sin(t * 1.8) * 4;
-      const scale = Math.min(w, h) * 0.34;
-      const yaw = s.targetYaw * 1.4 + Math.sin(t * 0.9) * 0.08;
+      // Grelha fina discreta azul-petróleo que desvanece suavemente nos bordos
+      const step = perf.isMobile ? 28 : 26;
+      const centerX = cssW * 0.5;
+      const centerY = cssH * 0.48;
+      const maxDist = Math.max(cssW, cssH) * 0.52;
 
-      const project = (x: number, y: number, z: number) => {
-        const rx = x * Math.cos(yaw) + z * Math.sin(yaw);
-        const rz = -x * Math.sin(yaw) + z * Math.cos(yaw);
-        const persp = 3.2 / (3.2 - rz);
-        return { x: cx + rx * scale * persp, y: cy - y * scale * persp };
-      };
+      ctx.save();
+      ctx.lineWidth = 0.7;
 
-      // Anéis orbitais em perspectiva 3D
-      ctx.strokeStyle = s.isThinking ? 'rgba(255,42,75,0.65)' : 'rgba(0,229,255,0.55)';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, scale * 1.18, scale * 0.42, Math.sin(t * 0.4) * 0.3, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.strokeStyle = 'rgba(255,42,75,0.45)';
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, scale * 1.32, scale * 0.48, -0.45 + Math.cos(t * 0.3) * 0.2, 0, Math.PI * 2);
-      ctx.stroke();
-
-      // Malha craniana 3D
-      ctx.strokeStyle = 'rgba(0,229,255,0.75)';
-      ctx.lineWidth = 1.4;
-      for (let lat = -2; lat <= 3; lat++) {
-        const y = lat * 0.19;
-        const r = Math.max(0.18, 0.52 - Math.abs(lat) * 0.09);
+      // Linhas verticais suaves
+      for (let gx = centerX % step; gx < cssW; gx += step) {
+        const dx = Math.abs(gx - centerX) / maxDist;
+        const fade = Math.max(0, 1 - dx * dx * 1.45);
+        if (fade < 0.05) continue;
+        const lg = ctx.createLinearGradient(gx, 0, gx, cssH);
+        lg.addColorStop(0, rgbStr(pr, pg, pb, 0));
+        lg.addColorStop(0.28, rgbStr(pr, pg, pb, 0.058 * fade));
+        lg.addColorStop(0.75, rgbStr(pr, pg, pb, 0.068 * fade));
+        lg.addColorStop(1, rgbStr(pr, pg, pb, 0));
+        ctx.strokeStyle = lg;
         ctx.beginPath();
-        for (let a = 0; a <= 20; a++) {
-          const th = (a / 20) * Math.PI * 2;
-          const pt = project(Math.cos(th) * r * 0.85, y + 0.16, Math.sin(th) * r * 0.95);
-          if (a === 0) ctx.moveTo(pt.x, pt.y);
-          else ctx.lineTo(pt.x, pt.y);
+        ctx.moveTo(gx, 0);
+        ctx.lineTo(gx, cssH);
+        ctx.stroke();
+      }
+
+      // Linhas horizontais suaves
+      for (let gy = centerY % step; gy < cssH; gy += step) {
+        const dy = Math.abs(gy - centerY) / maxDist;
+        const fade = Math.max(0, 1 - dy * dy * 1.5);
+        if (fade < 0.05) continue;
+        const lg = ctx.createLinearGradient(0, gy, cssW, gy);
+        lg.addColorStop(0, rgbStr(pr, pg, pb, 0));
+        lg.addColorStop(0.25, rgbStr(pr, pg, pb, 0.052 * fade));
+        lg.addColorStop(0.5, rgbStr(pr, pg, pb, 0.072 * fade));
+        lg.addColorStop(0.75, rgbStr(pr, pg, pb, 0.052 * fade));
+        lg.addColorStop(1, rgbStr(pr, pg, pb, 0));
+        ctx.strokeStyle = lg;
+        ctx.beginPath();
+        ctx.moveTo(0, gy);
+        ctx.lineTo(cssW, gy);
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    };
+
+    const drawProjectorBaseAndBeam = (
+      t: number,
+      baseAngle: number,
+      errB: number,
+      pauseB: number,
+      glowBoost: number
+    ) => {
+      const pr = lerp(lerp(0, 245, pauseB), 255, errB);
+      const pg = lerp(lerp(229, 178, pauseB), 48, errB);
+      const pb = lerp(lerp(255, 64, pauseB), 76, errB);
+
+      const { x: bx, y: by, rx, ry } = PROJECTOR_BASE;
+      const pulse = 0.85 + 0.15 * Math.sin(t * 2.2);
+
+      // Grelha de perspetiva no chão sob a base projetora
+      if (!isCorner) {
+        ctx.save();
+        ctx.lineWidth = 0.7;
+        ctx.strokeStyle = rgbStr(pr, pg, pb, 0.095);
+        const floorTopY = by - 26;
+        const floorBotY = by + 28;
+        for (let i = -4; i <= 4; i++) {
+          ctx.beginPath();
+          ctx.moveTo(bx + i * 24, floorTopY);
+          ctx.lineTo(bx + i * 44, floorBotY);
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.moveTo(-152, floorTopY + 12);
+        ctx.lineTo(152, floorTopY + 12);
+        ctx.moveTo(-162, floorBotY - 12);
+        ctx.lineTo(162, floorBotY - 12);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Feixe de luz volumétrico a subir da base até aos pés / canelas
+      ctx.save();
+      const beamGrad = ctx.createLinearGradient(bx, by + 2, bx, by - 135);
+      beamGrad.addColorStop(0, rgbStr(pr, pg, pb, (0.34 + glowBoost * 0.14) * pulse));
+      beamGrad.addColorStop(0.28, rgbStr(pr, pg, pb, (0.19 + glowBoost * 0.08) * pulse));
+      beamGrad.addColorStop(0.68, rgbStr(pr, pg, pb, 0.05 * pulse));
+      beamGrad.addColorStop(1, rgbStr(pr, pg, pb, 0));
+      ctx.fillStyle = beamGrad;
+      ctx.beginPath();
+      ctx.moveTo(bx - rx * 0.56, by);
+      ctx.lineTo(bx - rx * 0.92, by - 135);
+      ctx.lineTo(bx + rx * 0.92, by - 135);
+      ctx.lineTo(bx + rx * 0.56, by);
+      ctx.closePath();
+      ctx.fill();
+
+      // Anéis concêntricos da base do projetor
+      // Exterior ténue segmentado
+      ctx.save();
+      ctx.translate(bx, by);
+      ctx.scale(1, ry / rx);
+
+      ctx.strokeStyle = rgbStr(pr, pg, pb, 0.24 * pulse);
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([28, 16, 8, 14]);
+      ctx.beginPath();
+      ctx.arc(0, 0, rx * 1.02, baseAngle * 0.6, baseAngle * 0.6 + Math.PI * 2);
+      ctx.stroke();
+
+      // Anel principal luminoso
+      ctx.setLineDash([]);
+      ctx.strokeStyle = rgbStr(pr, pg, pb, 0.28 * pulse);
+      ctx.lineWidth = 6.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, rx * 0.72, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = rgbStr(220, 248, 255, 0.78 * pulse);
+      ctx.lineWidth = 1.7;
+      ctx.beginPath();
+      ctx.arc(0, 0, rx * 0.72, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Anel interior segmentado em rotação contrária
+      ctx.strokeStyle = rgbStr(pr, pg, pb, 0.62 * pulse);
+      ctx.lineWidth = 2.0;
+      ctx.setLineDash([14, 10, 4, 8]);
+      ctx.beginPath();
+      ctx.arc(0, 0, rx * 0.55, -baseAngle * 1.25, -baseAngle * 1.25 + Math.PI * 2);
+      ctx.stroke();
+
+      ctx.setLineDash([]);
+      ctx.strokeStyle = rgbStr(pr, pg, pb, 0.48 * pulse);
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(0, 0, rx * 0.36, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Ponto central luminoso intenso
+      const spot = ctx.createRadialGradient(0, 0, 0, 0, 0, rx * 0.52);
+      spot.addColorStop(0, rgbStr(240, 254, 255, 0.92 * pulse));
+      spot.addColorStop(0.28, rgbStr(pr, pg, pb, 0.55 * pulse));
+      spot.addColorStop(0.7, rgbStr(pr, pg, pb, 0.14 * pulse));
+      spot.addColorStop(1, rgbStr(pr, pg, pb, 0));
+      ctx.fillStyle = spot;
+      ctx.beginPath();
+      ctx.arc(0, 0, rx * 0.52, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.restore();
+      ctx.restore();
+    };
+
+    const drawHeadFeatures = (
+      floatY: number,
+      headTiltRad: number,
+      yawOffset: number,
+      pitchOffset: number,
+      glitchX: number,
+      blinkScale: number,
+      t: number,
+      errB: number,
+      pauseB: number,
+      listenB: number,
+      thinkB: number,
+      speakB: number,
+      voiceAmp: number
+    ) => {
+      const cy = HEAD_CENTER.y + floatY;
+      const cx = HEAD_CENTER.x + yawOffset * 0.85 + glitchX;
+      const pivotY = HEAD_CENTER.y + 28 + floatY;
+
+      const mainR = lerp(lerp(0, 245, pauseB), 255, errB);
+      const mainG = lerp(lerp(229, 178, pauseB), 52, errB);
+      const mainB = lerp(lerp(255, 64, pauseB), 80, errB);
+
+      const sideR = lerp(lerp(255, 245, pauseB), 255, errB);
+      const sideG = lerp(lerp(56, 145, pauseB), 36, errB);
+      const sideB = lerp(lerp(100, 62, pauseB), 62, errB);
+
+      ctx.save();
+      ctx.translate(cx, pivotY);
+      ctx.rotate(headTiltRad);
+      ctx.translate(0, cy - pivotY + pitchOffset * 0.45);
+
+      // 1. Brilho e malha lateral vermelho/rosa nos lados da cabeça (exatamente como na referência!)
+      for (const side of [-1, 1] as const) {
+        const sx = side * 22.5;
+        const glow = ctx.createRadialGradient(sx, -1, 1, sx, -1, 19);
+        glow.addColorStop(0, rgbStr(sideR, sideG, sideB, 0.5 + errB * 0.25));
+        glow.addColorStop(0.55, rgbStr(sideR, sideG, sideB, 0.22 + errB * 0.12));
+        glow.addColorStop(1, rgbStr(sideR, sideG, sideB, 0));
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(sx, -1, 19, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Arcos laterais de auscultadores/têmporas wireframe
+        ctx.strokeStyle = rgbStr(sideR, sideG, sideB, 0.78);
+        ctx.lineWidth = 1.65;
+        ctx.beginPath();
+        if (side === -1) {
+          ctx.ellipse(side * 19.5, -1, 7.5, 20.5, 0.08, Math.PI * 0.58, Math.PI * 1.42);
+        } else {
+          ctx.ellipse(side * 19.5, -1, 7.5, 20.5, -0.08, -Math.PI * 0.42, Math.PI * 0.42);
+        }
+        ctx.stroke();
+
+        // Arco exterior fino rosa
+        ctx.strokeStyle = rgbStr(sideR, sideG, sideB, 0.48);
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        if (side === -1) {
+          ctx.ellipse(side * 22.5, -1, 7.5, 23, 0.05, Math.PI * 0.65, Math.PI * 1.35);
+        } else {
+          ctx.ellipse(side * 22.5, -1, 7.5, 23, -0.05, -Math.PI * 0.35, Math.PI * 0.35);
         }
         ctx.stroke();
       }
 
-      // Olhos ciano + diamante na testa
-      const dPt = project(0, 0.42, 0.46);
-      ctx.fillStyle = s.isThinking ? '#FF2A4B' : '#00E5FF';
+      // 2. Losango luminoso na testa (pulsa intensamente ao pensar)
+      const diamondPulse = 1 + thinkB * (0.28 + 0.22 * Math.sin(t * 7.5)) + listenB * 0.12;
+      const dY = -14.5;
+      const dH = 5.4 * diamondPulse;
+      const dW = 3.2 * diamondPulse;
+
+      const dGlow = ctx.createRadialGradient(0, dY, 0, 0, dY, 12 * diamondPulse);
+      dGlow.addColorStop(0, rgbStr(240, 253, 255, 0.9 + thinkB * 0.1));
+      dGlow.addColorStop(0.35, rgbStr(mainR, mainG, mainB, 0.58 + thinkB * 0.32));
+      dGlow.addColorStop(1, rgbStr(mainR, mainG, mainB, 0));
+      ctx.fillStyle = dGlow;
       ctx.beginPath();
-      ctx.moveTo(dPt.x, dPt.y - 7);
-      ctx.lineTo(dPt.x + 5, dPt.y);
-      ctx.lineTo(dPt.x, dPt.y + 7);
-      ctx.lineTo(dPt.x - 5, dPt.y);
+      ctx.arc(0, dY, 12 * diamondPulse, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = errB > 0.5 ? rgbStr(255, 200, 210, 0.96) : rgbStr(235, 252, 255, 0.98);
+      ctx.beginPath();
+      ctx.moveTo(0, dY - dH);
+      ctx.lineTo(dW, dY);
+      ctx.lineTo(0, dY + dH);
+      ctx.lineTo(-dW, dY);
       ctx.closePath();
       ctx.fill();
 
-      const lEye = project(-0.17, 0.14, 0.43);
-      const rEye = project(0.17, 0.14, 0.43);
-      ctx.fillStyle = '#E0F7FF';
-      ctx.beginPath();
-      ctx.ellipse(lEye.x, lEye.y, 7, 3.5, 0, 0, Math.PI * 2);
-      ctx.ellipse(rEye.x, rEye.y, 7, 3.5, 0, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Boca equalizador se falar
-      const mBase = project(0, -0.22, 0.44);
-      for (let i = -3; i <= 3; i++) {
-        const hBar = s.isSpeaking ? 3 + Math.abs(Math.sin(ms * 0.015 + i)) * 9 : 2;
-        ctx.fillStyle = i % 2 === 0 ? '#00E5FF' : '#FF2A4B';
-        ctx.fillRect(mBase.x + i * 5 - 1.5, mBase.y - hBar / 2, 3, hBar);
+      // 3. Sobrancelhas delicadas
+      ctx.strokeStyle = rgbStr(mainR, mainG, mainB, 0.72 + listenB * 0.22);
+      ctx.lineWidth = 0.95;
+      const browLift = listenB * 1.1;
+      for (const side of [-1, 1] as const) {
+        ctx.beginPath();
+        ctx.moveTo(side * 4.5, -5.2 - browLift);
+        ctx.quadraticCurveTo(side * 9.5, -7.2 - browLift, side * 14.5, -4.6 - browLift * 0.5);
+        ctx.stroke();
       }
 
-      // Ombros e Arc Reactor
-      const shL = project(-0.82, -0.78, 0);
-      const shR = project(0.82, -0.78, 0);
-      const neckB = project(0, -0.52, 0.1);
-      ctx.strokeStyle = 'rgba(0,229,255,0.72)';
+      // 4. Olhos brancos brilhantes com pestanejar suave
+      const eyeBoost = 1 + listenB * 0.28 + speakB * 0.14;
+      const eyeRy = Math.max(0.45, 2.55 * blinkScale * (1 + listenB * 0.12));
+      for (const side of [-1, 1] as const) {
+        const ex = side * 9.4;
+        const ey = -1.2;
+
+        // Halo suave do olho
+        const eGlow = ctx.createRadialGradient(ex, ey, 0, ex, ey, 8.8 * eyeBoost);
+        eGlow.addColorStop(0, rgbStr(255, 255, 255, 0.92 * Math.max(0.3, blinkScale)));
+        eGlow.addColorStop(0.38, rgbStr(mainR, mainG, mainB, 0.62 * eyeBoost));
+        eGlow.addColorStop(1, rgbStr(mainR, mainG, mainB, 0));
+        ctx.fillStyle = eGlow;
+        ctx.beginPath();
+        ctx.arc(ex, ey, 8.8 * eyeBoost, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Contorno amendoado e íris brilhante
+        ctx.fillStyle = errB > 0.45 ? rgbStr(255, 210, 218, 0.98) : rgbStr(242, 253, 255, 0.98);
+        ctx.beginPath();
+        ctx.ellipse(ex, ey, 3.85, eyeRy, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 5. Nariz wireframe sutil
+      ctx.strokeStyle = rgbStr(mainR, mainG, mainB, 0.52);
+      ctx.lineWidth = 0.72;
       ctx.beginPath();
-      ctx.moveTo(shL.x, shL.y);
-      ctx.lineTo(neckB.x, neckB.y);
-      ctx.lineTo(shR.x, shR.y);
+      ctx.moveTo(0, -1.5);
+      ctx.lineTo(-1.8, 7.6);
+      ctx.lineTo(0, 8.8);
+      ctx.lineTo(1.8, 7.6);
+      ctx.lineTo(0, -1.5);
       ctx.stroke();
 
-      const corePt = project(0, -0.82, 0.32);
-      ctx.strokeStyle = '#00E5FF';
+      // 6. Boca serena (com leve movimento e brilho sincronizado ao falar!)
+      const mouthY = 14.8;
+      const mouthHalfW = 5.4 + speakB * voiceAmp * 1.1;
+      const mouthOpen = speakB * (0.65 + voiceAmp * 2.1);
+
+      if (mouthOpen > 0.35) {
+        const mGlow = ctx.createRadialGradient(0, mouthY, 0, 0, mouthY, 9);
+        mGlow.addColorStop(0, rgbStr(mainR, mainG, mainB, 0.55 * speakB));
+        mGlow.addColorStop(1, rgbStr(mainR, mainG, mainB, 0));
+        ctx.fillStyle = mGlow;
+        ctx.beginPath();
+        ctx.arc(0, mouthY, 9, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = rgbStr(225, 252, 255, 0.78);
+        ctx.beginPath();
+        ctx.ellipse(0, mouthY, mouthHalfW * 0.75, mouthOpen * 0.55, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.strokeStyle = rgbStr(210, 250, 255, 0.72 + speakB * 0.25);
+      ctx.lineWidth = 1.05;
       ctx.beginPath();
-      ctx.arc(corePt.x, corePt.y, 11, 0, Math.PI * 2);
+      ctx.moveTo(-mouthHalfW, mouthY);
+      ctx.quadraticCurveTo(0, mouthY + (mouthOpen > 0.35 ? mouthOpen * 0.5 : 0.4), mouthHalfW, mouthY);
       ctx.stroke();
+
+      ctx.restore();
+    };
+
+    const drawChestCoreAndWaves = (
+      floatY: number,
+      breath: number,
+      yawOffset: number,
+      pitchOffset: number,
+      glitchX: number,
+      t: number,
+      errB: number,
+      pauseB: number,
+      listenB: number,
+      thinkB: number,
+      speakB: number,
+      voiceAmp: number
+    ) => {
+      const cx = CHEST_CORE.x + yawOffset * 0.85 + glitchX;
+      const cy = CHEST_CORE.y + floatY - breath * 1.1 + pitchOffset * 0.45;
+
+      const cr = lerp(lerp(0, 245, pauseB), 255, errB);
+      const cg = lerp(lerp(229, 178, pauseB), 48, errB);
+      const cb = lerp(lerp(255, 64, pauseB), 76, errB);
+
+      const corePulse =
+        1 +
+        0.04 * Math.sin(t * 2.5) +
+        listenB * 0.12 +
+        thinkB * 0.08 * Math.sin(t * 5.2) +
+        speakB * voiceAmp * 0.26;
+
+      // Ondas concêntricas que saem do peito enquanto a Sara fala
+      if (chestWaves.length > 0) {
+        ctx.save();
+        for (const w of chestWaves) {
+          ctx.strokeStyle = rgbStr(cr, cg, cb, w.alpha * 0.65);
+          ctx.lineWidth = 1.65;
+          ctx.beginPath();
+          ctx.arc(cx, cy, w.r, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // Halo principal atrás do núcleo
+      const haloR = 30 * corePulse;
+      const halo = ctx.createRadialGradient(cx, cy, 2, cx, cy, haloR);
+      halo.addColorStop(0, rgbStr(240, 254, 255, 0.92));
+      halo.addColorStop(0.28, rgbStr(cr, cg, cb, 0.62 + speakB * 0.22 + listenB * 0.18));
+      halo.addColorStop(0.65, rgbStr(cr, cg, cb, 0.18));
+      halo.addColorStop(1, rgbStr(cr, cg, cb, 0));
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(cx, cy, haloR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Anel circular brilhante do núcleo
+      const ringR = 11.4 * corePulse;
+      ctx.strokeStyle = rgbStr(cr, cg, cb, 0.42);
+      ctx.lineWidth = 4.6;
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = errB > 0.5 ? rgbStr(255, 200, 210, 0.96) : rgbStr(225, 252, 255, 0.98);
+      ctx.lineWidth = 2.05;
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Triângulo luminoso apontado para baixo dentro do núcleo (exatamente igual à referência!)
+      const triR = 6.2 * corePulse;
+      ctx.fillStyle = errB > 0.5 ? rgbStr(255, 210, 218, 0.95) : rgbStr(236, 253, 255, 0.97);
+      ctx.beginPath();
+      ctx.moveTo(cx - triR * 0.95, cy - triR * 0.52);
+      ctx.lineTo(cx + triR * 0.95, cy - triR * 0.52);
+      ctx.lineTo(cx, cy + triR * 0.96);
+      ctx.closePath();
+      ctx.fill();
+    };
+
+    const drawShoulderAccentArcs = (floatY: number, breath: number, glitchX: number, errB: number, pauseB: number) => {
+      const ar = lerp(lerp(255, 245, pauseB), 255, errB);
+      const ag = lerp(lerp(66, 158, pauseB), 38, errB);
+      const ab = lerp(lerp(112, 54, pauseB), 68, errB);
+      const dy = floatY - breath * 1.25;
+
+      ctx.save();
+      ctx.lineCap = 'round';
+
+      // Ombro esquerdo (arco exterior superior esquerdo)
+      const left = { cx: -41 + glitchX * 0.7, cy: 152 + dy, r: 16.5 };
+      ctx.strokeStyle = rgbStr(ar, ag, ab, 0.3);
+      ctx.lineWidth = 5.4;
+      ctx.beginPath();
+      ctx.arc(left.cx, left.cy, left.r, Math.PI * 0.85, Math.PI * 1.48);
+      ctx.stroke();
+
+      ctx.strokeStyle = rgbStr(ar, ag, ab, 0.92);
+      ctx.lineWidth = 2.3;
+      ctx.beginPath();
+      ctx.arc(left.cx, left.cy, left.r, Math.PI * 0.85, Math.PI * 1.48);
+      ctx.stroke();
+
+      // Ombro direito (espelho exato no exterior superior direito)
+      const right = { cx: 41 + glitchX * 0.7, cy: 152 + dy, r: 16.5 };
+      ctx.strokeStyle = rgbStr(ar, ag, ab, 0.3);
+      ctx.lineWidth = 5.4;
+      ctx.beginPath();
+      ctx.arc(right.cx, right.cy, right.r, -Math.PI * 0.48, Math.PI * 0.15);
+      ctx.stroke();
+
+      ctx.strokeStyle = rgbStr(ar, ag, ab, 0.92);
+      ctx.lineWidth = 2.3;
+      ctx.beginPath();
+      ctx.arc(right.cx, right.cy, right.r, -Math.PI * 0.48, Math.PI * 0.15);
+      ctx.stroke();
+
+      ctx.restore();
+    };
+
+    const drawThinkingPulses = (
+      floatY: number,
+      t: number,
+      thinkB: number,
+      errB: number
+    ) => {
+      if (thinkB < 0.05) return;
+      const pr = lerp(190, 255, errB);
+      const pg = lerp(250, 80, errB);
+      const pb = lerp(255, 100, errB);
+
+      ctx.save();
+      for (let p = 0; p < THINKING_SPINE_PATHS.length; p++) {
+        const path = THINKING_SPINE_PATHS[p];
+        const segCount = path.length - 1;
+        const raw = ((t * 1.6 + p * 0.31) % 1) * segCount;
+        const idx = Math.floor(raw);
+        const frac = raw - idx;
+        const [x1, y1] = path[Math.min(idx, segCount)];
+        const [x2, y2] = path[Math.min(idx + 1, segCount)];
+        const px = lerp(x1, x2, frac);
+        const py = lerp(y1, y2, frac) + floatY;
+
+        const g = ctx.createRadialGradient(px, py, 0, px, py, 9.5);
+        g.addColorStop(0, rgbStr(255, 255, 255, 0.95 * thinkB));
+        g.addColorStop(0.35, rgbStr(pr, pg, pb, 0.72 * thinkB));
+        g.addColorStop(1, rgbStr(0, 229, 255, 0));
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(px, py, 9.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    };
+
+    const drawParticles = (dt: number, errB: number, pauseB: number, speedMult: number) => {
+      const pr = lerp(lerp(0, 245, pauseB), 255, errB);
+      const pg = lerp(lerp(229, 178, pauseB), 55, errB);
+      const pb = lerp(lerp(255, 70, pauseB), 85, errB);
+
+      for (const p of particles) {
+        p.y += p.vy * dt * speedMult;
+        p.x += (p.vx + Math.sin(simTime * 0.9 + p.phase) * 4) * dt * speedMult;
+        if (p.y < 28) {
+          p.y = 516;
+          p.x = (Math.random() * 2 - 1) * 116;
+        }
+        const edgeFade = Math.min(1, (p.y - 24) / 60, (526 - p.y) / 60);
+        const twinkle = 0.55 + 0.45 * Math.sin(simTime * 2.7 + p.phase);
+        const a = p.alpha * edgeFade * twinkle;
+        if (a < 0.04) continue;
+
+        let cr = pr;
+        let cg = pg;
+        let cb = pb;
+        if (p.tint === 'ice' && errB < 0.4) {
+          cr = 230;
+          cg = 250;
+          cb = 255;
+        } else if (p.tint === 'pink') {
+          cr = 255;
+          cg = 90;
+          cb = 128;
+        }
+
+        ctx.fillStyle = rgbStr(cr, cg, cb, a * 0.9);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    };
+
+    const drawGlitchOverlay = (errB: number) => {
+      if (errB < 0.12) return;
+      ctx.save();
+      // Linhas finas de interferência horizontal tipo CRT/holograma em falha
+      ctx.fillStyle = `rgba(255, 42, 75, ${(0.075 * errB).toFixed(3)})`;
+      for (let y = 18; y < DESIGN_H; y += 16) {
+        if ((y + Math.floor(simTime * 30)) % 32 < 4) {
+          ctx.fillRect(-150, y, 300, 1.4);
+        }
+      }
+      if (glitchSliceH > 0) {
+        ctx.fillStyle = `rgba(255, 92, 118, ${(0.18 * errB).toFixed(3)})`;
+        ctx.fillRect(-130 + glitchSliceDX, glitchSliceY, 260, glitchSliceH);
+      }
+      ctx.restore();
+    };
+
+    const render = (now: number) => {
+      if (disposed) return;
+
+      const s = stateRef.current;
+      if (document.hidden || s.isSuspended) {
+        rafId = 0;
+        return;
+      }
+
+      const elapsedMs = now - lastTime;
+      if (elapsedMs < minFrameMs) {
+        rafId = window.requestAnimationFrame(render);
+        return;
+      }
+      const dt = Math.min(0.05, Math.max(0.008, elapsedMs / 1000));
+      lastTime = now;
+
+      // Interpretar estado ativo (5 estados claros)
+      const isErr = Boolean(s.hasError);
+      const isPause = !isErr && Boolean(s.isPaused);
+      const isSpeak =
+        !isErr && !isPause && (s.conversationPhase === 'speaking' || s.isSpeaking);
+      const isThink =
+        !isErr &&
+        !isPause &&
+        !isSpeak &&
+        (s.conversationPhase === 'thinking' ||
+          s.conversationPhase === 'transcribing' ||
+          s.isThinking);
+      const isListen =
+        !isErr &&
+        !isPause &&
+        !isSpeak &&
+        !isThink &&
+        (s.conversationPhase === 'listening' || s.isListening);
+
+      const rate = 1 - Math.exp(-dt * 5.2);
+      blendError = lerp(blendError, isErr ? 1 : 0, rate);
+      blendPause = lerp(blendPause, isPause ? 1 : 0, rate);
+      blendSpeaking = lerp(blendSpeaking, isSpeak ? 1 : 0, rate);
+      blendThinking = lerp(blendThinking, isThink ? 1 : 0, rate);
+      blendListening = lerp(blendListening, isListen ? 1 : 0, rate);
+
+      yaw = lerp(yaw, s.targetYaw, 1 - Math.exp(-dt * 5.0));
+      pitch = lerp(pitch, s.targetPitch, 1 - Math.exp(-dt * 5.0));
+
+      simTime += dt;
+
+      // Velocidade dos anéis conforme o estado (em erro param!)
+      const ringSpeedMult =
+        blendError > 0.45
+          ? 0.0
+          : lerp(1.0 + blendListening * 0.58 + blendThinking * 1.9 + blendSpeaking * 0.45, 0.14, blendPause);
+      orbitClock += dt * ringSpeedMult;
+      baseRingAngle += dt * (blendError > 0.45 ? 0 : isPause ? 0.08 : 0.35);
+
+      // Flutuação vertical suave e respiração leve
+      const floatY = Math.sin(simTime * (1.25 + blendListening * 0.18)) * 5.2 * (1 - blendPause * 0.5);
+      const breath = 0.5 + 0.5 * Math.sin(simTime * 1.85);
+
+      // Inclinação suave da cabeça ao ouvir
+      const headTiltRad =
+        blendListening * Math.sin(simTime * 0.85) * 0.065 +
+        yaw * 0.085 +
+        (blendThinking * 0.025 * Math.sin(simTime * 1.3));
+
+      // Modulação natural de voz simulada ao falar
+      speakWavePhase += dt * (7.5 + 2.4 * Math.sin(simTime * 2.1));
+      const voiceAmp =
+        0.48 +
+        0.32 * Math.abs(Math.sin(speakWavePhase)) +
+        0.2 * Math.sin(simTime * 13.7 + 0.8) ** 2;
+
+      // Ondas concêntricas saindo do peito quando fala
+      if (blendSpeaking > 0.25) {
+        waveCooldown -= dt;
+        if (waveCooldown <= 0) {
+          chestWaves.push({ r: 12, alpha: 0.9 * blendSpeaking });
+          waveCooldown = 0.52;
+        }
+      }
+      for (let i = chestWaves.length - 1; i >= 0; i--) {
+        chestWaves[i].r += dt * 76;
+        chestWaves[i].alpha -= dt * 0.72;
+        if (chestWaves[i].alpha <= 0.02) {
+          chestWaves.splice(i, 1);
+        }
+      }
+
+      // Piscar ocasional dos olhos
+      if (simTime >= nextBlinkAt && blinkTimer < 0) {
+        blinkTimer = 0;
+      }
+      let blinkScale = 1;
+      if (blinkTimer >= 0) {
+        blinkTimer += dt;
+        if (blinkTimer < 0.085) {
+          blinkScale = 1 - blinkTimer / 0.085;
+        } else if (blinkTimer < 0.175) {
+          blinkScale = (blinkTimer - 0.085) / 0.09;
+        } else {
+          blinkTimer = -1;
+          nextBlinkAt = simTime + 3.0 + Math.random() * 2.8;
+          blinkScale = 1;
+        }
+      }
+
+      // Interferência / glitch ocasional em modo erro/sem rede
+      if (blendError > 0.2) {
+        glitchClock -= dt;
+        if (glitchClock <= 0) {
+          glitchClock = 0.09 + Math.random() * 0.18;
+          if (Math.random() < 0.52) {
+            glitchOffsetX = (Math.random() - 0.5) * 7.5 * blendError;
+            glitchSliceY = 55 + Math.random() * 430;
+            glitchSliceH = 2 + Math.random() * 7;
+            glitchSliceDX = (Math.random() - 0.5) * 14 * blendError;
+          } else {
+            glitchOffsetX = 0;
+            glitchSliceH = 0;
+          }
+        }
+      } else {
+        glitchOffsetX = 0;
+        glitchSliceH = 0;
+      }
+
+      // === DESENHO NO CANVAS ===
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cssW, cssH);
+
+      // 1. Fundo azul petróleo suave com grelha fina
+      drawBackgroundGrid(blendError, blendPause);
+
+      // Transformação proporcional (sempre corpo inteiro visível sem cortar nem deformar!)
+      const scale = Math.min(cssW / DESIGN_W, cssH / DESIGN_H) * 0.96;
+      const offsetX = cssW * 0.5;
+      const offsetY = (cssH - DESIGN_H * scale) * 0.5;
+
+      ctx.save();
+      ctx.translate(offsetX, offsetY);
+      ctx.scale(scale, scale);
+
+      const glowBoost = Math.min(
+        1,
+        blendListening * 0.55 + blendThinking * 0.65 + blendSpeaking * (0.4 + voiceAmp * 0.45) + blendError * 0.5
+      );
+
+      // Cores principais da malha (ciano → âmbar em pausa → vermelho em erro)
+      const wireR = lerp(lerp(18, 245, blendPause), 255, blendError);
+      const wireG = lerp(lerp(222, 185, blendPause), 54, blendError);
+      const wireB = lerp(lerp(255, 75, blendPause), 84, blendError);
+
+      // 2. Base do projetor e feixe de luz vertical
+      drawProjectorBaseAndBeam(simTime, baseRingAngle, blendError, blendPause, glowBoost);
+
+      // 3. Partículas sutis atrás e à volta
+      drawParticles(dt, blendError, blendPause, blendError > 0.45 ? 0.15 : isPause ? 0.35 : 1 + blendThinking * 0.45);
+
+      // 4. Metade TRASEIRA dos anéis orbitais (antes do corpo para efeito real de profundidade)
+      ctx.globalCompositeOperation = 'lighter';
+      for (const ring of SARA_ORBITALS) {
+        drawOrbitalHalf(
+          ctx,
+          ring,
+          orbitClock * ring.speed,
+          'back',
+          floatY,
+          blendError,
+          blendPause,
+          glowBoost,
+          glitchOffsetX,
+          perf.isLowEnd || isCorner
+        );
+      }
+      ctx.globalCompositeOperation = 'source-over';
+
+      // 5. Projeta vértices do corpo da Sara
+      const yawOffset = yaw * 11;
+      const pitchOffset = pitch * 6;
+      for (let i = 0; i < SARA_MESH.verts.length; i++) {
+        projectVert(
+          SARA_MESH.verts[i],
+          floatY,
+          breath,
+          headTiltRad,
+          yawOffset,
+          pitchOffset,
+          glitchOffsetX,
+          proj[i]
+        );
+      }
+
+      // 6. Corpo semitransparente (faceta triangular holográfica suave)
+      const bodyAlphaPulse = 0.9 + 0.1 * Math.sin(simTime * 2.0) + glowBoost * 0.16;
+      ctx.save();
+      for (let i = 0; i < SARA_MESH.tris.length; i++) {
+        const tri = SARA_MESH.tris[i];
+        const pa = proj[tri.a];
+        const pb = proj[tri.b];
+        const pc = proj[tri.c];
+        const fillAlpha = (tri.accent === 2 ? 0.135 : 0.072) * bodyAlphaPulse;
+        ctx.fillStyle = rgbStr(wireR, wireG, wireB, fillAlpha);
+        ctx.beginPath();
+        ctx.moveTo(pa.x, pa.y);
+        ctx.lineTo(pb.x, pb.y);
+        ctx.lineTo(pc.x, pc.y);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // Brilho suave de aura central ao redor do tronco e cabeça
+      const auraGrad = ctx.createRadialGradient(glitchOffsetX, 240 + floatY, 12, glitchOffsetX, 240 + floatY, 148);
+      auraGrad.addColorStop(0, rgbStr(wireR, wireG, wireB, 0.16 + glowBoost * 0.08));
+      auraGrad.addColorStop(0.55, rgbStr(wireR, wireG, wireB, 0.055));
+      auraGrad.addColorStop(1, rgbStr(wireR, wireG, wireB, 0));
+      ctx.fillStyle = auraGrad;
+      ctx.beginPath();
+      ctx.arc(glitchOffsetX, 240 + floatY, 148, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 7. Arestas wireframe nítidas (brilho em camada + traço fino sem shadowBlur!)
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let i = 0; i < SARA_MESH.edges.length; i++) {
+        const [a, b] = SARA_MESH.edges[i];
+        ctx.moveTo(proj[a].x, proj[a].y);
+        ctx.lineTo(proj[b].x, proj[b].y);
+      }
+      ctx.strokeStyle = rgbStr(wireR, wireG, wireB, 0.16 * bodyAlphaPulse);
+      ctx.lineWidth = isCorner ? 2.4 : 2.1;
+      ctx.stroke();
+
+      ctx.strokeStyle = rgbStr(
+        lerp(wireR, 210, 0.25),
+        lerp(wireG, 248, 0.35),
+        lerp(wireB, 255, 0.4),
+        0.58 * bodyAlphaPulse
+      );
+      ctx.lineWidth = isCorner ? 0.95 : 0.78;
+      ctx.stroke();
+
+      // 8. Arcos vermelhos/rosa nos ombros
+      drawShoulderAccentArcs(floatY, breath, glitchOffsetX, blendError, blendPause);
+
+      // 9. Pontos de luz nas articulações
+      for (const j of SARA_JOINTS) {
+        const jp = { x: 0, y: 0 };
+        projectVert(
+          { x: j.x, y: j.y, z: j.z, part: j.part },
+          floatY,
+          breath,
+          headTiltRad,
+          yawOffset,
+          pitchOffset,
+          glitchOffsetX,
+          jp
+        );
+        const jr = j.r * (1 + 0.16 * Math.sin(simTime * 2.8 + j.y * 0.04) + glowBoost * 0.2);
+        const g = ctx.createRadialGradient(jp.x, jp.y, 0, jp.x, jp.y, jr * 3.8);
+        g.addColorStop(0, rgbStr(240, 253, 255, 0.95));
+        g.addColorStop(0.32, rgbStr(wireR, wireG, wireB, 0.62));
+        g.addColorStop(1, rgbStr(wireR, wireG, wireB, 0));
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(jp.x, jp.y, jr * 3.8, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = rgbStr(240, 253, 255, 0.96);
+        ctx.beginPath();
+        ctx.arc(jp.x, jp.y, Math.max(0.9, jr * 0.52), 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 10. Pulsos de energia a percorrer o corpo ao pensar
+      drawThinkingPulses(floatY, simTime, blendThinking, blendError);
+
+      // 11. Núcleo circular do peito com triângulo + ondas ao falar
+      drawChestCoreAndWaves(
+        floatY,
+        breath,
+        yawOffset,
+        pitchOffset,
+        glitchOffsetX,
+        simTime,
+        blendError,
+        blendPause,
+        blendListening,
+        blendThinking,
+        blendSpeaking,
+        voiceAmp
+      );
+
+      // 12. Cabeça: brilho lateral vermelho/rosa, olhos brancos, losango na testa e boca
+      drawHeadFeatures(
+        floatY,
+        headTiltRad,
+        yawOffset,
+        pitchOffset,
+        glitchOffsetX,
+        blinkScale,
+        simTime,
+        blendError,
+        blendPause,
+        blendListening,
+        blendThinking,
+        blendSpeaking,
+        voiceAmp
+      );
+
+      // 13. Metade DIANTEIRA dos anéis orbitais (passa à frente do corpo!)
+      for (const ring of SARA_ORBITALS) {
+        drawOrbitalHalf(
+          ctx,
+          ring,
+          orbitClock * ring.speed,
+          'front',
+          floatY,
+          blendError,
+          blendPause,
+          glowBoost,
+          glitchOffsetX,
+          perf.isLowEnd || isCorner
+        );
+      }
+
+      ctx.restore();
+
+      // 14. Interferência horizontal sutil no estado de erro/sem rede
+      drawGlitchOverlay(blendError);
+
+      ctx.restore();
+
+      rafId = window.requestAnimationFrame(render);
     };
 
     const startLoop = () => {
-      if (isDisposed || raf || isHiddenNow()) return;
-      lastMs = performance.now();
-      raf = requestAnimationFrame(draw);
+      if (disposed || rafId || document.hidden || stateRef.current.isSuspended) return;
+      lastTime = performance.now();
+      rafId = window.requestAnimationFrame(render);
     };
-    resumeCanvasLoopRef.current = startLoop;
+    resumeLoopRef.current = startLoop;
 
     const handleVisibility = () => {
-      if (isHiddenNow()) {
-        stopLoop();
+      if (document.hidden) {
+        if (rafId) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
       } else {
         startLoop();
       }
     };
+
     document.addEventListener('visibilitychange', handleVisibility);
     startLoop();
 
     return () => {
-      isDisposed = true;
-      resumeCanvasLoopRef.current = null;
-      stopLoop();
+      disposed = true;
+      resumeLoopRef.current = null;
       document.removeEventListener('visibilitychange', handleVisibility);
+      ro?.disconnect();
+      if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [useCanvasFallback]);
+  }, [size]);
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!containerRef.current || size === 'corner') return;
     const rect = containerRef.current.getBoundingClientRect();
     const nx = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
     const ny = ((e.clientY - rect.top) / rect.height - 0.5) * 2;
-    stateRef.current.targetYaw = nx * 0.32;
-    stateRef.current.targetPitch = ny * 0.16;
-    _vTmp.set(nx, ny, 0);
+    stateRef.current.targetYaw = nx * 0.45;
+    stateRef.current.targetPitch = ny * 0.25;
   };
 
   const handlePointerLeave = () => {
@@ -993,14 +1286,17 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
     stateRef.current.targetPitch = 0;
   };
 
+  // Mantém corpo inteiro sempre visível da cabeça aos pés sem cortar nem deformar
   const dimClass =
     size === 'corner'
-      ? 'w-[122px] h-[132px]'
+      ? 'w-[100px] h-[148px]'
       : size === 'split'
-      ? 'w-[240px] h-[270px] sm:w-[270px] sm:h-[305px]'
-      : 'w-[300px] h-[320px] sm:w-[400px] sm:h-[410px] xl:w-[440px] xl:h-[440px]';
+      ? 'w-[220px] h-[290px] sm:w-[240px] sm:h-[325px]'
+      : 'w-full max-w-[300px] sm:max-w-[360px] xl:max-w-[400px] h-[min(50vh,370px)] sm:h-[min(56vh,430px)] xl:h-[min(58vh,470px)]';
 
-  const statusText = isPaused
+  const statusText = hasError
+    ? 'SEM REDE / ERRO'
+    : isPaused
     ? '⏸️ PAUSADO - À ESPERA'
     : conversationPhase === 'transcribing' || conversationPhase === 'thinking' || isThinking
     ? 'A PENSAR'
@@ -1019,42 +1315,28 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
       onPointerLeave={handlePointerLeave}
       onClick={onClickHead}
       className={`relative flex flex-col items-center justify-center select-none ${
-        onClickHead ? 'cursor-pointer' : ''
-      }`}
+        size === 'full' ? 'w-full' : ''
+      } ${onClickHead ? 'cursor-pointer' : ''}`}
     >
       <div className={`relative ${dimClass} flex items-center justify-center`}>
-        {/* Halo radial sutil atrás da projeção WebGL (sem backdrop-filter) */}
-        <div
-          className="pointer-events-none absolute inset-4 rounded-full opacity-75"
-          style={{
-            background: isPaused
-              ? 'radial-gradient(circle, rgba(245,158,11,0.18) 0%, rgba(0,229,255,0.08) 50%, rgba(0,0,0,0) 74%)'
-              : isThinking
-              ? 'radial-gradient(circle, rgba(255,42,75,0.18) 0%, rgba(0,229,255,0.12) 48%, rgba(0,0,0,0) 74%)'
-              : 'radial-gradient(circle, rgba(0,229,255,0.22) 0%, rgba(255,42,75,0.08) 52%, rgba(0,0,0,0) 75%)',
-          }}
+        <canvas
+          ref={canvasRef}
+          className="relative z-10 w-full h-full block"
+          aria-label="SARA Holograma Corpo Inteiro"
         />
-
-        {useCanvasFallback ? (
-          <canvas
-            ref={fallbackCanvasRef}
-            className="relative z-10 w-full h-full block"
-            aria-label="SARA JARVIS Holograma 3D Fallback"
-          />
-        ) : (
-          <div
-            ref={mountRef}
-            className="relative z-10 w-full h-full"
-            aria-label="SARA JARVIS Holograma 3D WebGL"
-          />
-        )}
       </div>
 
       {size !== 'corner' && (
-        <div className="mt-1 px-3 py-1 rounded-full bg-[#040B1A] border border-cyan-500/35 flex items-center gap-2 text-[10px] font-mono tracking-[0.2em] uppercase">
+        <div
+          className={`mt-1 px-3 py-1 rounded-full bg-[#040B1A] border flex items-center gap-2 text-[10px] font-mono tracking-[0.2em] uppercase ${
+            hasError ? 'border-rose-500/60' : 'border-cyan-500/35'
+          }`}
+        >
           <span
             className={`w-2 h-2 rounded-full ${
-              isPaused
+              hasError
+                ? 'bg-[#FF2A4B] animate-pulse'
+                : isPaused
                 ? 'bg-amber-400'
                 : isThinking || conversationPhase === 'transcribing' || conversationPhase === 'thinking'
                 ? 'bg-[#FF2A4B] animate-pulse'
@@ -1067,7 +1349,9 @@ export const SaraJarvisHead: React.FC<SaraJarvisHeadProps> = ({
           />
           <span
             className={
-              isPaused
+              hasError
+                ? 'text-rose-300'
+                : isPaused
                 ? 'text-amber-300'
                 : isThinking || conversationPhase === 'transcribing' || conversationPhase === 'thinking'
                 ? 'text-rose-300'
