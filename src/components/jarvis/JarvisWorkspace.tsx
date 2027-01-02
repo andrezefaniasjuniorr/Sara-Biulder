@@ -157,10 +157,12 @@ import {
   reconstructDistortedVoiceInput,
   resumePausedSaraSpeech,
   resumeVoiceReading,
+  refreshDetectedSpeechVoices,
   setEdgeTtsVoicePreference,
   setLastUserQueryForSpeech,
   setRealAudioStartListener,
   setTtsProviderPreference,
+  setVoiceEngineMode,
   speakAsSara,
   startVoiceReading,
   stopVoiceReading,
@@ -172,14 +174,17 @@ import {
   unlockMobileAudio,
   getVoiceTuningSettings,
   listDetectedPortugueseVoices,
+  listDetectedSpeechVoices,
   resetVoiceTuningSettings,
   SARA_TEST_VOICE_PHRASE,
   saveVoiceTuningSettings,
+  type DetectedSpeechVoiceInfo,
   type EdgeTtsVoice,
   type TtsDiagnosticEntry,
   type TtsProvider,
   type TtsStatusSnapshot,
   type VoiceCommandAction,
+  type VoiceEngineMode,
   type VoiceReadingStatus,
   type VoiceTuningSettings,
 } from '../../utils/voiceService';
@@ -1019,6 +1024,10 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   const [voiceTuning, setVoiceTuning] = useState<VoiceTuningSettings>(() =>
     getVoiceTuningSettings()
   );
+  const [detectedVoicesList, setDetectedVoicesList] = useState<DetectedSpeechVoiceInfo[]>(() =>
+    listDetectedSpeechVoices()
+  );
+  const [refreshingVoices, setRefreshingVoices] = useState(false);
   const [imageDiagLogs, setImageDiagLogs] = useState<ImageDiagnosticLogEntry[]>(() =>
     getImageDiagnosticLogs()
   );
@@ -6163,32 +6172,38 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     <div className="pt-2 border-t border-cyan-500/20 space-y-2">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[11px] font-semibold text-cyan-200">
-                          Motor de Voz
+                          Motor de Voz (exclusivo, sem mistura)
                         </span>
-                        <span className="text-[9px] font-mono px-1.5 py-0.5 rounded border bg-emerald-500/15 border-emerald-400/40 text-emerald-300">
-                          {ttsStatus.provider === 'gemini' ? 'GEMINI TTS' : 'EDGE TTS'}
+                        <span
+                          className={`text-[9px] font-mono px-1.5 py-0.5 rounded border ${
+                            ttsStatus.engineMismatchWarning
+                              ? 'bg-amber-500/15 border-amber-400/40 text-amber-300'
+                              : 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                          }`}
+                        >
+                          {ttsStatus.engineModeLabel.toUpperCase()}
                         </span>
                       </div>
-                      <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                      <div className="grid grid-cols-3 gap-1.5 text-[10px]">
                         {(
                           [
-                            { id: 'pt-BR-FranciscaNeural', label: 'Francisca (Rápida)' },
-                            { id: 'pt-PT-RaquelNeural', label: 'Raquel (PT-PT)' },
-                          ] as Array<{ id: EdgeTtsVoice; label: string }>
+                            { id: 'edge_raquel', label: 'Edge Raquel' },
+                            { id: 'rhvoice', label: 'RHVoice' },
+                            { id: 'sherpa', label: 'SherpaTTS' },
+                          ] as Array<{ id: VoiceEngineMode; label: string }>
                         ).map((opt) => {
-                          const active =
-                            ttsStatus.provider === 'edge' && ttsStatus.edgeVoice === opt.id;
+                          const active = ttsStatus.engineMode === opt.id;
                           return (
                             <button
                               key={opt.id}
                               type="button"
                               onClick={() => {
-                                setTtsProviderPreference('edge');
-                                setEdgeTtsVoicePreference(opt.id);
+                                setVoiceEngineMode(opt.id);
+                                setDetectedVoicesList(listDetectedSpeechVoices());
                                 setTtsStatus(getTtsStatusSnapshot());
-                                onNotify(`Voz ativa: ${opt.label}`);
+                                onNotify(`Motor ativo: ${opt.label} (sem fallback)`);
                               }}
-                              className={`px-2 py-1.5 rounded-lg border font-semibold transition cursor-pointer ${
+                              className={`px-1.5 py-1.5 rounded-lg border font-semibold transition cursor-pointer truncate ${
                                 active
                                   ? 'bg-cyan-500/25 border-cyan-300 text-cyan-100'
                                   : 'bg-[#040916] border-cyan-500/20 text-slate-300 hover:border-cyan-400/50'
@@ -6199,27 +6214,86 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                           );
                         })}
                       </div>
-                      <label className="flex items-center gap-2 text-[10px] text-slate-300 cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          checked={ttsStatus.provider === 'gemini'}
-                          onChange={(e) => {
-                            const next: TtsProvider = e.target.checked ? 'gemini' : 'edge';
-                            setTtsProviderPreference(next);
-                            setTtsStatus(getTtsStatusSnapshot());
-                            onNotify(
-                              next === 'gemini'
-                                ? 'Motor alterado para Gemini TTS (opcional)'
-                                : 'Motor alterado para Edge TTS (padrão rápido)'
-                            );
-                          }}
-                          className="accent-cyan-400 cursor-pointer"
-                        />
-                        <span>Usar Gemini TTS (opcional — consome quota Gemini)</span>
-                      </label>
-                      {ttsStatus.remoteWarning && (
+
+                      <div className="p-2 rounded-lg bg-[#040916] border border-cyan-500/20 space-y-1 text-[10px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-300 truncate">
+                            Voz ativa:{' '}
+                            <span className="text-cyan-200 font-semibold">
+                              {ttsStatus.selectedVoice}
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            disabled={refreshingVoices}
+                            onClick={() => {
+                              setRefreshingVoices(true);
+                              void refreshDetectedSpeechVoices()
+                                .then((list) => {
+                                  setDetectedVoicesList(list);
+                                  setTtsStatus(getTtsStatusSnapshot());
+                                  onNotify(`${list.length} voz(es) detetada(s) no Android.`);
+                                })
+                                .finally(() => setRefreshingVoices(false));
+                            }}
+                            className="shrink-0 px-2 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/40 text-cyan-100 font-semibold cursor-pointer disabled:opacity-50"
+                          >
+                            {refreshingVoices ? 'A ler...' : 'Atualizar vozes'}
+                          </button>
+                        </div>
+                        <div className="text-[9.5px] font-mono text-slate-400">
+                          Motor Android detetado:{' '}
+                          <span className="text-cyan-200 font-bold">
+                            {ttsStatus.detectedAndroidEngine === 'rhvoice'
+                              ? 'RHVoice'
+                              : ttsStatus.detectedAndroidEngine === 'sherpa'
+                              ? 'SherpaTTS'
+                              : ttsStatus.detectedAndroidEngine === 'system'
+                              ? 'Sistema/Outro'
+                              : 'nenhuma voz ainda'}
+                          </span>{' '}
+                          • {ttsStatus.voiceOriginLabel}
+                        </div>
+                      </div>
+
+                      {ttsStatus.engineMismatchWarning && (
+                        <div className="px-2 py-1.5 rounded-lg bg-amber-500/15 border border-amber-400/50 text-[10px] text-amber-100 font-semibold leading-snug">
+                          {ttsStatus.engineMismatchWarning}
+                        </div>
+                      )}
+
+                      {ttsStatus.remoteWarning && !ttsStatus.engineMismatchWarning && (
                         <div className="px-2 py-1 rounded-lg bg-amber-500/10 border border-amber-400/40 text-[9.5px] text-amber-200 leading-snug">
                           {ttsStatus.remoteWarning}
+                        </div>
+                      )}
+
+                      {detectedVoicesList.length > 0 && (
+                        <div className="p-1.5 rounded-lg bg-[#040916] border border-cyan-500/15 space-y-1 max-h-24 overflow-y-auto sara-scroll">
+                          <div className="text-[9px] font-mono text-slate-400 uppercase tracking-wider">
+                            Vozes detetadas ({detectedVoicesList.length})
+                          </div>
+                          {detectedVoicesList.slice(0, 12).map((v, idx) => (
+                            <div
+                              key={`${v.name}-${v.lang}-${idx}`}
+                              className="flex items-center justify-between gap-2 text-[9.5px] font-mono text-slate-300"
+                            >
+                              <span className="truncate">
+                                {v.name} <span className="text-slate-500">({v.lang})</span>
+                              </span>
+                              <span
+                                className={`shrink-0 px-1 rounded text-[8.5px] ${
+                                  v.engine === 'rhvoice'
+                                    ? 'bg-violet-500/20 text-violet-200'
+                                    : v.engine === 'sherpa'
+                                    ? 'bg-emerald-500/20 text-emerald-200'
+                                    : 'bg-slate-700/50 text-slate-300'
+                                }`}
+                              >
+                                {v.tag}•{v.localService ? 'LOCAL' : 'REM'}
+                              </span>
+                            </div>
+                          ))}
                         </div>
                       )}
 
@@ -6372,12 +6446,10 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                         </div>
                         <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
                           <span className="truncate">
-                            PT sistema: {listDetectedPortugueseVoices().length > 0
-                              ? listDetectedPortugueseVoices()
-                                  .map((v) => `${v.name} [${v.localService ? 'LOCAL' : 'REMOTO'}]`)
-                                  .slice(0, 2)
-                                  .join(', ')
-                              : 'nenhuma detetada'}
+                            Motor ativo:{' '}
+                            <span className="text-cyan-200 font-semibold">
+                              {ttsStatus.engineModeLabel}
+                            </span>
                           </span>
                           <button
                             type="button"
@@ -8784,9 +8856,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                   </div>
                   <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-300 tabular-nums flex items-center justify-between gap-2">
                     <span>
-                      Blocos:{' '}
+                      Frases:{' '}
                       <span className="text-cyan-200 font-bold">
-                        {ttsStatus.callsLastTurn}/{ttsStatus.maxCallsPerTurn}
+                        {ttsStatus.blocksTotal > 0
+                          ? `${ttsStatus.callsLastTurn}/${ttsStatus.blocksTotal}`
+                          : '0/0'}
                       </span>{' '}
                       • Cache:{' '}
                       <span className="text-emerald-300 font-bold">{ttsStatus.cacheHits}</span>
@@ -8800,9 +8874,11 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     play():{' '}
                     <span
                       className={
-                        ttsStatus.lastPlayStatus === 'aceite'
+                        ttsStatus.lastPlayStatus.startsWith('aceite')
                           ? 'text-emerald-300 font-bold'
-                          : ttsStatus.lastPlayStatus.startsWith('rejeitado')
+                          : ttsStatus.lastPlayStatus.startsWith('erro') ||
+                            ttsStatus.lastPlayStatus.startsWith('rejeitado') ||
+                            ttsStatus.lastPlayStatus.startsWith('bloqueado')
                           ? 'text-rose-300 font-bold'
                           : 'text-slate-200'
                       }
@@ -8811,22 +8887,18 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     </span>{' '}
                     • Motor:{' '}
                     <span className="text-cyan-200 font-bold">
-                      {ttsStatus.engine === 'edge'
-                        ? 'Edge TTS'
-                        : ttsStatus.engine === 'gemini'
-                        ? 'Gemini TTS'
-                        : ttsStatus.engine === 'cache'
-                        ? 'Cache'
-                        : 'Nativo PT'}
+                      {ttsStatus.engineModeLabel}
                     </span>
                   </div>
                   <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-300 break-words">
                     Voz:{' '}
                     <span className="text-cyan-200 font-bold">{ttsStatus.lastVoiceUsed}</span>{' '}
-                    • Origem:{' '}
+                    • Idioma:{' '}
+                    <span className="text-cyan-100 font-bold">{ttsStatus.lastVoiceLang}</span> •{' '}
                     <span
                       className={
-                        ttsStatus.voiceOriginLabel.includes('REMOTO')
+                        ttsStatus.voiceOriginLabel.includes('REMOTO') ||
+                        ttsStatus.voiceOriginLabel.includes('DIFERENTE')
                           ? 'text-amber-300 font-bold'
                           : 'text-emerald-300 font-bold'
                       }
@@ -8835,7 +8907,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     </span>
                   </div>
                   <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-400 tabular-nums">
-                    Reserva: {listDetectedPortugueseVoices().length} voz(es) pt • v={ttsStatus.voicesCount} • s={String(ttsStatus.speaking)}
+                    PT detetadas: {listDetectedPortugueseVoices().length} • Android: {ttsStatus.detectedAndroidEngine} • s={String(ttsStatus.speaking)}
                   </div>
                 </div>
                 {ttsLogs.length > 0 && (
@@ -8843,7 +8915,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     {ttsLogs.map((l) => {
                       const isBlocked =
                         l.message.includes('[VOZ BLOQUEADO') ||
-                        l.message.includes('[AVISO ORIGEM]');
+                        l.message.includes('[AVISO ORIGEM]') ||
+                        l.message.includes('[AVISO MOTOR]');
                       const isSpoken =
                         l.message.includes('[VOZ FALADA]') ||
                         l.message.includes('[VOZ EXATA]');

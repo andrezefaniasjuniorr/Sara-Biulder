@@ -2694,23 +2694,40 @@ export async function synthesizeEdgeTtsNode(body) {
   const requestedVoiceRaw = String(body?.voice || '').trim();
   const preferredVoice = ALLOWED_EDGE_VOICES.has(requestedVoiceRaw)
     ? requestedVoiceRaw
-    : DEFAULT_EDGE_VOICE;
+    : 'pt-PT-RaquelNeural';
+  const strictVoice = body?.strictVoice !== false;
 
-  // Ordem rápida e fiável: voz preferida -> voz feminina portuguesa alternativa
-  const voiceChain = [preferredVoice];
-  const altVoice =
-    preferredVoice === 'pt-PT-RaquelNeural' ? 'pt-BR-FranciscaNeural' : 'pt-PT-RaquelNeural';
-  voiceChain.push(altVoice);
+  // Sem fallback escondido quando strictVoice está ativo: tenta até 3x na voz exata escolhida
+  const retryTimeouts = strictVoice ? [9000, 11000, 13000] : [6500, 9000];
+  const voicePlan = strictVoice
+    ? retryTimeouts.map((timeoutMs) => ({ voice: preferredVoice, timeoutMs }))
+    : [
+        { voice: preferredVoice, timeoutMs: 6500 },
+        {
+          voice:
+            preferredVoice === 'pt-PT-RaquelNeural'
+              ? 'pt-BR-FranciscaNeural'
+              : 'pt-PT-RaquelNeural',
+          timeoutMs: 9000,
+        },
+      ];
 
   const attempts = [];
   let lastError = null;
-  for (let i = 0; i < voiceChain.length; i++) {
-    const v = voiceChain[i];
-    // Primeiro timeout curto em pt-PT-RaquelNeural para cair rápido em pt-BR-FranciscaNeural se oscilar
-    const timeoutMs = v === 'pt-PT-RaquelNeural' && i === 0 ? 4500 : 8000;
+  for (let i = 0; i < voicePlan.length; i++) {
+    const { voice: v, timeoutMs } = voicePlan[i];
+    if (i > 0) {
+      await new Promise((r) => setTimeout(r, 320 * i));
+    }
     try {
       const res = await synthesizeWithSingleEdgeVoice(text, v, timeoutMs);
-      attempts.push({ model: res.model, ok: true, sizeKb: res.sizeKb, elapsedMs: res.elapsedMs });
+      attempts.push({
+        model: res.model,
+        attempt: i + 1,
+        ok: true,
+        sizeKb: res.sizeKb,
+        elapsedMs: res.elapsedMs,
+      });
       return {
         ok: true,
         provider: 'edge',
@@ -2719,14 +2736,16 @@ export async function synthesizeEdgeTtsNode(body) {
         sizeKb: res.sizeKb,
         model: res.model,
         voice: res.voice,
+        strictVoice,
+        attempt: i + 1,
         elapsedMs: res.elapsedMs,
         attempts,
       };
     } catch (err) {
       const msg = String(err?.message || err || 'Erro Edge TTS');
       lastError = msg;
-      attempts.push({ model: `edge-tts:${v}`, ok: false, error: msg });
-      console.warn(`[/api/jarvis edge-tts] Falha em ${v}: ${msg}`);
+      attempts.push({ model: `edge-tts:${v}`, attempt: i + 1, ok: false, error: msg });
+      console.warn(`[/api/jarvis edge-tts] Tentativa ${i + 1}/${voicePlan.length} falhou em ${v}: ${msg}`);
     }
   }
 
@@ -2734,7 +2753,7 @@ export async function synthesizeEdgeTtsNode(body) {
   finalErr.status = 502;
   finalErr.rawApiError = finalErr.message;
   finalErr.modelTried = `edge-tts:${preferredVoice}`;
-  finalErr.diagnostics = { modelTried: finalErr.modelTried, attempts };
+  finalErr.diagnostics = { modelTried: finalErr.modelTried, strictVoice, attempts };
   throw finalErr;
 }
 

@@ -85,23 +85,30 @@ export const SaraAuditPanel: React.FC<SaraAuditPanelProps> = ({
           : 'Microfone indisponível neste navegador ou sem permissão HTTPS.',
     });
 
-    // 3. Voz (Edge TTS restaurado + reserva gratuita local PT)
+    // 3. Voz (Seletor exclusivo: Edge Raquel | RHVoice | SherpaTTS)
     const tts = getTtsStatusSnapshot();
     const tuning = getVoiceTuningSettings();
     const ptVoices = listDetectedPortugueseVoices();
     const localPtVoices = ptVoices.filter((v) => v.localService);
-    const hasSpecial = ptVoices.some((v) => /dii|sherpa|let[ií]cia|rhvoice/i.test(v.name));
     items.push({
       id: 'voice',
-      label: 'Voz (Edge TTS + reserva local PT)',
-      status: tts.remoteWarning ? 'warn' : online || ptVoices.length > 0 ? 'pass' : 'fail',
-      detail: `Motor=${tts.engine} | Voz=${tts.lastVoiceUsed} | Origem=${tts.voiceOriginLabel} | HTML=${
+      label: `Voz (${tts.engineModeLabel} — exclusivo, sem fallback)`,
+      status: tts.engineMismatchWarning
+        ? 'warn'
+        : tts.engineMode === 'edge_raquel'
+        ? online
+          ? 'pass'
+          : 'fail'
+        : ptVoices.length > 0
+        ? 'pass'
+        : 'warn',
+      detail: `Motor=${tts.engineModeLabel} | Android=${tts.detectedAndroidEngine} | Voz=${
+        tts.selectedVoice
+      } | Idioma=${tts.lastVoiceLang} | Origem=${tts.voiceOriginLabel} | HTML=${
         tts.unlocked ? 'Pronto' : 'Pendente'
-      } | Vozes pt=${ptVoices.length} (${localPtVoices.length} local)${
-        hasSpecial ? ' [Dii/Letícia detetada]' : ''
-      } | 1.º som=${lastTtsFirstMs !== null ? `${lastTtsFirstMs}ms` : '—'}${
-        tts.remoteWarning ? ` | AVISO: ${tts.remoteWarning}` : ''
-      }`,
+      } | Vozes pt=${ptVoices.length} (${localPtVoices.length} local) | 1.º som=${
+        lastTtsFirstMs !== null ? `${lastTtsFirstMs}ms` : '—'
+      }${tts.engineMismatchWarning ? ` | AVISO: ${tts.engineMismatchWarning}` : ''}`,
     });
 
     // 4. Sliders & Voz Longo/Curto
