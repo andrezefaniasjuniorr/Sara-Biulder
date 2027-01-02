@@ -1352,6 +1352,27 @@ async function startServer() {
     });
   });
 
+  // Ficheiros locais do motor Sherpa-ONNX offline (WASM + modelo pt_PT-dii-high.onnx)
+  // Servidos diretamente com MIME exato e sem cair no fallback SPA index.html.
+  const sherpaPublicDir = path.resolve(__dirname, 'public/sherpa-tts');
+  app.use(
+    '/sherpa-tts',
+    express.static(sherpaPublicDir, {
+      fallthrough: false,
+      maxAge: '30d',
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('.wasm')) {
+          res.setHeader('Content-Type', 'application/wasm');
+        } else if (filePath.endsWith('.onnx')) {
+          res.setHeader('Content-Type', 'application/octet-stream');
+        } else if (filePath.endsWith('.js')) {
+          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        }
+        res.setHeader('Cache-Control', 'public, max-age=2592000, immutable');
+      },
+    })
+  );
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },

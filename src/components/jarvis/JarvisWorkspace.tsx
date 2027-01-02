@@ -155,17 +155,15 @@ import {
   pauseSaraSpeech,
   pauseVoiceReading,
   reconstructDistortedVoiceInput,
-  getEdgeTtsVoicePreference,
-  getTtsProviderPreference,
   resumePausedSaraSpeech,
   resumeVoiceReading,
-  setEdgeTtsVoicePreference,
+  prewarmSherpaLocalInBackground,
   setLastUserQueryForSpeech,
   setRealAudioStartListener,
-  setTtsProviderPreference,
   speakAsSara,
   startVoiceReading,
   stopVoiceReading,
+  subscribeSherpaLocalStatus,
   subscribeTtsDiagnostics,
   subscribeVoiceReadingStatus,
   testSaraVoice,
@@ -177,9 +175,7 @@ import {
   resetVoiceTuningSettings,
   SARA_TEST_VOICE_PHRASE,
   saveVoiceTuningSettings,
-  type EdgeTtsVoice,
   type TtsDiagnosticEntry,
-  type TtsProvider,
   type TtsStatusSnapshot,
   type VoiceCommandAction,
   type VoiceReadingStatus,
@@ -998,6 +994,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
     };
     refreshTts();
     const unsubTts = subscribeTtsDiagnostics(refreshTts);
+    const unsubSherpaLocal = subscribeSherpaLocalStatus(refreshTts);
+    prewarmSherpaLocalInBackground();
     const unsubLatency = subscribeTurnLatencyLogs(setLatencyLogs);
     setRealAudioStartListener((atPerfMs) => {
       const ref = activeLatencyTimingRef.current;
@@ -1014,6 +1012,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
     warmupJarvisConnection(true);
     return () => {
       unsubTts();
+      unsubSherpaLocal();
       unsubLatency();
       setRealAudioStartListener(null);
     };
@@ -6164,66 +6163,68 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     </div>
                     <div className="pt-2 border-t border-cyan-500/20 space-y-2">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-semibold text-cyan-200">Motor de Voz</span>
-                        <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/40 text-emerald-300">
-                          {ttsStatus.provider === 'edge' ? 'Sem Quota 429' : 'Gemini Opcional'}
+                        <span className="text-[11px] font-semibold text-cyan-200">
+                          Motor de Voz (Exclusivo Local/Offline)
+                        </span>
+                        <span
+                          className={`text-[9px] font-mono px-1.5 py-0.5 rounded border ${
+                            ttsStatus.localState === 'ready'
+                              ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                              : ttsStatus.localState === 'error'
+                              ? 'bg-rose-500/15 border-rose-400/40 text-rose-300'
+                              : 'bg-amber-500/15 border-amber-400/40 text-amber-300'
+                          }`}
+                        >
+                          {ttsStatus.localState === 'ready'
+                            ? 'LOCAL/OFFLINE OK'
+                            : ttsStatus.localState === 'error'
+                            ? 'ERRO LOCAL'
+                            : ttsStatus.localState === 'loading'
+                            ? `${ttsStatus.localProgressPct}%`
+                            : 'LOCAL'}
                         </span>
                       </div>
-                      <div className="grid grid-cols-2 gap-1.5">
-                        {(
-                          [
-                            { id: 'pt-BR-FranciscaNeural', label: 'Francisca (Rápida)' },
-                            { id: 'pt-PT-RaquelNeural', label: 'Raquel (PT-PT)' },
-                          ] as Array<{ id: EdgeTtsVoice; label: string }>
-                        ).map((v) => (
-                          <button
-                            key={v.id}
-                            type="button"
-                            onClick={() => {
-                              setTtsProviderPreference('edge');
-                              setEdgeTtsVoicePreference(v.id);
-                              setTtsStatus(getTtsStatusSnapshot());
-                              onNotify(`Voz principal: ${v.label} (Edge TTS sem quota)`);
-                            }}
-                            className={`px-2 py-1.5 rounded-lg border text-[10px] font-semibold transition cursor-pointer ${
-                              ttsStatus.provider === 'edge' && ttsStatus.edgeVoice === v.id
-                                ? 'bg-emerald-500/20 border-emerald-400 text-emerald-100'
-                                : 'bg-[#040916] border-cyan-500/20 text-slate-300 hover:border-cyan-400/50'
-                            }`}
-                          >
-                            {v.label}
-                          </button>
-                        ))}
+                      <div className="p-2 rounded-lg bg-[#040916] border border-emerald-500/30 space-y-1 text-[10px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-200 font-semibold truncate">
+                            {ttsStatus.modelName}
+                          </span>
+                          <span className="text-emerald-300 font-mono shrink-0">
+                            {ttsStatus.isRemote ? 'REMOTO (BLOQ.)' : 'LOCAL • OFFLINE'}
+                          </span>
+                        </div>
+                        <div className="text-slate-400 leading-snug">
+                          {ttsStatus.localProgressLabel}
+                        </div>
+                        <div className="text-[9px] font-mono text-slate-500">
+                          Piper/VITS feminina • sem conta • sem assinatura • sem Google Play • modo avião
+                        </div>
+                        {ttsStatus.localState === 'loading' && (
+                          <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden mt-1">
+                            <div
+                              className="h-full bg-emerald-400 transition-all duration-200"
+                              style={{ width: `${Math.max(4, ttsStatus.localProgressPct)}%` }}
+                            />
+                          </div>
+                        )}
                       </div>
-                      <label className="flex items-center gap-2 text-[10px] text-slate-300 cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          checked={ttsStatus.provider === 'gemini'}
-                          onChange={(e) => {
-                            const next: TtsProvider = e.target.checked ? 'gemini' : 'edge';
-                            setTtsProviderPreference(next);
-                            setTtsStatus(getTtsStatusSnapshot());
-                            onNotify(
-                              next === 'gemini'
-                                ? 'Gemini TTS ativado manualmente (com reserva Edge TTS).'
-                                : 'Edge TTS reposto como motor principal (sem quota).'
-                            );
-                          }}
-                          className="accent-cyan-400 rounded"
-                        />
-                        <span>Usar Gemini TTS (opcional — consome quota)</span>
-                      </label>
 
-                      {/* Sliders suaves para voz humana (RHVoice Letícia / SherpaTTS Dii) */}
+                      {/* Sliders suaves para Sherpa local/offline */}
                       <div className="pt-2 border-t border-cyan-500/15 space-y-2">
                         <div className="flex items-center justify-between text-[10px]">
-                          <span className="font-semibold text-cyan-200">Ajustes de Voz (Nativa)</span>
+                          <span className="font-semibold text-cyan-200">
+                            Ajustes de Voz (Sherpa Local)
+                          </span>
                           <button
                             type="button"
                             onClick={() => {
                               const reset = resetVoiceTuningSettings();
                               setVoiceTuning(reset);
-                              onNotify(`Voz reposta: vel=${reset.rate}, tom=${reset.pitch}`);
+                              onNotify(
+                                `Voz reposta: vel=${reset.rate}, suav=${Math.round(
+                                  reset.smoothness * 100
+                                )}%, vol=${Math.round(reset.volume * 100)}%`
+                              );
                             }}
                             className="text-slate-400 hover:text-cyan-200 cursor-pointer"
                           >
@@ -8748,15 +8749,25 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     </span>
                   </div>
                   <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-300 break-words">
-                    Servidor TTS:{' '}
+                    Modelo Local:{' '}
+                    <span className="text-emerald-300 font-bold">{ttsStatus.modelName}</span>{' '}
+                    • Origem:{' '}
+                    <span className="text-emerald-300 font-bold">
+                      {ttsStatus.isRemote ? 'REMOTO BLOQUEADO' : 'LOCAL/OFFLINE'}
+                    </span>
+                  </div>
+                  <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-300 break-words">
+                    Estado:{' '}
                     <span
                       className={
+                        ttsStatus.localState === 'ready' ||
                         ttsStatus.lastServerStatus.startsWith('OK') ||
-                        ttsStatus.lastServerStatus.startsWith('CACHE HIT')
+                        ttsStatus.lastServerStatus.startsWith('LOCAL/OFFLINE OK')
                           ? 'text-emerald-300 font-bold'
-                          : ttsStatus.lastServerStatus.startsWith('ERRO')
+                          : ttsStatus.localState === 'error' ||
+                            ttsStatus.lastServerStatus.startsWith('ERRO')
                           ? 'text-rose-300 font-bold'
-                          : 'text-slate-200'
+                          : 'text-amber-300 font-bold'
                       }
                     >
                       {ttsStatus.lastServerStatus}
@@ -8769,8 +8780,10 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     <span>
                       Blocos:{' '}
                       <span className="text-cyan-200 font-bold">{ttsStatus.callsLastTurn}</span> •
-                      Cache:{' '}
-                      <span className="text-emerald-300 font-bold">{ttsStatus.cacheHits} hits</span>
+                      Offline:{' '}
+                      <span className={ttsStatus.localCacheReady ? 'text-emerald-300 font-bold' : 'text-amber-300 font-bold'}>
+                        {ttsStatus.localCacheReady ? 'Em cache' : `${ttsStatus.localProgressPct}%`}
+                      </span>
                     </span>
                     <span className="text-emerald-300 font-bold">
                       1.º som:{' '}
@@ -8783,7 +8796,8 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                       className={
                         ttsStatus.lastPlayStatus === 'aceite'
                           ? 'text-emerald-300 font-bold'
-                          : ttsStatus.lastPlayStatus.startsWith('rejeitado')
+                          : ttsStatus.lastPlayStatus.startsWith('rejeitado') ||
+                            ttsStatus.lastPlayStatus.startsWith('silêncio')
                           ? 'text-rose-300 font-bold'
                           : 'text-slate-200'
                       }
@@ -8791,25 +8805,23 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                       {ttsStatus.lastPlayStatus}
                     </span>{' '}
                     • Motor:{' '}
-                    <span className="text-cyan-200 font-bold">
-                      {ttsStatus.engine === 'cache'
-                        ? 'Cache'
-                        : ttsStatus.engine === 'edge'
-                        ? 'Edge TTS'
-                        : ttsStatus.engine === 'gemini'
-                        ? 'Gemini TTS'
-                        : 'Nativo'}
+                    <span className="text-emerald-300 font-bold">
+                      Sherpa Local WASM (sem remoto)
                     </span>
                   </div>
                   <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-400 tabular-nums">
-                    Voz: <span className="text-cyan-200">{ttsStatus.lastVoiceUsed}</span> • Reserva: {ttsStatus.voicesCount} vozes • s={String(ttsStatus.speaking)}
+                    Remoto/Android TTS: <span className="text-emerald-300 font-bold">Bloqueado</span> • s={String(ttsStatus.speaking)}
                   </div>
                 </div>
                 {ttsLogs.length > 0 && (
                   <div className="space-y-1 max-h-48 overflow-y-auto sara-scroll pr-0.5">
                     {ttsLogs.map((l) => {
-                      const isBlocked = l.message.includes('[VOZ BLOQUEADO');
-                      const isSpoken = l.message.includes('[VOZ FALADA]');
+                      const isBlocked =
+                        l.message.includes('[VOZ BLOQUEADO') ||
+                        l.message.includes('[BLOQUEADO REMOTO]');
+                      const isSpoken =
+                        l.message.includes('[VOZ FALADA]') ||
+                        l.message.includes('[SHERPA LOCAL');
                       return (
                         <div
                           key={l.id}

@@ -28,7 +28,9 @@ self.addEventListener('activate', (event) => {
       .keys()
       .then((keys) =>
         Promise.all(
-          keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
+          keys
+            .filter((key) => key !== CACHE_NAME && key !== 'sara-sherpa-offline-v1')
+            .map((key) => caches.delete(key))
         )
       )
       .then(() => self.clients.claim())
@@ -42,6 +44,24 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/')) return;
+
+  // Ficheiros locais do Sherpa-ONNX offline: Cache-First rigoroso para modo avião
+  if (url.pathname.startsWith('/sherpa-tts/')) {
+    event.respondWith(
+      caches.open('sara-sherpa-offline-v1').then((sherpaCache) =>
+        sherpaCache.match(request).then((cached) => {
+          if (cached) return cached;
+          return fetch(request).then((response) => {
+            if (response && response.status === 200) {
+              sherpaCache.put(request, response.clone()).catch(() => {});
+            }
+            return response;
+          });
+        })
+      )
+    );
+    return;
+  }
 
   if (request.mode === 'navigate') {
     event.respondWith(

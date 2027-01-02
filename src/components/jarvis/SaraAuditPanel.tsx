@@ -3,7 +3,6 @@ import { CheckCircle2, AlertTriangle, XCircle, ClipboardCheck, Loader2 } from 'l
 import {
   getTtsStatusSnapshot,
   getVoiceTuningSettings,
-  listDetectedPortugueseVoices,
 } from '../../utils/voiceService';
 import { getImageDiagnosticLogs } from '../../services/imageGenService';
 import { getWebActionLogs } from '../../utils/webActionIntent';
@@ -85,22 +84,25 @@ export const SaraAuditPanel: React.FC<SaraAuditPanelProps> = ({
           : 'Microfone indisponível neste navegador ou sem permissão HTTPS.',
     });
 
-    // 3. Voz Servidor & Nativa (SherpaTTS Dii / RHVoice Letícia)
+    // 3. Voz Sherpa LOCAL/OFFLINE (pt_PT-dii-high.onnx — zero remoto, zero Google Play)
     const tts = getTtsStatusSnapshot();
-    const ptVoices = listDetectedPortugueseVoices();
     const tuning = getVoiceTuningSettings();
-    const foundSpecial = ptVoices
-      .filter((v) => /dii|sherpa|let[ií]cia|rhvoice/i.test(v.name))
-      .map((v) => `${v.name} (${v.tag})`);
     items.push({
       id: 'voice',
-      label: 'Voz servidor + reserva pt (Dii/Letícia)',
-      status: online || ptVoices.length > 0 ? 'pass' : 'fail',
-      detail: `Motor=${tts.provider === 'edge' ? 'Edge TTS' : 'Gemini opcional'} | HTML=${
+      label: 'Voz Sherpa local/offline (sem remoto/Google Play)',
+      status:
+        tts.localState === 'ready'
+          ? 'pass'
+          : tts.localState === 'error'
+          ? 'fail'
+          : 'warn',
+      detail: `Modelo=${tts.modelName} | Origem=${
+        tts.isRemote ? 'REMOTO (BLOQUEADO!)' : 'LOCAL/OFFLINE'
+      } | Cache avião=${tts.localCacheReady ? 'Sim' : `${tts.localProgressPct}%`} | HTML=${
         tts.unlocked ? 'Pronto' : 'Pendente'
-      } | Vozes pt=${ptVoices.length}${
-        foundSpecial.length > 0 ? ` [${foundSpecial.join(', ')}]` : ''
-      } | 1.º som=${lastTtsFirstMs !== null ? `${lastTtsFirstMs}ms` : '—'}`,
+      } | Remoto/Android TTS=Bloqueado | 1.º som=${
+        lastTtsFirstMs !== null ? `${lastTtsFirstMs}ms` : '—'
+      }`,
     });
 
     // 4. Sliders & Voz Longo/Curto
