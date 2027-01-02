@@ -158,10 +158,8 @@ import {
   resumePausedSaraSpeech,
   resumeVoiceReading,
   refreshDetectedSpeechVoices,
-  setEdgeTtsVoicePreference,
   setLastUserQueryForSpeech,
   setRealAudioStartListener,
-  setTtsProviderPreference,
   setVoiceEngineMode,
   speakAsSara,
   startVoiceReading,
@@ -179,9 +177,7 @@ import {
   SARA_TEST_VOICE_PHRASE,
   saveVoiceTuningSettings,
   type DetectedSpeechVoiceInfo,
-  type EdgeTtsVoice,
   type TtsDiagnosticEntry,
-  type TtsProvider,
   type TtsStatusSnapshot,
   type VoiceCommandAction,
   type VoiceEngineMode,
@@ -1015,6 +1011,10 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       });
     });
     warmupJarvisConnection(true);
+    void refreshDetectedSpeechVoices().then((list) => {
+      setDetectedVoicesList(list);
+      setTtsStatus(getTtsStatusSnapshot());
+    });
     return () => {
       unsubTts();
       unsubLatency();
@@ -6184,10 +6184,9 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                           {ttsStatus.engineModeLabel.toUpperCase()}
                         </span>
                       </div>
-                      <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+                      <div className="grid grid-cols-2 gap-1.5 text-[10px]">
                         {(
                           [
-                            { id: 'edge_raquel', label: 'Edge Raquel' },
                             { id: 'rhvoice', label: 'RHVoice' },
                             { id: 'sherpa', label: 'SherpaTTS' },
                           ] as Array<{ id: VoiceEngineMode; label: string }>
@@ -6203,7 +6202,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                                 setTtsStatus(getTtsStatusSnapshot());
                                 onNotify(`Motor ativo: ${opt.label} (sem fallback)`);
                               }}
-                              className={`px-1.5 py-1.5 rounded-lg border font-semibold transition cursor-pointer truncate ${
+                              className={`px-2 py-1.5 rounded-lg border font-semibold transition cursor-pointer truncate ${
                                 active
                                   ? 'bg-cyan-500/25 border-cyan-300 text-cyan-100'
                                   : 'bg-[#040916] border-cyan-500/20 text-slate-300 hover:border-cyan-400/50'
@@ -6268,12 +6267,12 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                         </div>
                       )}
 
-                      {detectedVoicesList.length > 0 && (
+                      {detectedVoicesList.length > 0 ? (
                         <div className="p-1.5 rounded-lg bg-[#040916] border border-cyan-500/15 space-y-1 max-h-24 overflow-y-auto sara-scroll">
                           <div className="text-[9px] font-mono text-slate-400 uppercase tracking-wider">
                             Vozes detetadas ({detectedVoicesList.length})
                           </div>
-                          {detectedVoicesList.slice(0, 12).map((v, idx) => (
+                          {detectedVoicesList.map((v, idx) => (
                             <div
                               key={`${v.name}-${v.lang}-${idx}`}
                               className="flex items-center justify-between gap-2 text-[9.5px] font-mono text-slate-300"
@@ -6290,10 +6289,15 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                                     : 'bg-slate-700/50 text-slate-300'
                                 }`}
                               >
-                                {v.tag}•{v.localService ? 'LOCAL' : 'REM'}
+                                {v.tag}•{v.localService ? 'LOCAL' : 'REMOTO'}
                               </span>
                             </div>
                           ))}
+                        </div>
+                      ) : (
+                        <div className="px-2 py-1.5 rounded-lg bg-[#040916] border border-cyan-500/15 text-[9.5px] text-slate-400 leading-snug">
+                          0 vozes listadas pelo Android — a Sara fala direto pelo motor preferido. Toca em{' '}
+                          <span className="text-cyan-200 font-semibold">Atualizar vozes</span> para reler.
                         </div>
                       )}
 
@@ -8826,33 +8830,14 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                 </div>
                 <div className="grid grid-cols-2 gap-1 text-[10px] font-mono leading-tight">
                   <div className="px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-200">
-                    Áudio HTML:{' '}
-                    <span className={ttsStatus.unlocked ? 'text-emerald-300 font-bold' : 'text-amber-300 font-bold'}>
-                      {ttsStatus.unlocked ? 'Pronto' : ttsStatus.unlockState === 'attempting' ? 'A abrir' : 'Pendente'}
-                    </span>
-                  </div>
-                  <div className="px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-200">
                     Som SARA:{' '}
                     <span className={voiceEnabled && !ttsStatus.silenced && !ttsStatus.callMode ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
                       {!voiceEnabled ? 'Off' : ttsStatus.silenced ? 'Mutado' : ttsStatus.callMode ? 'Chamada' : 'On'}
                     </span>
                   </div>
-                  <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-300 break-words">
-                    Servidor TTS:{' '}
-                    <span
-                      className={
-                        ttsStatus.lastServerStatus.startsWith('OK')
-                          ? 'text-emerald-300 font-bold'
-                          : ttsStatus.lastServerStatus.startsWith('ERRO')
-                          ? 'text-rose-300 font-bold'
-                          : 'text-amber-300 font-bold'
-                      }
-                    >
-                      {ttsStatus.lastServerStatus}
-                    </span>
-                    {ttsStatus.lastServerSizeKb !== null && (
-                      <span className="text-cyan-200 tabular-nums"> • {ttsStatus.lastServerSizeKb} KB</span>
-                    )}
+                  <div className="px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-200 truncate">
+                    Motor:{' '}
+                    <span className="text-cyan-200 font-bold">{ttsStatus.engineModeLabel}</span>
                   </div>
                   <div className="col-span-2 px-1.5 py-1 rounded-lg bg-[#040916] border border-cyan-500/20 text-slate-300 tabular-nums flex items-center justify-between gap-2">
                     <span>
@@ -8861,9 +8846,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                         {ttsStatus.blocksTotal > 0
                           ? `${ttsStatus.callsLastTurn}/${ttsStatus.blocksTotal}`
                           : '0/0'}
-                      </span>{' '}
-                      • Cache:{' '}
-                      <span className="text-emerald-300 font-bold">{ttsStatus.cacheHits}</span>
+                      </span>
                     </span>
                     <span className="text-emerald-300 font-bold">
                       1.º som:{' '}

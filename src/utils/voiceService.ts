@@ -26,11 +26,6 @@ import {
   prepareSpeechTextNaturalPt,
   splitIntoShortNaturalPhrases,
 } from './speechTextNormalizerPt';
-import {
-  applyAudioSmoothingChain,
-  triggerShortFadeIn,
-  triggerShortFadeOut,
-} from './voiceAudioChain';
 export {
   createSpeechResponseId,
   ensureSafeSpokenError,
@@ -54,9 +49,11 @@ export const SHERPA_TTS_FIXED_PROFILE = {
   defaultVolume: 0.95,
 } as const;
 
-// Purga automática da cache antiga do Sherpa WASM caso exista no telemóvel
+// Purga automática de caches antigas no telemóvel
 if (typeof window !== 'undefined' && 'caches' in window) {
   window.caches.delete('sara-sherpa-offline-v1').catch(() => {});
+  window.caches.delete('sara-os-v3').catch(() => {});
+  window.caches.delete('sara-os-v2').catch(() => {});
 }
 
 export type VoiceLevel = 'short' | 'medium' | 'full';
@@ -2983,9 +2980,7 @@ export interface TtsDiagnosticEntry {
   paused: boolean;
 }
 
-export type TtsProvider = 'edge' | 'gemini';
-export type EdgeTtsVoice = 'pt-BR-FranciscaNeural' | 'pt-PT-RaquelNeural';
-export type VoiceEngineMode = 'edge_raquel' | 'rhvoice' | 'sherpa';
+export type VoiceEngineMode = 'rhvoice' | 'sherpa';
 export type DetectedVoiceEngine = 'rhvoice' | 'sherpa' | 'system';
 
 export interface DetectedSpeechVoiceInfo {
@@ -3005,22 +3000,16 @@ export interface TtsStatusSnapshot {
   engineModeLabel: string;
   detectedAndroidEngine: DetectedVoiceEngine | 'none';
   engineMismatchWarning: string | null;
-  provider: TtsProvider;
-  edgeVoice: EdgeTtsVoice;
-  engine: 'edge' | 'gemini' | 'cache' | 'rhvoice' | 'sherpa' | 'native';
+  engine: 'rhvoice' | 'sherpa';
   isLocalVoice: boolean;
   voiceOriginLabel: string;
   remoteWarning: string | null;
   lastVoiceUsed: string;
   lastVoiceLang: string;
   firstAudioMs: number | null;
-  lastServerStatus: string;
-  lastServerSizeKb: number | null;
   lastPlayStatus: string;
   callsLastTurn: number;
   blocksTotal: number;
-  maxCallsPerTurn: number;
-  cacheHits: number;
   voicesCount: number;
   selectedVoice: string;
   speaking: boolean;
@@ -3031,7 +3020,7 @@ export interface TtsStatusSnapshot {
   lastError: string | null;
 }
 
-// Mantém referência global para o GC do Chrome Android não apagar utterances em andamento (fallback)
+// Mantém referência global para o GC do Chrome Android não apagar utterances em andamento
 const globalActiveUtterances = new Set<SpeechSynthesisUtterance>();
 
 function anchorUtterance(u: SpeechSynthesisUtterance): void {
@@ -3053,106 +3042,33 @@ function releaseUtterance(u: SpeechSynthesisUtterance): void {
   }
 }
 
-// Gera um WAV silencioso válido (RIFF PCM 8kHz mono 16-bit, ~60ms) para desbloquear o <audio> no Chrome Android
-let cachedSilentWavUri: string | null = null;
-function getValidSilentWavDataUri(): string {
-  if (cachedSilentWavUri) return cachedSilentWavUri;
-  const sampleRate = 8000;
-  const numSamples = 480; // 60ms
-  const dataBytes = numSamples * 2;
-  const buffer = new ArrayBuffer(44 + dataBytes);
-  const view = new DataView(buffer);
-  const writeStr = (offset: number, s: string) => {
-    for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
-  };
-  writeStr(0, 'RIFF');
-  view.setUint32(4, 36 + dataBytes, true);
-  writeStr(8, 'WAVE');
-  writeStr(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true); // PCM
-  view.setUint16(22, 1, true); // mono
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, 'data');
-  view.setUint32(40, dataBytes, true);
-  // amostras permanecem 0 (silêncio válido)
-  const bytes = new Uint8Array(buffer);
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  cachedSilentWavUri = `data:audio/wav;base64,${btoa(bin)}`;
-  return cachedSilentWavUri;
-}
+let activeTestAbort: (() => void) | null = null;
 
-// Elemento <audio> único e reutilizável para toda a reprodução TTS no celular (desbloqueado no 1.º toque)
-let sharedTtsAudioEl: HTMLAudioElement | null = null;
-let sharedTtsCurrentBlobUrl: string | null = null;
-let sharedTtsAudioBusy = false;
-let sharedTtsTestAbort: (() => void) | null = null;
-
-function ensureSharedTtsAudioElement(): HTMLAudioElement | null {
-  if (typeof window === 'undefined' || typeof Audio === 'undefined') return null;
-  if (!sharedTtsAudioEl) {
-    const el = new Audio();
-    el.preload = 'auto';
-    (el as any).playsInline = true;
-    el.setAttribute('playsinline', '');
-    el.setAttribute('webkit-playsinline', '');
-    el.volume = 1;
-    sharedTtsAudioEl = el;
-    (window as any).__saraTtsAudioEl = el;
-  }
-  return sharedTtsAudioEl;
-}
-
-function revokeSharedBlobUrl(): void {
-  if (sharedTtsCurrentBlobUrl) {
-    try {
-      URL.revokeObjectURL(sharedTtsCurrentBlobUrl);
-    } catch {
-      // ignore
-    }
-    sharedTtsCurrentBlobUrl = null;
-  }
-}
-
-function stopSharedTtsAudioElement(): void {
-  if (sharedTtsTestAbort) {
-    const fn = sharedTtsTestAbort;
-    sharedTtsTestAbort = null;
+function stopActiveSystemSpeech(): void {
+  if (activeTestAbort) {
+    const fn = activeTestAbort;
+    activeTestAbort = null;
     try {
       fn();
     } catch {
       // ignore
     }
   }
-  if (!sharedTtsAudioEl) return;
-  try {
-    sharedTtsAudioEl.onended = null;
-    sharedTtsAudioEl.onerror = null;
-    sharedTtsAudioEl.pause();
-    sharedTtsAudioEl.currentTime = 0;
-  } catch {
-    // ignore
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore
+    }
   }
-  sharedTtsAudioBusy = false;
-  revokeSharedBlobUrl();
 }
 
-let ttsApiKeyProvider: (() => string) | null = null;
-export function setTtsApiKeyProvider(fn: (() => string) | null): void {
-  ttsApiKeyProvider = fn;
+export function setTtsApiKeyProvider(_fn: (() => string) | null): void {
+  // Mantido por compatibilidade; voz da Sara usa apenas RHVoice ou SherpaTTS do Android.
 }
 
-const TTS_PROVIDER_STORAGE_KEY = 'sara_tts_provider_v1';
-const EDGE_VOICE_STORAGE_KEY = 'sara_edge_tts_voice_v1';
-const DEFAULT_EDGE_VOICE_ID: EdgeTtsVoice = 'pt-BR-FranciscaNeural';
 const MAX_TTS_BLOCKS_PER_TURN = 80;
-const TTS_FIRST_BLOCK_MAX_CHARS = 220;
-const TTS_NEXT_BLOCK_MAX_CHARS = 340;
-const TTS_CACHE_MAX_ENTRIES = 40;
+const TTS_FIRST_BLOCK_MAX_CHARS = 160;
 
 const VOICE_TUNING_STORAGE_KEY = 'sara_voice_tuning_v1';
 
@@ -3292,12 +3208,10 @@ export function resolveEffectiveVoiceParams(voiceName?: string | null): {
   };
 }
 
-const VOICE_ENGINE_MODE_STORAGE_KEY = 'sara_voice_engine_mode_v1';
+const VOICE_ENGINE_MODE_STORAGE_KEY = 'sara_voice_engine_mode_v2';
 
 export function getVoiceEngineModeLabel(mode: VoiceEngineMode): string {
-  if (mode === 'rhvoice') return 'RHVoice';
-  if (mode === 'sherpa') return 'SherpaTTS';
-  return 'Edge Raquel';
+  return mode === 'sherpa' ? 'SherpaTTS' : 'RHVoice';
 }
 
 export function detectVoiceEngineFromName(name: string | undefined): DetectedVoiceEngine {
@@ -3308,63 +3222,59 @@ export function detectVoiceEngineFromName(name: string | undefined): DetectedVoi
 }
 
 export function getVoiceEngineMode(): VoiceEngineMode {
-  if (typeof window === 'undefined') return 'edge_raquel';
+  if (typeof window === 'undefined') return 'rhvoice';
   try {
     const saved = window.localStorage.getItem(VOICE_ENGINE_MODE_STORAGE_KEY);
-    if (saved === 'rhvoice' || saved === 'sherpa' || saved === 'edge_raquel') {
+    if (saved === 'sherpa' || saved === 'rhvoice') {
       return saved;
     }
+    const legacy = window.localStorage.getItem('sara_voice_engine_mode_v1');
+    if (legacy === 'sherpa') return 'sherpa';
   } catch {
     // ignore
   }
-  return 'edge_raquel';
+  return 'rhvoice';
 }
 
 export function setVoiceEngineMode(mode: VoiceEngineMode): void {
-  const next: VoiceEngineMode =
-    mode === 'rhvoice' || mode === 'sherpa' ? mode : 'edge_raquel';
+  const next: VoiceEngineMode = mode === 'sherpa' ? 'sherpa' : 'rhvoice';
   if (typeof window !== 'undefined') {
     try {
       window.localStorage.setItem(VOICE_ENGINE_MODE_STORAGE_KEY, next);
-      if (next === 'edge_raquel') {
-        window.localStorage.setItem(TTS_PROVIDER_STORAGE_KEY, 'edge');
-        window.localStorage.setItem(EDGE_VOICE_STORAGE_KEY, 'pt-PT-RaquelNeural');
-      }
+      window.localStorage.removeItem('sara_voice_engine_mode_v1');
+      window.localStorage.removeItem('sara_tts_provider_v1');
     } catch {
       // ignore
     }
   }
   ttsLastError = null;
   ttsLastRemoteWarning = null;
-  if (next === 'edge_raquel') {
-    ttsLastEngine = 'edge';
-    ttsLastVoiceUsed = 'pt-PT-RaquelNeural';
-    ttsLastVoiceLang = 'pt-PT';
-    ttsLastVoiceIsLocal = false;
+  ttsLastEngine = next;
+  const match = getEngineMatchInfo(next);
+  if (match.matchedVoice) {
+    ttsLastVoiceUsed = match.matchedVoice.name;
+    ttsLastVoiceLang = match.matchedVoice.lang || (next === 'sherpa' ? 'pt-PT' : 'pt-BR');
+    ttsLastVoiceIsLocal = Boolean(match.matchedVoice.localService);
     pushTtsDiagnostic(
       'info',
-      '[VOZ EXATA] Motor selecionado: Edge Raquel (pt-PT-RaquelNeural) — exclusivo, sem fallback para RH/Sherpa.'
+      `[VOZ EXATA] Motor selecionado: ${getVoiceEngineModeLabel(next)} | voz="${match.matchedVoice.name}" | idioma=${ttsLastVoiceLang} | local=${String(ttsLastVoiceIsLocal)} — exclusivo, sem fallback.`
+    );
+  } else if (match.listEmpty) {
+    ttsLastVoiceUsed = 'padrão Android (lista vazia)';
+    ttsLastVoiceLang = next === 'sherpa' ? 'pt-PT' : 'pt-BR';
+    ttsLastVoiceIsLocal = true;
+    pushTtsDiagnostic(
+      'info',
+      `[VOZ EXATA] Motor selecionado: ${getVoiceEngineModeLabel(next)} | lista vazia no Android — vai falar direto pelo motor preferido (${ttsLastVoiceLang}).`
     );
   } else {
-    const match = getEngineMatchInfo(next);
-    ttsLastEngine = next;
-    if (match.matchedVoice) {
-      ttsLastVoiceUsed = `${match.matchedVoice.name}`;
-      ttsLastVoiceLang = match.matchedVoice.lang || 'pt-PT';
-      ttsLastVoiceIsLocal = Boolean(match.matchedVoice.localService);
-      pushTtsDiagnostic(
-        'info',
-        `[VOZ EXATA] Motor selecionado: ${getVoiceEngineModeLabel(next)} | voz detetada="${match.matchedVoice.name}" | idioma=${match.matchedVoice.lang} | local=${String(Boolean(match.matchedVoice.localService))} — exclusivo, sem fallback.`
-      );
-    } else {
-      ttsLastVoiceUsed = 'não detetada';
-      ttsLastVoiceLang = '—';
-      ttsLastVoiceIsLocal = false;
-      pushTtsDiagnostic(
-        'warn',
-        `[AVISO MOTOR] Motor selecionado: ${getVoiceEngineModeLabel(next)} | ${match.warning || 'Voz não encontrada.'}`
-      );
-    }
+    ttsLastVoiceUsed = 'não detetada';
+    ttsLastVoiceLang = '—';
+    ttsLastVoiceIsLocal = false;
+    pushTtsDiagnostic(
+      'warn',
+      `[AVISO MOTOR] Motor selecionado: ${getVoiceEngineModeLabel(next)} | ${match.warning || 'Motor diferente.'}`
+    );
   }
   notifyTtsDiagnosticListeners();
 }
@@ -3387,7 +3297,6 @@ export function listDetectedSpeechVoices(
       isPt,
     };
   });
-  // Português primeiro, depois restantes vozes
   return mapped.sort((a, b) => Number(b.isPt) - Number(a.isPt));
 }
 
@@ -3410,65 +3319,34 @@ export function listDetectedPortugueseVoices(): Array<{
 }
 
 export async function refreshDetectedSpeechVoices(
-  timeoutMs = 2200
+  timeoutMs = 4500
 ): Promise<DetectedSpeechVoiceInfo[]> {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
     return [];
   }
-  // Força releitura fresca e escuta voiceschanged
-  const voices = await new Promise<SpeechSynthesisVoice[]>((resolve) => {
-    let done = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      if (timer) clearTimeout(timer);
-      try {
-        window.speechSynthesis.removeEventListener?.('voiceschanged', onChanged);
-      } catch {
-        // ignore
-      }
-      resolve(getAllSpeechVoicesSafe());
-    };
-    const onChanged = () => {
-      const now = getAllSpeechVoicesSafe();
-      if (now.length > 0) finish();
-    };
-    try {
-      window.speechSynthesis.addEventListener?.('voiceschanged', onChanged);
-    } catch {
-      // ignore
-    }
-    const immediate = getAllSpeechVoicesSafe();
-    if (immediate.length > 0) {
-      // Pequeno compasso para o Android concluir voiceschanged se acabou de mudar motor
-      timer = setTimeout(finish, 350);
-    } else {
-      timer = setTimeout(finish, timeoutMs);
-    }
-  });
-
+  const voices = await waitForSpeechVoices(timeoutMs, true);
   const infoList = listDetectedSpeechVoices(voices);
-  const ptSummary = infoList
-    .filter((v) => v.isPt)
+  const ptList = infoList.filter((v) => v.isPt);
+  const ptSummary = ptList
     .map((v) => `${v.name} [${v.tag}, ${v.lang}, ${v.localService ? 'LOCAL' : 'REMOTO'}]`)
     .join(', ');
   const activeMode = getVoiceEngineMode();
   const match = getEngineMatchInfo(activeMode, voices);
 
-  if (match.warning && activeMode !== 'edge_raquel') {
+  if (voices.length === 0) {
     pushTtsDiagnostic(
       'warn',
-      `[AVISO MOTOR] Atualizar vozes: ${infoList.length} total | PT: ${
-        ptSummary || 'nenhuma'
-      } | ${match.warning}`
+      `[VOZ EXATA] Atualizar vozes: 0 vozes devolvidas pelo Android após ${timeoutMs}ms. A Sara vai falar mesmo assim pelo motor preferido (${getVoiceEngineModeLabel(activeMode)}) sem forçar voz.`
+    );
+  } else if (match.warning) {
+    pushTtsDiagnostic(
+      'warn',
+      `[AVISO MOTOR] Atualizar vozes: ${infoList.length} total | PT: ${ptSummary || 'nenhuma'} | ${match.warning}`
     );
   } else {
     pushTtsDiagnostic(
       'info',
-      `[VOZ EXATA] Atualizar vozes: ${infoList.length} total | PT: ${
-        ptSummary || 'nenhuma'
-      } | motor ativo=${match.detectedEngine}`
+      `[VOZ EXATA] Atualizar vozes: ${infoList.length} total | PT: ${ptSummary || 'nenhuma'} | motor ativo=${match.detectedEngine}`
     );
   }
   notifyTtsDiagnosticListeners();
@@ -3481,121 +3359,65 @@ function getEngineMatchInfo(
 ): {
   matchedVoice: SpeechSynthesisVoice | null;
   detectedEngine: DetectedVoiceEngine | 'none';
+  listEmpty: boolean;
   warning: string | null;
 } {
   const voices = providedVoices ?? getAllSpeechVoicesSafe();
+  if (voices.length === 0) {
+    // Lista vazia no Android: não bloquear! Vai falar direto com o motor preferido do sistema.
+    return {
+      matchedVoice: null,
+      detectedEngine: 'none',
+      listEmpty: true,
+      warning: null,
+    };
+  }
+
   const ptVoices = voices.filter((v) => normalizeVoiceLangTag(v.lang).startsWith('pt'));
   const hasRhAny = voices.some((v) => detectVoiceEngineFromName(v.name) === 'rhvoice');
   const hasSherpaAny = voices.some((v) => detectVoiceEngineFromName(v.name) === 'sherpa');
-  const detectedEngine: DetectedVoiceEngine | 'none' =
-    voices.length === 0
-      ? 'none'
-      : hasRhAny
-      ? 'rhvoice'
-      : hasSherpaAny
-      ? 'sherpa'
-      : 'system';
+  const detectedEngine: DetectedVoiceEngine = hasRhAny
+    ? 'rhvoice'
+    : hasSherpaAny
+    ? 'sherpa'
+    : 'system';
 
-  if (mode === 'edge_raquel') {
-    return { matchedVoice: null, detectedEngine, warning: null };
-  }
-
-  const targetEngine: DetectedVoiceEngine = mode === 'rhvoice' ? 'rhvoice' : 'sherpa';
   const targetLabel = getVoiceEngineModeLabel(mode);
-  const candidates = ptVoices.filter((v) => detectVoiceEngineFromName(v.name) === targetEngine);
+  const candidates = ptVoices.filter((v) => detectVoiceEngineFromName(v.name) === mode);
 
   if (candidates.length > 0) {
-    // Prioriza sempre voz local gratuita do motor escolhido
     const localCandidates = candidates.filter((v) => v.localService);
     const pool = localCandidates.length > 0 ? localCandidates : candidates;
     const preferred =
-      targetEngine === 'rhvoice'
+      mode === 'rhvoice'
         ? pool.find((v) => /let[ií]cia/i.test(v.name)) || pool[0]
         : pool.find((v) => /\bdii\b/i.test(v.name)) ||
           pool.find((v) => !/male|duarte|antonio|antónio|daniel|pedro/i.test(v.name)) ||
           pool[0];
-    return { matchedVoice: preferred, detectedEngine: targetEngine, warning: null };
+    return { matchedVoice: preferred, detectedEngine: mode, listEmpty: false, warning: null };
   }
 
   return {
     matchedVoice: null,
     detectedEngine,
-    warning: `Muda o motor preferido para ${targetLabel} nas definições e toca em Atualizar vozes.`,
+    listEmpty: false,
+    warning: `Muda o motor preferido para ${targetLabel} nas Definições > Texto para voz e toca em Atualizar vozes.`,
   };
 }
 
-interface CachedTtsAudioEntry {
-  base64: string;
-  mimeType: string;
-  sizeKb: number;
-  model: string;
-  provider: TtsProvider;
-  voice: string;
-}
-
-const ttsAudioCache = new Map<string, CachedTtsAudioEntry>();
 let ttsCallsThisTurn = 0;
 let ttsBlocksTotalThisTurn = 0;
-let ttsCacheHits = 0;
 let ttsFirstAudioMs: number | null = null;
-let ttsLastVoiceUsed: string = 'pt-PT-RaquelNeural';
-let ttsLastVoiceLang: string = 'pt-PT';
-let ttsLastVoiceIsLocal = false;
+let ttsLastVoiceUsed: string = 'a detetar...';
+let ttsLastVoiceLang: string = 'pt-BR';
+let ttsLastVoiceIsLocal = true;
 let ttsLastRemoteWarning: string | null = null;
-
-export function getTtsProviderPreference(): TtsProvider {
-  if (typeof window === 'undefined') return 'edge';
-  try {
-    const saved = window.localStorage.getItem(TTS_PROVIDER_STORAGE_KEY);
-    return saved === 'gemini' ? 'gemini' : 'edge';
-  } catch {
-    return 'edge';
-  }
-}
-
-export function setTtsProviderPreference(provider: TtsProvider): void {
-  const next: TtsProvider = provider === 'gemini' ? 'gemini' : 'edge';
-  if (typeof window !== 'undefined') {
-    try {
-      window.localStorage.setItem(TTS_PROVIDER_STORAGE_KEY, next);
-    } catch {
-      // ignore
-    }
-  }
-  pushTtsDiagnostic(
-    'info',
-    `Motor servidor definido: ${next === 'gemini' ? 'Gemini TTS' : 'Edge Raquel'}.`
-  );
-  notifyTtsDiagnosticListeners();
-}
-
-export function getEdgeTtsVoicePreference(): EdgeTtsVoice {
-  return 'pt-PT-RaquelNeural';
-}
-
-export function setEdgeTtsVoicePreference(voice: EdgeTtsVoice): void {
-  const next: EdgeTtsVoice =
-    voice === 'pt-PT-RaquelNeural' ? 'pt-PT-RaquelNeural' : 'pt-BR-FranciscaNeural';
-  if (typeof window !== 'undefined') {
-    try {
-      window.localStorage.setItem(EDGE_VOICE_STORAGE_KEY, next);
-    } catch {
-      // ignore
-    }
-  }
-  ttsLastVoiceUsed = next;
-  pushTtsDiagnostic('info', `Voz Edge selecionada: ${next}.`);
-  notifyTtsDiagnosticListeners();
-}
 
 let mobileAudioUnlocked = false;
 let mobileTtsUnlocked = false;
-let mobileTtsUnlockState: TtsUnlockState = 'locked';
-let ttsUnlockInFlight = false;
+let mobileTtsUnlockState: TtsUnlockState = 'unlocked';
 let ttsLastError: string | null = null;
-let ttsLastEngine: 'edge' | 'gemini' | 'cache' | 'rhvoice' | 'sherpa' | 'native' = 'edge';
-let ttsLastServerStatus = '—';
-let ttsLastServerSizeKb: number | null = null;
+let ttsLastEngine: 'rhvoice' | 'sherpa' = 'rhvoice';
 let ttsLastPlayStatus = '—';
 const ttsDiagnosticLogs: TtsDiagnosticEntry[] = [];
 const ttsDiagnosticListeners = new Set<() => void>();
@@ -3638,13 +3460,13 @@ function readRawTtsFlags(): {
   }
   const hasSpeech = 'speechSynthesis' in window;
   let voicesCount = 0;
-  let speaking = sharedTtsAudioBusy;
+  let speaking = false;
   let pending = false;
   let paused = false;
   if (hasSpeech) {
     try {
       voicesCount = window.speechSynthesis.getVoices()?.length || 0;
-      speaking = speaking || Boolean(window.speechSynthesis.speaking);
+      speaking = Boolean(window.speechSynthesis.speaking);
       pending = Boolean(window.speechSynthesis.pending);
       paused = Boolean(window.speechSynthesis.paused);
     } catch {
@@ -3654,9 +3476,9 @@ function readRawTtsFlags(): {
   const fresh = hasSpeech ? selectFreshNativeVoice() : null;
   const selected = fresh?.voice
     ? `${fresh.voice.name} (${fresh.voice.lang})`
-    : 'sem voz pt no sistema';
+    : 'padrão Android (lista vazia)';
   return {
-    supported: hasSpeech || typeof Audio !== 'undefined',
+    supported: hasSpeech,
     voicesCount: fresh?.voices.length || voicesCount,
     selectedVoice: selected,
     speaking,
@@ -3687,7 +3509,7 @@ function pushTtsDiagnostic(level: 'info' | 'warn' | 'error', message: string): v
     ttsDiagnosticLogs.length = 60;
   }
   if (typeof console !== 'undefined') {
-    const line = `[SARA TTS] ${message} | unlocked=${entry.unlocked} | engine=${ttsLastEngine} | server=${ttsLastServerStatus} | play=${ttsLastPlayStatus}`;
+    const line = `[SARA TTS] ${message} | motor=${ttsLastEngine} | play=${ttsLastPlayStatus}`;
     if (level === 'error') console.error(line);
     else if (level === 'warn') console.warn(line);
     else console.info(line);
@@ -3721,58 +3543,44 @@ function applySpeechContentGuard(
 }
 
 export function isMobileTtsUnlocked(): boolean {
-  return mobileTtsUnlocked;
+  return typeof window !== 'undefined' && 'speechSynthesis' in window;
 }
 
 export function getTtsStatusSnapshot(): TtsStatusSnapshot {
   const flags = readRawTtsFlags();
   const mode = getVoiceEngineMode();
   const match = getEngineMatchInfo(mode);
-  const originLabel =
-    mode === 'edge_raquel'
-      ? ttsLastEngine === 'cache'
-        ? 'CACHE (memória)'
-        : 'SERVIDOR (Edge Raquel)'
-      : match.matchedVoice
-      ? match.matchedVoice.localService
-        ? `LOCAL (${getVoiceEngineModeLabel(mode)})`
-        : `REMOTO (${getVoiceEngineModeLabel(mode)})`
-      : 'MOTOR DIFERENTE / NÃO DETETADO';
-  const activeVoiceName =
-    mode === 'edge_raquel'
-      ? 'pt-PT-RaquelNeural'
-      : match.matchedVoice
-      ? `${match.matchedVoice.name} (${match.matchedVoice.lang})`
-      : 'não detetada';
+  const originLabel = match.matchedVoice
+    ? match.matchedVoice.localService
+      ? `LOCAL (${getVoiceEngineModeLabel(mode)})`
+      : `REMOTO (${getVoiceEngineModeLabel(mode)})`
+    : match.listEmpty
+    ? `MOTOR ANDROID (${getVoiceEngineModeLabel(mode)})`
+    : 'MOTOR DIFERENTE';
+  const activeVoiceName = match.matchedVoice
+    ? `${match.matchedVoice.name} (${match.matchedVoice.lang})`
+    : match.listEmpty
+    ? `padrão Android (lista vazia)`
+    : 'não detetada';
   return {
     supported: flags.supported,
-    unlocked: mobileTtsUnlocked,
-    unlockState: mobileTtsUnlockState,
+    unlocked: flags.supported,
+    unlockState: flags.supported ? 'unlocked' : 'error',
     engineMode: mode,
     engineModeLabel: getVoiceEngineModeLabel(mode),
     detectedAndroidEngine: match.detectedEngine,
     engineMismatchWarning: match.warning,
-    provider: 'edge',
-    edgeVoice: 'pt-PT-RaquelNeural',
-    engine:
-      mode === 'rhvoice' ? 'rhvoice' : mode === 'sherpa' ? 'sherpa' : ttsLastEngine,
-    isLocalVoice:
-      mode === 'edge_raquel'
-        ? ttsLastEngine === 'cache'
-        : Boolean(match.matchedVoice?.localService),
+    engine: mode,
+    isLocalVoice: match.matchedVoice ? Boolean(match.matchedVoice.localService) : true,
     voiceOriginLabel: originLabel,
     remoteWarning: ttsLastRemoteWarning,
-    lastVoiceUsed: ttsLastVoiceUsed || activeVoiceName,
+    lastVoiceUsed: match.matchedVoice ? match.matchedVoice.name : ttsLastVoiceUsed,
     lastVoiceLang:
-      mode === 'edge_raquel' ? 'pt-PT' : match.matchedVoice?.lang || ttsLastVoiceLang || '—',
+      match.matchedVoice?.lang || (mode === 'sherpa' ? 'pt-PT' : 'pt-BR'),
     firstAudioMs: ttsFirstAudioMs,
-    lastServerStatus: ttsLastServerStatus,
-    lastServerSizeKb: ttsLastServerSizeKb,
     lastPlayStatus: ttsLastPlayStatus,
     callsLastTurn: ttsCallsThisTurn,
     blocksTotal: Math.max(ttsCallsThisTurn, ttsBlocksTotalThisTurn),
-    maxCallsPerTurn: MAX_TTS_BLOCKS_PER_TURN,
-    cacheHits: ttsCacheHits,
     voicesCount: flags.voicesCount,
     selectedVoice: activeVoiceName,
     speaking: flags.speaking,
@@ -3802,13 +3610,12 @@ export function subscribeTtsDiagnostics(cb: () => void): () => void {
 }
 
 /**
- * Desbloqueia AudioContext e o elemento <audio> reutilizável com um WAV silencioso válido.
- * NÃO usa speechSynthesis com texto vazio (isso causava synthesis-failed em Androids).
+ * Retoma AudioContext (para microfone/música) e acorda a leitura de vozes do Android.
+ * Sem elemento <audio> HTML e sem WAV silencioso (zero AbortError play/pause).
  */
-export function unlockMobileAudio(forceRetry = false): void {
+export function unlockMobileAudio(_forceRetry = false): void {
   if (typeof window === 'undefined') return;
 
-  // 1. Criar ou retomar AudioContext dentro do gesto do utilizador
   try {
     const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
     if (AudioCtx) {
@@ -3833,490 +3640,19 @@ export function unlockMobileAudio(forceRetry = false): void {
     // ignore WebAudio errors
   }
 
-  // 2. Limpar cache antiga do Worker WASM e aquecer seleção de voz PT local gratuita
   try {
     if ('caches' in window) {
       window.caches.delete('sara-sherpa-offline-v1').catch(() => {});
+      window.caches.delete('sara-os-v3').catch(() => {});
     }
-    pickBestFemalePortugueseVoice();
+    if ('speechSynthesis' in window) {
+      mobileTtsUnlocked = true;
+      mobileTtsUnlockState = 'unlocked';
+      window.speechSynthesis.getVoices();
+    }
   } catch {
     // ignore
   }
-
-  // 3. Desbloquear o único elemento <audio> reutilizável com WAV silencioso válido
-  try {
-    const audioEl = ensureSharedTtsAudioElement();
-    if (!audioEl) return;
-
-    const shouldUnlockEl =
-      !sharedTtsAudioBusy && (!mobileTtsUnlocked || forceRetry) && !ttsUnlockInFlight;
-    if (!shouldUnlockEl) return;
-
-    ttsUnlockInFlight = true;
-    mobileTtsUnlockState = mobileTtsUnlocked ? 'unlocked' : 'attempting';
-    audioEl.src = getValidSilentWavDataUri();
-    audioEl.volume = 1;
-    audioEl.muted = false;
-
-    const playPromise = audioEl.play();
-    if (playPromise && typeof playPromise.then === 'function') {
-      playPromise
-        .then(() => {
-          ttsUnlockInFlight = false;
-          // Se nenhuma reprodução real assumiu entretanto, pausa e repõe o tempo
-          if (!sharedTtsAudioBusy) {
-            try {
-              audioEl.pause();
-              audioEl.currentTime = 0;
-            } catch {
-              // ignore
-            }
-          }
-          const wasUnlocked = mobileTtsUnlocked;
-          mobileTtsUnlocked = true;
-          mobileTtsUnlockState = 'unlocked';
-          if (!wasUnlocked) {
-            pushTtsDiagnostic('info', 'Áudio HTML desbloqueado no toque (WAV silencioso válido aceite).');
-          } else {
-            notifyTtsDiagnosticListeners();
-          }
-        })
-        .catch((err: any) => {
-          ttsUnlockInFlight = false;
-          if (!mobileTtsUnlocked) {
-            mobileTtsUnlockState = 'error';
-          }
-          const reason = `${err?.name || 'Erro'}: ${err?.message || String(err)}`;
-          pushTtsDiagnostic('warn', `play() de desbloqueio rejeitado (${reason}).`);
-        });
-    } else {
-      ttsUnlockInFlight = false;
-      mobileTtsUnlocked = true;
-      mobileTtsUnlockState = 'unlocked';
-      notifyTtsDiagnosticListeners();
-    }
-  } catch (err: any) {
-    ttsUnlockInFlight = false;
-    if (!mobileTtsUnlocked) {
-      mobileTtsUnlockState = 'error';
-    }
-    pushTtsDiagnostic('warn', `Exceção ao desbloquear elemento <audio>: ${err?.message || String(err)}`);
-  }
-}
-
-interface ServerTtsResult {
-  ok: boolean;
-  blobUrl?: string;
-  sizeKb?: number;
-  mimeType?: string;
-  model?: string;
-  provider?: TtsProvider;
-  voice?: string;
-  elapsedMs?: number;
-  httpStatus?: number;
-  error?: string;
-  fromCache?: boolean;
-}
-
-function buildTtsCacheKey(
-  text: string,
-  provider: TtsProvider,
-  voice: string,
-  lang = 'pt-PT'
-): string {
-  return `${provider}|${lang}|${voice}|${String(text || '').trim().toLowerCase().replace(/\s+/g, ' ')}`;
-}
-
-function base64ToAudioBlobUrl(base64: string, mimeType: string): { url: string; sizeKb: number } {
-  const clean = base64.replace(/^data:audio\/[^;]+;base64,/i, '').replace(/\s+/g, '');
-  const binary = atob(clean);
-  const len = binary.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  const blob = new Blob([bytes], { type: mimeType || 'audio/mpeg' });
-  const url = URL.createObjectURL(blob);
-  return { url, sizeKb: Number((blob.size / 1024).toFixed(1)) };
-}
-
-async function requestServerTtsAudio(
-  text: string,
-  signal?: AbortSignal,
-  _overrideVoice?: string,
-  lang = 'pt-PT',
-  meta?: { source?: SpeechSource; responseId?: string }
-): Promise<ServerTtsResult> {
-  const src: SpeechSource = meta?.source || activeSpeechSource || 'assistant_reply';
-  const respId = meta?.responseId || activeSpeechResponseId || 'n/a';
-  const trimmedText = applySpeechContentGuard(
-    String(text || '').replace(/\s+/g, ' ').trim(),
-    src,
-    respId
-  );
-  if (!trimmedText) {
-    return { ok: false, error: 'Texto vazio ou bloqueado pelo filtro de conteúdo.' };
-  }
-
-  // Edge Raquel estrito — zero troca para Francisca, zero fallback para RH/Sherpa
-  const provider: TtsProvider = 'edge';
-  const requestedVoice: EdgeTtsVoice = 'pt-PT-RaquelNeural';
-  const cacheKey = buildTtsCacheKey(trimmedText, provider, requestedVoice, lang);
-
-  const cached = ttsAudioCache.get(cacheKey);
-  if (cached) {
-    ttsCacheHits += 1;
-    const { url, sizeKb } = base64ToAudioBlobUrl(cached.base64, cached.mimeType);
-    ttsLastEngine = 'cache';
-    ttsLastVoiceUsed = cached.voice;
-    ttsLastVoiceLang = 'pt-PT';
-    ttsLastVoiceIsLocal = false;
-    ttsLastRemoteWarning = null;
-    ttsLastServerStatus = 'OK (cache Edge Raquel)';
-    ttsLastServerSizeKb = sizeKb;
-    pushTtsDiagnostic(
-      'info',
-      `[VOZ EXATA] [VOZ FALADA] motor=Edge Raquel (cache) | modelo=${cached.model} | voz=${cached.voice} | idioma=pt-PT | resp=${respId} | ${sizeKb} KB | texto="${trimmedText.slice(0, 260)}"`
-    );
-    return {
-      ok: true,
-      blobUrl: url,
-      sizeKb,
-      mimeType: cached.mimeType,
-      model: cached.model,
-      provider: cached.provider,
-      voice: cached.voice,
-      elapsedMs: 0,
-      fromCache: true,
-    };
-  }
-
-  pushTtsDiagnostic(
-    'info',
-    `[VOZ EXATA] [VOZ FALADA] motor=Edge Raquel | modelo=edge-tts-neural | voz=${requestedVoice} | idioma=pt-PT | estrito=SIM | resp=${respId} | texto="${trimmedText.slice(0, 260)}"`
-  );
-
-  // Até 2 tentativas no cliente (o servidor também tenta 3x na mesma voz Raquel)
-  let lastErrMsg = 'Falha no Edge Raquel';
-  let lastStatus = 0;
-  for (let clientAttempt = 1; clientAttempt <= 2; clientAttempt++) {
-    if (signal?.aborted) {
-      return { ok: false, error: 'cancelled', provider };
-    }
-    if (clientAttempt > 1) {
-      await new Promise((r) => setTimeout(r, 450));
-      if (signal?.aborted) {
-        return { ok: false, error: 'cancelled', provider };
-      }
-      pushTtsDiagnostic(
-        'warn',
-        `[EDGE RAQUEL RETRY] Tentativa ${clientAttempt}/2 na mesma voz (${requestedVoice}) — sem fallback para RH/Sherpa.`
-      );
-    }
-
-    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    try {
-      const res = await fetch('/api/jarvis', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'tts_speak',
-          provider: 'edge',
-          text: trimmedText,
-          voice: requestedVoice,
-          edgeVoice: requestedVoice,
-          strictVoice: true,
-          lang: 'pt-PT',
-        }),
-        signal,
-      });
-      const elapsedMs = Math.round(
-        (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0
-      );
-      lastStatus = res.status;
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data?.ok || !data?.audioBase64) {
-        lastErrMsg = String(data?.error || data?.apiError || `HTTP ${res.status}`);
-        const retryable = res.status === 502 || res.status === 503 || res.status === 504 || /vazio|timeout|reset/i.test(lastErrMsg);
-        if (clientAttempt < 2 && retryable) {
-          continue;
-        }
-        ttsLastServerStatus = `ERRO ${res.status}: ${lastErrMsg.slice(0, 80)}`;
-        ttsLastError = lastErrMsg;
-        pushTtsDiagnostic(
-          'error',
-          `[EDGE RAQUEL ERRO] HTTP ${res.status} (${elapsedMs}ms) | voz=${requestedVoice} | erro=${lastErrMsg} | Sem fallback para RHVoice/SherpaTTS.`
-        );
-        return { ok: false, httpStatus: res.status, elapsedMs, provider, error: lastErrMsg };
-      }
-
-      const mimeType = String(data.mimeType || 'audio/mpeg');
-      const resolvedVoice = String(data.voice || requestedVoice);
-      const resolvedModel = String(data.model || `edge-tts:${requestedVoice}`);
-      const { url, sizeKb } = base64ToAudioBlobUrl(String(data.audioBase64), mimeType);
-
-      if (sizeKb < 0.3) {
-        lastErrMsg = `Áudio vazio devolvido (${sizeKb} KB)`;
-        if (clientAttempt < 2) continue;
-        ttsLastServerStatus = `ERRO áudio vazio (${sizeKb} KB)`;
-        ttsLastError = lastErrMsg;
-        pushTtsDiagnostic(
-          'error',
-          `[EDGE RAQUEL ERRO] ${lastErrMsg} | Sem fallback para RHVoice/SherpaTTS.`
-        );
-        return { ok: false, httpStatus: res.status, elapsedMs, provider, error: lastErrMsg };
-      }
-
-      ttsAudioCache.set(cacheKey, {
-        base64: String(data.audioBase64),
-        mimeType,
-        sizeKb,
-        model: resolvedModel,
-        provider: 'edge',
-        voice: resolvedVoice,
-      });
-      while (ttsAudioCache.size > TTS_CACHE_MAX_ENTRIES) {
-        const oldestKey = ttsAudioCache.keys().next().value;
-        if (!oldestKey) break;
-        ttsAudioCache.delete(oldestKey);
-      }
-
-      ttsLastEngine = 'edge';
-      ttsLastVoiceUsed = resolvedVoice;
-      ttsLastVoiceLang = 'pt-PT';
-      ttsLastVoiceIsLocal = false;
-      ttsLastRemoteWarning = null;
-      ttsLastServerStatus = `OK (Edge Raquel • ${sizeKb} KB)`;
-      ttsLastServerSizeKb = sizeKb;
-      ttsLastError = null;
-      pushTtsDiagnostic(
-        'info',
-        `Edge Raquel OK | modelo=${resolvedModel} | voz=${resolvedVoice} | tentativa=${data.attempt || clientAttempt} | ${sizeKb} KB | ${elapsedMs}ms`
-      );
-      return {
-        ok: true,
-        blobUrl: url,
-        sizeKb,
-        mimeType,
-        model: resolvedModel,
-        provider: 'edge',
-        voice: resolvedVoice,
-        elapsedMs,
-        httpStatus: res.status,
-        fromCache: false,
-      };
-    } catch (err: any) {
-      if (signal?.aborted) {
-        return { ok: false, error: 'cancelled', provider };
-      }
-      lastErrMsg = err?.message || String(err);
-      if (clientAttempt < 2) continue;
-    }
-  }
-
-  ttsLastServerStatus = `ERRO rede: ${lastErrMsg.slice(0, 60)}`;
-  ttsLastError = lastErrMsg;
-  pushTtsDiagnostic(
-    'error',
-    `[EDGE RAQUEL ERRO] HTTP ${lastStatus || 'rede'} | voz=${requestedVoice} | erro=${lastErrMsg} | Sem fallback para RHVoice/SherpaTTS.`
-  );
-  return { ok: false, error: lastErrMsg, httpStatus: lastStatus || undefined, provider };
-}
-
-function playBlobOnSharedAudioElement(
-  blobUrl: string,
-  sizeKb: number,
-  textForTimeout: string,
-  isStillActive: () => boolean,
-  onPlaybackState?: (playing: boolean) => void
-): Promise<{ played: boolean; reason: string }> {
-  return new Promise((resolve) => {
-    const audioEl = ensureSharedTtsAudioElement();
-    if (!audioEl || !isStillActive()) {
-      try {
-        URL.revokeObjectURL(blobUrl);
-      } catch {
-        // ignore
-      }
-      resolve({ played: false, reason: audioEl ? 'cancelled' : 'no-audio-element' });
-      return;
-    }
-
-    // Cancela qualquer blob anterior ainda preso no elemento único
-    revokeSharedBlobUrl();
-    sharedTtsCurrentBlobUrl = blobUrl;
-    sharedTtsAudioBusy = true;
-
-    let done = false;
-    let playingNotified = false;
-    let lastCheckedTime = 0;
-    let safetyTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const notifyPlaying = (playing: boolean) => {
-      if (playing) {
-        if (!playingNotified && !done && isStillActive()) {
-          playingNotified = true;
-          onPlaybackState?.(true);
-          realAudioStartListener?.(
-            typeof performance !== 'undefined' ? performance.now() : Date.now()
-          );
-        }
-      } else if (playingNotified) {
-        playingNotified = false;
-        onPlaybackState?.(false);
-      }
-    };
-
-    const finish = (played: boolean, reason: string) => {
-      if (done) return;
-      done = true;
-      notifyPlaying(false);
-      if (safetyTimer) {
-        clearTimeout(safetyTimer);
-        safetyTimer = null;
-      }
-      if (sharedTtsAudioEl === audioEl) {
-        audioEl.onended = null;
-        audioEl.onerror = null;
-        audioEl.onloadedmetadata = null;
-        audioEl.onplaying = null;
-        audioEl.onpause = null;
-        audioEl.ontimeupdate = null;
-      }
-      sharedTtsAudioBusy = false;
-      if (sharedTtsCurrentBlobUrl === blobUrl) {
-        revokeSharedBlobUrl();
-      } else {
-        try {
-          URL.revokeObjectURL(blobUrl);
-        } catch {
-          // ignore
-        }
-      }
-      notifyTtsDiagnosticListeners();
-      resolve({ played, reason });
-    };
-
-    const baseTimeoutMs = Math.min(35000, Math.max(9000, textForTimeout.length * 145));
-    safetyTimer = setTimeout(() => {
-      pushTtsDiagnostic('warn', 'Áudio servidor: timeout de segurança (ended não disparou).');
-      try {
-        audioEl.pause();
-      } catch {
-        // ignore
-      }
-      finish(true, 'timeout');
-    }, baseTimeoutMs);
-
-    audioEl.onloadedmetadata = () => {
-      if (done) return;
-      if (Number.isFinite(audioEl.duration) && audioEl.duration > 0.2) {
-        if (safetyTimer) clearTimeout(safetyTimer);
-        const exactMs = Math.min(45000, Math.max(4000, Math.round(audioEl.duration * 1000) + 2500));
-        safetyTimer = setTimeout(() => {
-          pushTtsDiagnostic('warn', 'Áudio servidor: timeout pós-duração.');
-          try {
-            audioEl.pause();
-          } catch {
-            // ignore
-          }
-          finish(true, 'timeout');
-        }, exactMs);
-      }
-    };
-
-    let fadeOutTriggered = false;
-    audioEl.onplaying = () => {
-      if (done || !isStillActive()) return;
-      if (!audioEl.paused) {
-        triggerShortFadeIn(audioEl, 0.018);
-        notifyPlaying(true);
-      }
-    };
-    audioEl.ontimeupdate = () => {
-      if (done || !isStillActive()) return;
-      if (!audioEl.paused && audioEl.currentTime > 0.02 && audioEl.currentTime >= lastCheckedTime) {
-        lastCheckedTime = audioEl.currentTime;
-        notifyPlaying(true);
-        // Fade-out suave 45ms antes do fim para evitar corte seco entre frases
-        if (
-          !fadeOutTriggered &&
-          Number.isFinite(audioEl.duration) &&
-          audioEl.duration > 0.2 &&
-          audioEl.duration - audioEl.currentTime <= 0.065
-        ) {
-          fadeOutTriggered = true;
-          triggerShortFadeOut(audioEl, 0.032);
-        }
-      }
-    };
-    audioEl.onpause = () => {
-      if (!done) {
-        notifyPlaying(false);
-      }
-    };
-    audioEl.onended = () => {
-      pushTtsDiagnostic('info', `Áudio servidor concluído (${sizeKb} KB).`);
-      finish(true, 'ended');
-    };
-    audioEl.onerror = () => {
-      const code = audioEl.error?.code;
-      const errMsg = audioEl.error?.message || `code=${code ?? 'desconhecido'}`;
-      ttsLastPlayStatus = `rejeitado (${errMsg})`;
-      pushTtsDiagnostic('error', `Erro ao reproduzir áudio servidor: ${errMsg}`);
-      finish(false, errMsg);
-    };
-
-    try {
-      const tuning = getVoiceTuningSettings();
-      const dspActive = applyAudioSmoothingChain(audioEl, {
-        smoothness: tuning.smoothness,
-        volume: tuning.volume,
-      });
-      audioEl.src = blobUrl;
-      audioEl.muted = false;
-      audioEl.currentTime = 0;
-      audioEl.playbackRate = Math.max(0.75, Math.min(1.25, tuning.rate));
-      try {
-        (audioEl as any).preservesPitch = true;
-        (audioEl as any).webkitPreservesPitch = true;
-      } catch {
-        // ignore
-      }
-      if (!dspActive) {
-        audioEl.volume = tuning.volume;
-      }
-      const p = audioEl.play();
-      if (p && typeof p.then === 'function') {
-        p.then(() => {
-          if (done) return;
-          mobileTtsUnlocked = true;
-          mobileTtsUnlockState = 'unlocked';
-          ttsLastPlayStatus = 'aceite';
-          pushTtsDiagnostic(
-            'info',
-            `play() aceite (${sizeKb} KB) | vel=${tuning.rate.toFixed(2)} | suav=${Math.round(tuning.smoothness * 100)}% | vol=${Math.round(tuning.volume * 100)}% | dsp=${dspActive ? 'filtro+comp+reverb+fade' : 'direto'}`
-          );
-        }).catch((err: any) => {
-          if (done) return;
-          const reason = `${err?.name || 'Erro'}: ${err?.message || String(err)}`;
-          ttsLastPlayStatus = `rejeitado (${err?.name || 'Erro'})`;
-          pushTtsDiagnostic('error', `play() rejeitado: ${reason}`);
-          finish(false, reason);
-        });
-      } else {
-        mobileTtsUnlocked = true;
-        mobileTtsUnlockState = 'unlocked';
-        ttsLastPlayStatus = 'aceite';
-        pushTtsDiagnostic('info', `play() aceite (${sizeKb} KB).`);
-      }
-    } catch (err: any) {
-      const reason = `${err?.name || 'Erro'}: ${err?.message || String(err)}`;
-      ttsLastPlayStatus = `rejeitado (${err?.name || 'Erro'})`;
-      pushTtsDiagnostic('error', `Exceção em audio.play(): ${reason}`);
-      finish(false, reason);
-    }
-  });
 }
 
 function normalizeVoiceLangTag(lang: string | undefined): string {
@@ -4360,7 +3696,7 @@ function pickPreferredVoiceFromList(pool: SpeechSynthesisVoice[]): SpeechSynthes
   if (googleFemale) return googleFemale;
 
   const preferredFemale = activePool.find((v) =>
-    /francisca|raquel|maria|joana|luciana|vitoria|vitória|camila|ines|inês|fernanda|helena|female/i.test(
+    /maria|joana|luciana|vitoria|vitória|camila|ines|inês|fernanda|helena|female/i.test(
       v.name
     )
   );
@@ -4450,62 +3786,87 @@ function formatPtVoicesForLog(voices: SpeechSynthesisVoice[]): string {
   return `sem voz pt no sistema (outras=${voices.length}: ${sample}${voices.length > 8 ? ', ...' : ''})`;
 }
 
-function waitForSpeechVoices(timeoutMs = 1500): Promise<SpeechSynthesisVoice[]> {
+function waitForSpeechVoices(
+  timeoutMs = 4500,
+  forcePoll = false
+): Promise<SpeechSynthesisVoice[]> {
   return new Promise((resolve) => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
       resolve([]);
       return;
     }
-    // Relê sempre fresco primeiro
-    const existing = getAllSpeechVoicesSafe();
-    if (existing.length > 0) {
-      resolve(existing);
+    const immediate = getAllSpeechVoicesSafe();
+    if (immediate.length > 0 && !forcePoll) {
+      resolve(immediate);
       return;
     }
 
     let done = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      if (timer) clearTimeout(timer);
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+    let settleTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (pollTimer) clearInterval(pollTimer);
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      if (settleTimer) clearTimeout(settleTimer);
       try {
         window.speechSynthesis.removeEventListener?.('voiceschanged', onVoices);
       } catch {
         // ignore
       }
+    };
+
+    const finish = () => {
+      if (done) return;
+      done = true;
+      cleanup();
       resolve(getAllSpeechVoicesSafe());
     };
-    const onVoices = () => finish();
+
+    const scheduleSettle = () => {
+      if (settleTimer || done) return;
+      // Pequena pausa para o Android concluir o preenchimento de todas as vozes do motor
+      settleTimer = setTimeout(finish, 220);
+    };
+
+    const onVoices = () => {
+      if (getAllSpeechVoicesSafe().length > 0) {
+        scheduleSettle();
+      }
+    };
 
     try {
       if (typeof window.speechSynthesis.addEventListener === 'function') {
         window.speechSynthesis.addEventListener('voiceschanged', onVoices);
-      } else {
-        const prev = window.speechSynthesis.onvoiceschanged;
-        window.speechSynthesis.onvoiceschanged = (ev) => {
-          try {
-            if (typeof prev === 'function') prev.call(window.speechSynthesis, ev);
-          } catch {
-            // ignore
-          }
-          finish();
-        };
       }
     } catch {
-      finish();
-      return;
+      // ignore
     }
 
-    timer = setTimeout(finish, timeoutMs);
+    // No Android, getVoices() devolve [] inicialmente e às vezes não dispara voiceschanged:
+    // fazemos polling de 250ms em 250ms até aparecerem vozes ou esgotar timeoutMs.
+    if (immediate.length > 0) {
+      scheduleSettle();
+    } else {
+      pollTimer = setInterval(() => {
+        if (getAllSpeechVoicesSafe().length > 0) {
+          scheduleSettle();
+        }
+      }, 250);
+    }
+
+    deadlineTimer = setTimeout(finish, timeoutMs);
   });
 }
 
 /**
- * Fala uma frase estritamente no motor de sistema selecionado (RHVoice OU SherpaTTS).
- * - Usa o objeto SpeechSynthesisVoice exato detetado e o idioma exato dessa voz (SEM forçar pt-BR em pt-PT!).
- * - Se o motor preferido do Android não corresponder ao escolhido, avisa e NÃO fala com o outro motor.
- * - Tenta 1 retry no MESMO motor/voz em caso de erro (ex: synthesis-failed), nunca salta para Edge/outro.
+ * Fala uma frase exclusivamente no motor do sistema Android selecionado (RHVoice OU SherpaTTS).
+ * - Se encontrar voz portuguesa do motor escolhido: usa o objeto exacto + o seu idioma exacto.
+ * - Se a lista getVoices() continuar vazia no Android: fala na mesma SEM forçar voice (só idioma),
+ *   porque o motor preferido do Android fala diretamente.
+ * - Se a lista trouxer vozes mas APENAS do outro motor: avisa e NÃO fala com o motor errado.
+ * - Tenta 1 retry no mesmo motor em caso de erro, nunca salta para outro motor.
  */
 async function speakStrictSystemEngineSentence(
   phrase: string,
@@ -4526,7 +3887,7 @@ async function speakStrictSystemEngineSentence(
     return { played: false, reason: 'blocked-or-empty-text' };
   }
 
-  const voices = await waitForSpeechVoices(2000);
+  const voices = await waitForSpeechVoices(3500);
   if (!isStillActive()) {
     return { played: false, reason: 'cancelled' };
   }
@@ -4537,10 +3898,10 @@ async function speakStrictSystemEngineSentence(
     .map((v) => `${v.name} [${v.tag}, ${v.lang}]`)
     .join(', ');
 
-  if (!match.matchedVoice) {
+  if (!match.matchedVoice && !match.listEmpty) {
     const warnMsg =
       match.warning ||
-      `Muda o motor preferido para ${targetLabel} nas definições e toca em Atualizar vozes.`;
+      `Muda o motor preferido para ${targetLabel} nas Definições > Texto para voz e toca em Atualizar vozes.`;
     ttsLastEngine = targetMode;
     ttsLastVoiceUsed = 'não detetada';
     ttsLastVoiceLang = '—';
@@ -4558,26 +3919,37 @@ async function speakStrictSystemEngineSentence(
   }
 
   const selectedVoice = match.matchedVoice;
-  const exactLang = String(selectedVoice.lang || '').trim() || 'pt-PT';
-  const isLocal = Boolean(selectedVoice.localService);
+  const useDefaultAndroidVoice = !selectedVoice;
+  const exactLang = selectedVoice
+    ? String(selectedVoice.lang || '').trim() || (targetMode === 'sherpa' ? 'pt-PT' : 'pt-BR')
+    : targetMode === 'sherpa'
+    ? 'pt-PT'
+    : 'pt-BR';
+  const voiceLogLabel = selectedVoice ? selectedVoice.name : 'padrão Android (lista vazia)';
+  const isLocal = selectedVoice ? Boolean(selectedVoice.localService) : true;
   const tuning = getVoiceTuningSettings();
   const safeRate = Math.max(0.7, Math.min(1.3, tuning.rate));
   const safePitch = tuning.pitchManuallySet ? tuning.pitch : 1.0;
 
   ttsLastEngine = targetMode;
-  ttsLastVoiceUsed = selectedVoice.name;
+  ttsLastVoiceUsed = voiceLogLabel;
   ttsLastVoiceLang = exactLang;
   ttsLastVoiceIsLocal = isLocal;
-  ttsLastRemoteWarning = isLocal
-    ? null
-    : `A voz "${selectedVoice.name}" (${exactLang}) é REMOTA. Verifica se a app ${targetLabel} tem voz local instalada.`;
-  if (!isLocal) {
+  ttsLastRemoteWarning =
+    selectedVoice && !isLocal
+      ? `A voz "${selectedVoice.name}" (${exactLang}) é REMOTA. Verifica se a app ${targetLabel} tem voz local instalada.`
+      : null;
+  if (ttsLastRemoteWarning) {
     pushTtsDiagnostic('warn', `[VOZ EXATA] [AVISO ORIGEM] ${ttsLastRemoteWarning}`);
   }
 
   pushTtsDiagnostic(
     'info',
-    `[VOZ EXATA] [VOZ FALADA] motor=${targetLabel} | voz="${selectedVoice.name}" | idioma=${exactLang} | local=${String(isLocal)} | vel=${safeRate.toFixed(2)} | tom=${safePitch.toFixed(2)} | resp=${respId} | texto="${cleanText.slice(0, 260)}"`
+    `[VOZ EXATA] [VOZ FALADA] motor=${targetLabel} | voz="${voiceLogLabel}" | idioma=${exactLang} | modo=${
+      useDefaultAndroidVoice ? 'direto Android' : 'voz exata'
+    } | local=${String(isLocal)} | vel=${safeRate.toFixed(2)} | tom=${safePitch.toFixed(
+      2
+    )} | resp=${respId} | texto="${cleanText.slice(0, 260)}"`
   );
 
   const attemptOnce = (attemptNum: number): Promise<{ played: boolean; reason: string }> =>
@@ -4591,9 +3963,12 @@ async function speakStrictSystemEngineSentence(
       let keepAlive: ReturnType<typeof setInterval> | null = null;
       let safetyTimer: ReturnType<typeof setTimeout> | null = null;
 
-      // USA SEMPRE o objeto SpeechSynthesisVoice exato e o seu idioma EXATO (sem forçar pt-BR em pt-PT!)
+      // Se houver voz exata do motor, usa-a com o seu idioma exato.
+      // Se a lista do Android estiver vazia, não força utterance.voice (motor preferido fala).
       const utterance = new SpeechSynthesisUtterance(cleanText);
-      utterance.voice = selectedVoice;
+      if (selectedVoice) {
+        utterance.voice = selectedVoice;
+      }
       utterance.lang = exactLang;
       utterance.volume = tuning.volume;
       utterance.rate = safeRate;
@@ -4619,7 +3994,7 @@ async function speakStrictSystemEngineSentence(
         ttsLastError = null;
         pushTtsDiagnostic(
           'info',
-          `${targetLabel} iniciou (onstart) | voz="${selectedVoice.name}" | idioma=${exactLang} | tentativa=${attemptNum}`
+          `${targetLabel} iniciou (onstart) | voz="${voiceLogLabel}" | idioma=${exactLang} | tentativa=${attemptNum}`
         );
         if (!done && isStillActive() && !startedNotified) {
           startedNotified = true;
@@ -4641,7 +4016,7 @@ async function speakStrictSystemEngineSentence(
       utterance.onend = () => {
         pushTtsDiagnostic(
           'info',
-          `${targetLabel} concluído (onend) | voz="${selectedVoice.name}" | idioma=${exactLang}`
+          `${targetLabel} concluído (onend) | voz="${voiceLogLabel}" | idioma=${exactLang}`
         );
         finish(true, 'ended');
       };
@@ -4652,7 +4027,7 @@ async function speakStrictSystemEngineSentence(
           ttsLastPlayStatus = `erro ${targetLabel} (${errKind})`;
           pushTtsDiagnostic(
             'error',
-            `${targetLabel} ERRO (tentativa ${attemptNum}/2): ${errKind} | voz="${selectedVoice.name}" | idioma=${exactLang} | Sem fallback para outro motor.`
+            `${targetLabel} ERRO (tentativa ${attemptNum}/2): ${errKind} | voz="${voiceLogLabel}" | idioma=${exactLang} | Sem fallback para outro motor.`
           );
         }
         finish(false, errKind);
@@ -4663,7 +4038,7 @@ async function speakStrictSystemEngineSentence(
         ttsLastPlayStatus = `erro ${targetLabel} (timeout)`;
         pushTtsDiagnostic(
           'warn',
-          `${targetLabel} timeout | voz="${selectedVoice.name}" | idioma=${exactLang}`
+          `${targetLabel} timeout | voz="${voiceLogLabel}" | idioma=${exactLang}`
         );
         finish(false, 'timeout');
       }, safetyMs);
@@ -4688,7 +4063,7 @@ async function speakStrictSystemEngineSentence(
         ttsLastPlayStatus = `erro ${targetLabel} (${msg})`;
         pushTtsDiagnostic(
           'error',
-          `${targetLabel} exceção: ${msg} | voz="${selectedVoice.name}" | idioma=${exactLang}`
+          `${targetLabel} exceção: ${msg} | voz="${voiceLogLabel}" | idioma=${exactLang}`
         );
         finish(false, msg);
       }
@@ -4724,41 +4099,6 @@ async function speakStrictSystemEngineSentence(
     }
   }
   return res;
-}
-
-function splitFirstNaturalSpeechBlock(
-  fullText: string,
-  maxChars = TTS_FIRST_BLOCK_MAX_CHARS
-): { primaryBlock: string; tailText: string } {
-  const clean = String(fullText || '').replace(/\s+/g, ' ').trim();
-  if (!clean) return { primaryBlock: '', tailText: '' };
-  if (clean.length <= maxChars) return { primaryBlock: clean, tailText: '' };
-
-  const slice = clean.slice(0, maxChars);
-  const sentenceMatch = Math.max(
-    slice.lastIndexOf('. '),
-    slice.lastIndexOf('! '),
-    slice.lastIndexOf('? ')
-  );
-  if (sentenceMatch >= Math.floor(maxChars * 0.35)) {
-    return {
-      primaryBlock: clean.slice(0, sentenceMatch + 1).trim(),
-      tailText: clean.slice(sentenceMatch + 1).trim(),
-    };
-  }
-  const commaMatch = Math.max(slice.lastIndexOf('; '), slice.lastIndexOf(', '));
-  if (commaMatch >= Math.floor(maxChars * 0.45)) {
-    return {
-      primaryBlock: clean.slice(0, commaMatch + 1).trim(),
-      tailText: clean.slice(commaMatch + 1).trim(),
-    };
-  }
-  const spaceMatch = slice.lastIndexOf(' ');
-  const cut = spaceMatch > 40 ? spaceMatch : maxChars;
-  return {
-    primaryBlock: clean.slice(0, cut).trim(),
-    tailText: clean.slice(cut).trim(),
-  };
 }
 
 function splitSpeechIntoQueuedBlocks(fullText: string): string[] {
@@ -4807,36 +4147,18 @@ function createServerAudioStreamingSession(
   let queuedBlockCount = 0;
   const bufferedTextParts: string[] = [];
 
-  interface ServerQueueItem {
+  interface SystemQueueItem {
     text: string;
-    mode: 'server' | 'native';
-    fetchPromise?: Promise<ServerTtsResult>;
   }
 
-  const queue: ServerQueueItem[] = [];
-  const abortControllers = new Set<AbortController>();
+  const queue: SystemQueueItem[] = [];
 
   const abortThisSession = () => {
     if (aborted || finalized) return;
     aborted = true;
-    abortControllers.forEach((c) => {
-      try {
-        c.abort();
-      } catch {
-        // ignore
-      }
-    });
-    abortControllers.clear();
     queue.length = 0;
     bufferedTextParts.length = 0;
-    stopSharedTtsAudioElement();
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // ignore
-      }
-    }
+    stopActiveSystemSpeech();
     if (activeStreamingAbortFn === abortThisSession) {
       activeStreamingAbortFn = null;
     }
@@ -4871,14 +4193,6 @@ function createServerAudioStreamingSession(
   const finalizeSession = () => {
     if (finalized) return;
     finalized = true;
-    abortControllers.forEach((c) => {
-      try {
-        c.abort();
-      } catch {
-        // ignore
-      }
-    });
-    abortControllers.clear();
     queue.length = 0;
     bufferedTextParts.length = 0;
     if (activeStreamingAbortFn === abortThisSession) {
@@ -4952,28 +4266,8 @@ function createServerAudioStreamingSession(
     queuedBlockCount += 1;
     ttsBlocksTotalThisTurn = queuedBlockCount;
 
-    if (sessionEngineMode === 'rhvoice' || sessionEngineMode === 'sherpa') {
-      // RHVoice / SherpaTTS estritos — NUNCA chama Edge!
-      queue.push({ text: guarded, mode: 'native' });
-      notifyTtsDiagnosticListeners();
-      void runPump();
-      return;
-    }
-
-    // Edge Raquel estrito — NUNCA cai para RHVoice/SherpaTTS!
-    const controller = new AbortController();
-    abortControllers.add(controller);
-    const fetchPromise: Promise<ServerTtsResult> = requestServerTtsAudio(
-      guarded,
-      controller.signal,
-      'pt-PT-RaquelNeural',
-      'pt-PT',
-      { source: mySource, responseId: myResponseId }
-    ).finally(() => {
-      abortControllers.delete(controller);
-    });
-
-    queue.push({ text: guarded, mode: 'server', fetchPromise });
+    // Exclusivo motor do sistema: RHVoice OU SherpaTTS
+    queue.push({ text: guarded });
     notifyTtsDiagnosticListeners();
     void runPump();
   };
@@ -4990,56 +4284,16 @@ function createServerAudioStreamingSession(
         recordSpokenEcho(item.text);
         notifyTtsDiagnosticListeners();
 
-        if (sessionEngineMode === 'rhvoice' || sessionEngineMode === 'sherpa') {
-          const sysRes = await speakStrictSystemEngineSentence(
-            item.text,
-            sessionEngineMode,
-            isStillActive,
-            handleRealPlaybackState,
-            { source: mySource, responseId: myResponseId }
-          );
-          if (!sysRes.played && sysRes.reason === 'engine-mismatch') {
-            // Motor Android não corresponde ao selecionado — para a fila limpa sem usar outro motor
-            queue.length = 0;
-            break;
-          }
-          continue;
-        }
-
-        if (!item.fetchPromise) continue;
-        setTtsPreparingState(true);
-        const ttsRes = await item.fetchPromise;
-        if (!isStillActive()) {
-          if (ttsRes.blobUrl) {
-            try {
-              URL.revokeObjectURL(ttsRes.blobUrl);
-            } catch {
-              // ignore
-            }
-          }
+        const sysRes = await speakStrictSystemEngineSentence(
+          item.text,
+          sessionEngineMode,
+          isStillActive,
+          handleRealPlaybackState,
+          { source: mySource, responseId: myResponseId }
+        );
+        if (!sysRes.played && sysRes.reason === 'engine-mismatch') {
+          queue.length = 0;
           break;
-        }
-
-        if (ttsRes.ok && ttsRes.blobUrl) {
-          const playRes = await playBlobOnSharedAudioElement(
-            ttsRes.blobUrl,
-            ttsRes.sizeKb || 0,
-            item.text,
-            isStillActive,
-            handleRealPlaybackState
-          );
-          if (!playRes.played && isStillActive() && playRes.reason !== 'cancelled') {
-            ttsLastPlayStatus = `erro Edge Raquel (${playRes.reason})`;
-            pushTtsDiagnostic(
-              'error',
-              `[EDGE RAQUEL ERRO] Reprodução falhou (${playRes.reason}) — sem fallback para RHVoice/SherpaTTS.`
-            );
-            notifyTtsDiagnosticListeners();
-          }
-        } else if (isStillActive()) {
-          // Estrito: Edge falhou -> NÃO cai para RHVoice nem SherpaTTS!
-          ttsLastPlayStatus = 'erro Edge Raquel (sem fallback)';
-          notifyTtsDiagnosticListeners();
         }
       }
     } finally {
@@ -5126,28 +4380,25 @@ function createServerAudioStreamingSession(
 }
 
 /**
- * Botão "Testar voz": testa EXCLUSIVAMENTE o motor escolhido (Edge Raquel | RHVoice | SherpaTTS).
- * Zero mistura, zero fallback escondido!
+ * Botão "Testar voz": testa EXCLUSIVAMENTE o motor do sistema escolhido (RHVoice | SherpaTTS).
+ * Sem fallback entre eles!
  */
 export function testSaraVoice(phrase = SARA_TEST_VOICE_PHRASE): void {
   if (typeof window === 'undefined') return;
   const cleanText = prepareSpeechTextNaturalPt(String(phrase || SARA_TEST_VOICE_PHRASE).trim());
 
-  if (sharedTtsTestAbort) {
-    stopSharedTtsAudioElement();
-  }
-  stopSharedTtsAudioElement();
+  stopActiveSystemSpeech();
   activeStreamingAbortFn?.();
   activeStreamingAbortFn = null;
 
   const mode = getVoiceEngineMode();
   const modeLabel = getVoiceEngineModeLabel(mode);
-  ttsLastEngine = mode === 'edge_raquel' ? 'edge' : mode;
+  ttsLastEngine = mode;
   ttsCallsThisTurn = 0;
   ttsBlocksTotalThisTurn = 0;
   pushTtsDiagnostic(
     'info',
-    `[VOZ EXATA] Teste iniciado | motor=${modeLabel} (estrito, sem fallback) | texto="${cleanText}"${
+    `[VOZ EXATA] Teste iniciado | motor=${modeLabel} (exclusivo, sem fallback) | texto="${cleanText}"${
       saraSilenciada ? ' (aviso: Sara silenciada)' : ''
     }`
   );
@@ -5156,10 +4407,10 @@ export function testSaraVoice(phrase = SARA_TEST_VOICE_PHRASE): void {
     source: 'voice_test',
     responseId: createSpeechResponseId('test'),
     onFinished: () => {
-      sharedTtsTestAbort = null;
+      activeTestAbort = null;
     },
   });
-  sharedTtsTestAbort = () => {
+  activeTestAbort = () => {
     session.abort();
   };
   session.pushSentence(cleanText);
@@ -7051,14 +6302,7 @@ export function stopSaraSpeech(preservePaused = false): void {
     clearTimeout(restartAfterSpeechTimer);
     restartAfterSpeechTimer = null;
   }
-  stopSharedTtsAudioElement();
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    try {
-      window.speechSynthesis.cancel();
-    } catch {
-      // ignore
-    }
-  }
+  stopActiveSystemSpeech();
   if (micShouldBeActive && resumeMicFn) {
     restartAfterSpeechTimer = setTimeout(() => {
       restartAfterSpeechTimer = null;
@@ -7356,8 +6600,8 @@ export function speakAsSara(
       return;
     }
 
-    // Estritamente Sherpa LOCAL/OFFLINE (WASM pt_PT-dii-high.onnx).
-    // Nunca cai para voz remota, Edge/Gemini TTS ou motor padrão do Android.
+    // Estritamente motor do sistema Android selecionado (RHVoice ou SherpaTTS).
+    // Nunca cai para outro motor ou voz remota escondida.
     if (typeof Audio !== 'undefined') {
       pauseRecognitionForTtsFn?.();
       clearActiveVoiceBufferFn?.();
