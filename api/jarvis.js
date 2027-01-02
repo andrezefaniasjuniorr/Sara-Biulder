@@ -4,6 +4,7 @@ import {
   getGeminiClient,
   isAuthCredentialError,
   runJarvisAssistant,
+  searchGoogleImagesNode,
   searchYouTubeTrackNode,
   synthesizeSpeechNode,
   transcribeAudioNode,
@@ -37,6 +38,10 @@ export default async function handler(req, res) {
     if (req.body?.action === 'youtube_search') {
       const track = await searchYouTubeTrackNode(req.body?.query || '', req.body?.kind || 'music');
       return res.status(200).json({ track });
+    }
+    if (req.body?.action === 'google_images') {
+      const imgRes = await searchGoogleImagesNode(req.body?.query || '');
+      return res.status(200).json(imgRes);
     }
     if (req.body?.action === 'hud_live_feed') {
       const feed = await fetchHudLiveFeedNode();

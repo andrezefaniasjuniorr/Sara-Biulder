@@ -41,12 +41,12 @@ export const SARA_TEST_VOICE_PHRASE = 'Olá, sou a Sara. Estou aqui contigo, fal
  */
 export const SHERPA_TTS_FIXED_PROFILE = {
   model: 'pt_PT-dii-high.onnx',
-  preferredSpeakerOrder: ['dii', 'leticia', 'letícia'] as const,
-  noiseScale: 0.45,
-  noiseScaleW: 0.55,
-  defaultRate: 0.93,
-  defaultSmoothness: 0.65,
-  defaultVolume: 0.95,
+  preferredSpeakerOrder: ['leticia', 'letícia', 'dii', 'raquel', 'joana', 'ines', 'inês', 'maria'] as const,
+  noiseScale: 0.44,
+  noiseScaleW: 0.54,
+  defaultRate: 0.98,
+  defaultSmoothness: 0.72,
+  defaultVolume: 1.0,
 } as const;
 
 // Purga automática de caches antigas no telemóvel
@@ -3070,7 +3070,7 @@ export function setTtsApiKeyProvider(_fn: (() => string) | null): void {
 const MAX_TTS_BLOCKS_PER_TURN = 80;
 const TTS_FIRST_BLOCK_MAX_CHARS = 160;
 
-const VOICE_TUNING_STORAGE_KEY = 'sara_voice_tuning_v1';
+const VOICE_TUNING_STORAGE_KEY = 'sara_voice_tuning_v2';
 
 export interface VoiceTuningSettings {
   rate: number; // padrão 0.93 (calma e natural)
@@ -3085,13 +3085,16 @@ export interface VoiceTuningSettings {
 }
 
 export function getAutoPitchForVoiceName(voiceName?: string | null): number {
-  return 1.0;
+  const n = String(voiceName || '').toLowerCase();
+  if (/rhvoice|let[ií]cia/.test(n)) return 1.09;
+  if (/sherpa|piper|vits|\bdii\b/.test(n)) return 1.07;
+  return 1.08;
 }
 
 export function getVoiceTuningSettings(): VoiceTuningSettings {
   const fallback: VoiceTuningSettings = {
     rate: SHERPA_TTS_FIXED_PROFILE.defaultRate,
-    pitch: 1.0,
+    pitch: 1.08,
     pitchManuallySet: false,
     smoothness: SHERPA_TTS_FIXED_PROFILE.defaultSmoothness,
     volume: SHERPA_TTS_FIXED_PROFILE.defaultVolume,
@@ -3353,6 +3356,43 @@ export async function refreshDetectedSpeechVoices(
   return infoList;
 }
 
+const MALE_VOICE_NAME_RE =
+  /\b(male|masculin[oa]|homem|man|duarte|ant[oó]nio|daniel|pedro|ricardo|tiago|bruno|carlos|jo[aã]o|lucas|miguel|rafael|gustavo|andr[eé]|manuel|paulo|jorge|fernando|hugo|diogo|rui|rodrigo|henrique|gabriel|mateus|felipe|filipe|eduardo|s[eé]rgio|marcelo|marcos|nuno|evandro|alan|alex|francisco|david|tomas|tom[aá]s|p[eé]dro|j[uú]lio)\b/i;
+
+const FEMALE_VOICE_NAME_RE =
+  /\b(female|feminin[oa]|mulher|woman|let[ií]cia|dii|raquel|in[eê]s|joana|maria|sofia|ana|beatriz|camila|helena|fernanda|luciana|vit[oó]ria|mariana|carolina|catarina|marta|rita|j[uú]lia|clara|lara|alice|laura|patr[ií]cia|sara|sandra|isabel|m[oó]nica|teres[ai]|francisca|hel[oó]isa|yara|amanda|bruna|daniela|gabriela|juliana|renata|vanessa|bianca)\b/i;
+
+function rankPortugueseLangOrder(lang: string): number {
+  const norm = normalizeVoiceLangTag(lang);
+  if (norm.startsWith('pt-mz')) return 0; // 1.ª prioridade: Moçambique
+  if (norm.startsWith('pt-pt')) return 1; // 2.ª prioridade: Portugal
+  if (norm.startsWith('pt-br')) return 2; // 3.ª prioridade: Brasil
+  if (norm.startsWith('pt')) return 3;
+  return 99;
+}
+
+function scoreFemininePortugueseVoice(v: SpeechSynthesisVoice): number {
+  const name = String(v.name || '');
+  const langRank = rankPortugueseLangOrder(v.lang);
+  let score = (4 - Math.min(4, langRank)) * 100;
+  if (v.localService) score += 25;
+  if (FEMALE_VOICE_NAME_RE.test(name)) score += 60;
+  if (/\bdii\b/i.test(name)) score += 35;
+  if (/let[ií]cia/i.test(name)) score += 35;
+  if (/neural|natural|enhanced|high|premium/i.test(name)) score += 20;
+  if (MALE_VOICE_NAME_RE.test(name)) score -= 500;
+  return score;
+}
+
+function pickBestFeminineVoice(pool: SpeechSynthesisVoice[]): SpeechSynthesisVoice {
+  const nonMale = pool.filter((v) => !MALE_VOICE_NAME_RE.test(v.name || ''));
+  const usable = nonMale.length > 0 ? nonMale : pool;
+  const sorted = [...usable].sort(
+    (a, b) => scoreFemininePortugueseVoice(b) - scoreFemininePortugueseVoice(a)
+  );
+  return sorted[0];
+}
+
 function getEngineMatchInfo(
   mode: VoiceEngineMode,
   providedVoices?: SpeechSynthesisVoice[]
@@ -3388,12 +3428,8 @@ function getEngineMatchInfo(
   if (candidates.length > 0) {
     const localCandidates = candidates.filter((v) => v.localService);
     const pool = localCandidates.length > 0 ? localCandidates : candidates;
-    const preferred =
-      mode === 'rhvoice'
-        ? pool.find((v) => /let[ií]cia/i.test(v.name)) || pool[0]
-        : pool.find((v) => /\bdii\b/i.test(v.name)) ||
-          pool.find((v) => !/male|duarte|antonio|antónio|daniel|pedro/i.test(v.name)) ||
-          pool[0];
+    // Prioriza sempre vozes femininas na ordem pt-MZ -> pt-PT -> pt-BR -> pt
+    const preferred = pickBestFeminineVoice(pool);
     return { matchedVoice: preferred, detectedEngine: mode, listEmpty: false, warning: null };
   }
 
@@ -3669,63 +3705,29 @@ function getAllSpeechVoicesSafe(): SpeechSynthesisVoice[] {
 }
 
 function pickPreferredVoiceFromList(pool: SpeechSynthesisVoice[]): SpeechSynthesisVoice {
-  // Prioriza SEMPRE vozes GRATUITAS LOCAIS/OFFLINE instaladas no telemóvel (localService === true)
-  // para evitar apps externas/vozes remotas que possam injetar avisos de assinatura/Google Play.
   const localPool = pool.filter((v) => v.localService);
   const activePool = localPool.length > 0 ? localPool : pool;
-
-  const sherpaDii = activePool.find((v) => /\bdii\b/i.test(v.name));
-  if (sherpaDii) return sherpaDii;
-
-  const sherpaOther = activePool.find(
-    (v) => /sherpa|piper|vits/i.test(v.name) && !/male|duarte|antonio|antónio|daniel|pedro/i.test(v.name)
-  );
-  if (sherpaOther) return sherpaOther;
-
-  const rhvoiceLeticia = activePool.find((v) => /let[ií]cia/i.test(v.name));
-  if (rhvoiceLeticia) return rhvoiceLeticia;
-
-  const rhvoiceAny = activePool.find((v) => /rhvoice/i.test(v.name));
-  if (rhvoiceAny) return rhvoiceAny;
-
-  const googleFemale = activePool.find(
-    (v) =>
-      /google/i.test(v.name) &&
-      !/male|duarte|antonio|antónio|daniel|pedro/i.test(v.name)
-  );
-  if (googleFemale) return googleFemale;
-
-  const preferredFemale = activePool.find((v) =>
-    /maria|joana|luciana|vitoria|vitória|camila|ines|inês|fernanda|helena|female/i.test(
-      v.name
-    )
-  );
-  if (preferredFemale) return preferredFemale;
-
-  const nonMale = activePool.find(
-    (v) => !/duarte|antonio|antónio|daniel|pedro|ricardo|tiago|male/i.test(v.name)
-  );
-  return nonMale || activePool[0];
+  return pickBestFeminineVoice(activePool);
 }
 
 function selectFreshNativeVoice(providedVoices?: SpeechSynthesisVoice[]): {
   voices: SpeechSynthesisVoice[];
   ptVoices: SpeechSynthesisVoice[];
   voice: SpeechSynthesisVoice | null;
-  tier: 'pt-BR' | 'pt-PT' | 'pt' | 'other' | 'none';
+  tier: 'pt-MZ' | 'pt-PT' | 'pt-BR' | 'pt' | 'other' | 'none';
   hasPt: boolean;
 } {
-  // Relê sempre getVoices() fresco — zero cache de lista antiga
+  // Relê sempre getVoices() fresco — ordem obrigatória: pt-MZ -> pt-PT -> pt-BR -> pt
   const voices = providedVoices ?? getAllSpeechVoicesSafe();
   const ptVoices = voices.filter((v) => normalizeVoiceLangTag(v.lang).startsWith('pt'));
 
-  const ptBrVoices = ptVoices.filter((v) => normalizeVoiceLangTag(v.lang).startsWith('pt-br'));
-  if (ptBrVoices.length > 0) {
+  const ptMzVoices = ptVoices.filter((v) => normalizeVoiceLangTag(v.lang).startsWith('pt-mz'));
+  if (ptMzVoices.length > 0) {
     return {
       voices,
       ptVoices,
-      voice: pickPreferredVoiceFromList(ptBrVoices),
-      tier: 'pt-BR',
+      voice: pickPreferredVoiceFromList(ptMzVoices),
+      tier: 'pt-MZ',
       hasPt: true,
     };
   }
@@ -3741,6 +3743,17 @@ function selectFreshNativeVoice(providedVoices?: SpeechSynthesisVoice[]): {
     };
   }
 
+  const ptBrVoices = ptVoices.filter((v) => normalizeVoiceLangTag(v.lang).startsWith('pt-br'));
+  if (ptBrVoices.length > 0) {
+    return {
+      voices,
+      ptVoices,
+      voice: pickPreferredVoiceFromList(ptBrVoices),
+      tier: 'pt-BR',
+      hasPt: true,
+    };
+  }
+
   if (ptVoices.length > 0) {
     return {
       voices,
@@ -3751,12 +3764,11 @@ function selectFreshNativeVoice(providedVoices?: SpeechSynthesisVoice[]): {
     };
   }
 
-  // Sem voz pt: ordem explícita -> só depois outras vozes do sistema
   if (voices.length > 0) {
     return {
       voices,
       ptVoices: [],
-      voice: voices[0],
+      voice: pickBestFeminineVoice(voices),
       tier: 'other',
       hasPt: false,
     };
@@ -3873,7 +3885,12 @@ async function speakStrictSystemEngineSentence(
   targetMode: 'rhvoice' | 'sherpa',
   isStillActive: () => boolean,
   onPlaybackState?: (playing: boolean) => void,
-  meta?: { source?: SpeechSource; responseId?: string }
+  meta?: {
+    source?: SpeechSource;
+    responseId?: string;
+    cachedVoices?: SpeechSynthesisVoice[];
+    isFirstInTurn?: boolean;
+  }
 ): Promise<{ played: boolean; reason: string }> {
   if (typeof window === 'undefined' || !('speechSynthesis' in window) || !isStillActive()) {
     return { played: false, reason: 'speechSynthesis-unavailable' };
@@ -3887,7 +3904,11 @@ async function speakStrictSystemEngineSentence(
     return { played: false, reason: 'blocked-or-empty-text' };
   }
 
-  const voices = await waitForSpeechVoices(3500);
+  // Resolve vozes UMA vez por resposta (evita pausas de 3,5s entre frases!)
+  const voices =
+    meta?.cachedVoices && meta.cachedVoices.length >= 0
+      ? meta.cachedVoices
+      : await waitForSpeechVoices(1200);
   if (!isStillActive()) {
     return { played: false, reason: 'cancelled' };
   }
@@ -3928,8 +3949,11 @@ async function speakStrictSystemEngineSentence(
   const voiceLogLabel = selectedVoice ? selectedVoice.name : 'padrão Android (lista vazia)';
   const isLocal = selectedVoice ? Boolean(selectedVoice.localService) : true;
   const tuning = getVoiceTuningSettings();
-  const safeRate = Math.max(0.7, Math.min(1.3, tuning.rate));
-  const safePitch = tuning.pitchManuallySet ? tuning.pitch : 1.0;
+  const safeRate = Math.max(0.75, Math.min(1.25, tuning.rate));
+  const autoPitch = getAutoPitchForVoiceName(selectedVoice?.name || targetMode);
+  const safePitch = tuning.pitchManuallySet
+    ? Math.max(0.85, Math.min(1.3, tuning.pitch))
+    : autoPitch;
 
   ttsLastEngine = targetMode;
   ttsLastVoiceUsed = voiceLogLabel;
@@ -4069,14 +4093,14 @@ async function speakStrictSystemEngineSentence(
       }
     });
 
-  // Garante fila limpa antes de falar (sem fila duplicada!)
-  if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+  // Só cancela fila antiga na 1.ª frase de uma nova resposta (zero pausas entre frases seguidas!)
+  if (meta?.isFirstInTurn !== false && (window.speechSynthesis.speaking || window.speechSynthesis.pending)) {
     try {
       window.speechSynthesis.cancel();
     } catch {
       // ignore
     }
-    await new Promise((r) => setTimeout(r, 90));
+    await new Promise((r) => setTimeout(r, 35));
   }
 
   let res = await attemptOnce(1);
@@ -4087,13 +4111,8 @@ async function speakStrictSystemEngineSentence(
     res.reason !== 'interrupted' &&
     res.reason !== 'cancelled'
   ) {
-    // 1 retry no MESMO motor, MESMA voz e MESMO idioma (nunca troca de motor!)
-    try {
-      window.speechSynthesis.cancel();
-    } catch {
-      // ignore
-    }
-    await new Promise((r) => setTimeout(r, 220));
+    // 1 retry rápido no MESMO motor e MESMA voz; se falhar, continua para a próxima frase sem travar!
+    await new Promise((r) => setTimeout(r, 80));
     if (isStillActive()) {
       res = await attemptOnce(2);
     }
@@ -4102,7 +4121,7 @@ async function speakStrictSystemEngineSentence(
 }
 
 function splitSpeechIntoQueuedBlocks(fullText: string): string[] {
-  const shortPhrases = splitIntoShortNaturalPhrases(fullText, 128);
+  const shortPhrases = splitIntoShortNaturalPhrases(fullText, 115);
   if (shortPhrases.length === 0) return [];
   const blocks: string[] = [];
   for (const phrase of shortPhrases) {
@@ -4272,10 +4291,16 @@ function createServerAudioStreamingSession(
     void runPump();
   };
 
+  let sessionVoicesCache: SpeechSynthesisVoice[] | null = null;
+  let playedFirstInSession = false;
+
   const runPump = async () => {
     if (pumpRunning) return;
     pumpRunning = true;
     try {
+      if (sessionVoicesCache === null) {
+        sessionVoicesCache = await waitForSpeechVoices(1200);
+      }
       while (isStillActive() && queue.length > 0) {
         const item = queue.shift()!;
         lockSpeechMode();
@@ -4284,17 +4309,26 @@ function createServerAudioStreamingSession(
         recordSpokenEcho(item.text);
         notifyTtsDiagnosticListeners();
 
+        const isFirst = !playedFirstInSession;
+        playedFirstInSession = true;
+
         const sysRes = await speakStrictSystemEngineSentence(
           item.text,
           sessionEngineMode,
           isStillActive,
           handleRealPlaybackState,
-          { source: mySource, responseId: myResponseId }
+          {
+            source: mySource,
+            responseId: myResponseId,
+            cachedVoices: sessionVoicesCache || undefined,
+            isFirstInTurn: isFirst,
+          }
         );
         if (!sysRes.played && sysRes.reason === 'engine-mismatch') {
           queue.length = 0;
           break;
         }
+        // Se uma frase falhar por outro motivo, continua imediatamente para a próxima sem travar!
       }
     } finally {
       pumpRunning = false;

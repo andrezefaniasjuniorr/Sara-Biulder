@@ -335,6 +335,14 @@ export interface JarvisConversationEntry {
   previewEverydayExample?: string;
   previewQuickQuestion?: string;
   generatedDocument?: AdaptiveDocumentBlueprint;
+  webImages?: Array<{
+    imageUrl: string;
+    thumbnailUrl?: string;
+    sourceUrl: string;
+    title: string;
+    sourceDomain?: string;
+  }>;
+  webImagesNotice?: string;
 }
 
 export type JarvisDomainTopic =
@@ -407,7 +415,8 @@ export interface JarvisActionPayload {
     | 'toggle_focus'
     | 'switch_mode'
     | 'build_in_builder'
-    | 'generate_image';
+    | 'generate_image'
+    | 'show_google_image';
   prompt?: string;
   style?: string;
   goal?: string;

@@ -2590,6 +2590,98 @@ export async function searchYouTubeTrack(
   return null;
 }
 
+export interface WebImageSearchResult {
+  images: Array<{
+    imageUrl: string;
+    thumbnailUrl?: string;
+    sourceUrl: string;
+    title: string;
+    sourceDomain?: string;
+  }>;
+  provider: string;
+  notice: string;
+}
+
+export async function searchGoogleImages(query: string): Promise<WebImageSearchResult> {
+  const clean = String(query || '').trim();
+  if (!clean) return { images: [], provider: 'none', notice: '' };
+  try {
+    const resp = await fetch('/api/jarvis', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'google_images', query: clean }),
+    });
+    if (resp.ok) {
+      const json = await resp.json();
+      if (Array.isArray(json?.images) && json.images.length > 0) {
+        return {
+          images: json.images,
+          provider: String(json.provider || 'google'),
+          notice: String(json.notice || ''),
+        };
+      }
+    }
+  } catch {
+    // silêncio sem travar a Sara
+  }
+  return { images: [], provider: 'none', notice: '' };
+}
+
+export function inferGoogleImageQuery(
+  userText: string,
+  actions?: JarvisActionPayload[]
+): string | null {
+  const explicit = actions?.find((a) => a.type === 'show_google_image' && (a.query || a.title));
+  if (explicit) {
+    return String(explicit.query || explicit.title || '').trim() || null;
+  }
+
+  // Não duplica se a resposta já está a gerar imagem AI ou a abrir vídeo/música/mapa/cálculo
+  if (
+    actions?.some((a) =>
+      ['generate_image', 'play_music', 'play_video', 'show_math', 'show_chart', 'show_quiz'].includes(
+        a.type
+      )
+    )
+  ) {
+    return null;
+  }
+
+  const raw = String(userText || '')
+    .replace(/^(?:(?:ei|ol[aá]|oi|hey|ok)\s+)?s[aá]r[aá]h?[,\s.:;-]+/i, '')
+    .replace(/[?!.]+$/g, '')
+    .trim();
+  if (!raw || raw.length < 3) return null;
+
+  // Padrões comuns onde o utilizador pergunta sobre algo visual (pessoa, lugar, produto, animal, carro, etc.)
+  const patterns: RegExp[] = [
+    /(?:mostra(?:-me)?|quero\s+ver|manda(?:-me)?)\s+(?:uma\s+|a\s+)?(?:foto|imagem|fotografia)\s+(?:de|do|da|dos|das)\s+(.+)/i,
+    /^(?:foto|imagem|fotografia)\s+(?:de|do|da|dos|das)\s+(.+)/i,
+    /^(?:quem\s+(?:[eé]|foi))\s+(?:o|a)?\s*(.+)/i,
+    /^(?:como\s+[eé]|qual\s+[eé]\s+o\s+aspeto\s+(?:de|do|da)|parece\s+como)\s+(?:o|a|um|uma)?\s*(.+)/i,
+    /^(?:o\s+que\s+[eé]|fala(?:-me)?\s+sobre)\s+(?:um|uma|o|a)\s+(.+)/i,
+  ];
+
+  for (const re of patterns) {
+    const m = raw.match(re);
+    if (m && m[1]) {
+      const candidate = m[1].trim();
+      // Ignora conceitos puramente abstratos / comandos / cumprimentos
+      if (
+        candidate.length < 3 ||
+        candidate.length > 75 ||
+        /^(isto|isso|aquilo|tudo|horas|dia|tempo|clima|temperatura|piada|amor|vida|saude|saúde|dinheiro|codigo|código|matematica|matemática|equacao|equação|lei\s+de\s+ohm|javascript|python|html|css|react|youtube|google|whatsapp)$/i.test(
+          candidate
+        )
+      ) {
+        return null;
+      }
+      return candidate;
+    }
+  }
+  return null;
+}
+
 function mapWeatherCodeToCondition(code: number, isDay?: boolean): string {
   if (code === 0) return isDay === false ? 'Noite limpa' : 'Sol limpo';
   if (code === 1) return isDay === false ? 'Céu pouco nublado' : 'Predomínio de sol';

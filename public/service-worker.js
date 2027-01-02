@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sara-os-v4';
+const CACHE_NAME = 'sara-os-v5';
 const STATIC_ASSETS = [
   '/',
   '/index.html',

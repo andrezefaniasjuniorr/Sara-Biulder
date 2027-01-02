@@ -26,6 +26,7 @@ import {
   runJarvisAssistant,
   runMissionPlan,
   runSaraConversation,
+  searchGoogleImagesNode,
   searchYouTubeTrackNode,
   shouldEnableGoogleSearchForPrompt,
   streamSaraConversation,
@@ -454,6 +455,10 @@ async function startServer() {
           req.body?.kind || 'music'
         );
         return res.json({ track });
+      }
+      if (req.body?.action === 'google_images') {
+        const imgRes = await searchGoogleImagesNode(req.body?.query || '');
+        return res.json(imgRes);
       }
       if (req.body?.action === 'hud_live_feed') {
         const feed = await fetchHudLiveFeedNode();

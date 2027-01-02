@@ -72,20 +72,27 @@ export function extractWakeWordAndRemainder(text: string): {
   const raw = String(text || '').trim();
   if (!raw) return { matched: false, remainder: '', wakeOnly: false };
   const cleaned = raw.replace(/^[,\s.!?;:]+/, '');
-  // Aceita formas naturais em português: "Sara...", "ó Sara...", "ei Sara...", "oi Sara...", "olha Sara...", "ouve Sara..."
-  const prefixRe = /^(?:[oó]|ei|oi|ol[aá]|olha|ouve|hey|ok|fala|diz(?:\s+a[ií])?)?\s*sara\b[\s,.:;!?-]*/i;
-  const prefixMatch = cleaned.match(prefixRe);
-  if (prefixMatch) {
-    const remainder = cleaned.slice(prefixMatch[0].length).trim();
-    return { matched: true, remainder, wakeOnly: remainder.length === 0 };
+
+  // Aceita "sara", "sarah" ou "zara" (com ou sem acento) em qualquer parte da frase: início, meio ou fim.
+  const wakeTokenRe = /(?:^|[\s,.;:!?()\-])(?:(?:[oó]|ei|oi|ol[aá]|olha|ouve|hey|ok|fala|diz(?:\s+a[ií])?)\s+)?(?:s[aá]r[aá]h?|z[aá]ra)(?=$|[\s,.;:!?()\-])/i;
+  if (!wakeTokenRe.test(cleaned)) {
+    return { matched: false, remainder: cleaned, wakeOnly: false };
   }
-  // Também deteta vocativo curto no final: "que horas são, Sara?"
-  const suffixRe = /[\s,]+sara[\s.!?]*$/i;
-  if (suffixRe.test(cleaned)) {
-    const remainder = cleaned.replace(suffixRe, '').trim();
-    return { matched: true, remainder, wakeOnly: remainder.length === 0 };
-  }
-  return { matched: false, remainder: cleaned, wakeOnly: false };
+
+  // Remove a chamada mantendo o pedido completo intacto (inclusive se "Sara" estiver no meio ou no fim).
+  const stripped = cleaned
+    .replace(/^\s*(?:(?:[oó]|ei|oi|ol[aá]|olha|ouve|hey|ok|fala|diz(?:\s+a[ií])?)\s+)?(?:s[aá]r[aá]h?|z[aá]ra)\b[\s,.:;!?-]*/i, '')
+    .replace(/[\s,]+(?:s[aá]r[aá]h?|z[aá]ra)[\s.!?]*$/i, '')
+    .replace(/[\s,]+(?:s[aá]r[aá]h?|z[aá]ra)[\s,]+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s,.:;-]+|[\s,;:]+$/g, '')
+    .trim();
+
+  return {
+    matched: true,
+    remainder: stripped,
+    wakeOnly: stripped.length === 0,
+  };
 }
 
 export function isNaturalStopPhrase(text: string): boolean {

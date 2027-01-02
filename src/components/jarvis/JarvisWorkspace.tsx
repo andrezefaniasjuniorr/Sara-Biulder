@@ -95,6 +95,7 @@ import {
   readSyncSystemTelemetry,
   recordTurnLatency,
   sanitizeAssistantPlainText,
+  inferGoogleImageQuery,
   saveJarvisAgenda,
   saveJarvisAlarms,
   saveJarvisConversation,
@@ -102,6 +103,7 @@ import {
   saveJarvisMemory,
   saveJarvisPlaylist,
   saveJarvisTasks,
+  searchGoogleImages,
   searchYouTubeTrack,
   subscribeTurnLatencyLogs,
   updateLatestImageLatency,
@@ -115,6 +117,7 @@ import {
 } from '../../services/firebaseService';
 import { evaluateNonOwnerGuard } from '../../services/authService';
 import { GeneratedChatImageCard } from '../GeneratedChatImageCard';
+import { WebImageResultCard } from './WebImageResultCard';
 import {
   buildParallelImageExplanationSpeech,
   downloadImageDataUrl,
@@ -1143,12 +1146,28 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
   const localDirInputRef = useRef<HTMLInputElement | null>(null);
   const localCatInputRef = useRef<HTMLInputElement | null>(null);
   const localMusicInputRef = useRef<HTMLInputElement | null>(null);
+  const localMusicFolderInputRef = useRef<HTMLInputElement | null>(null);
   const localVideoInputRef = useRef<HTMLInputElement | null>(null);
   const localImageInputRef = useRef<HTMLInputElement | null>(null);
   const localDocInputRef = useRef<HTMLInputElement | null>(null);
   const localAllInputRef = useRef<HTMLInputElement | null>(null);
   const pendingLocalCommandRef = useRef<(() => Promise<void>) | null>(null);
   const prevOnlineRef = useRef<boolean>(typeof navigator !== 'undefined' ? navigator.onLine : true);
+  const [wakeWordActive, setWakeWordActive] = useState(false);
+  const wakeIndicatorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const triggerWakeWordIndicator = useCallback(() => {
+    setWakeWordActive(true);
+    if (wakeIndicatorTimerRef.current) clearTimeout(wakeIndicatorTimerRef.current);
+    wakeIndicatorTimerRef.current = setTimeout(() => {
+      wakeIndicatorTimerRef.current = null;
+      setWakeWordActive(false);
+    }, 6500);
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (wakeIndicatorTimerRef.current) clearTimeout(wakeIndicatorTimerRef.current);
+    };
+  }, []);
 
   const recentUserUtterancesRef = useRef<string[]>(
     initialBundle.conversation
@@ -2265,17 +2284,20 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
     }
   }, [grantLocalPermissionInternal, onNotify, session.userId]);
 
-  const handleLocalFileInputChange = useCallback(
+      const handleLocalFileInputChange = useCallback(
     async (
       e: React.ChangeEvent<HTMLInputElement>,
       folderHint?: string,
       buttonUsed = 'Todos os ficheiros',
-      requestedType = '*/*'
+      requestedType = '*/*',
+      audioOnly = false
     ) => {
       const list = e.target.files;
       if (!list || list.length === 0) return;
       const rawArr = Array.from(list);
-      const snap = await indexSelectedFileList(list, session.userId, session.isGuest, folderHint);
+      const snap = await indexSelectedFileList(list, session.userId, session.isGuest, folderHint, {
+        audioOnly,
+      });
       e.target.value = '';
       const audioCount = snap.files.filter((f) => f.kind === 'music' || f.kind === 'audio').length;
       const videoCount = snap.files.filter((f) => f.kind === 'video').length;
@@ -2302,7 +2324,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           kind: 'local_browser',
           title: `Biblioteca Local · ${snap.folderLabel}`,
           filter:
-            buttonUsed === 'Músicas'
+            buttonUsed === 'Músicas' || buttonUsed === 'Pasta de Músicas'
               ? 'music'
               : buttonUsed === 'Vídeos'
               ? 'video'
@@ -3972,16 +3994,17 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         return;
       }
 
-      // Gate "SARA" para voz: fora da janela ativa (~25s), ignora ruído/conversa paralela sem chamar o nome dela
+      // Palavra de ativação OBRIGATÓRIA ("Sara", "Sarah" ou "Zara" em qualquer parte da frase)
+      // Vale para o dono e para qualquer outro utilizador. Sem "Sara", ignora totalmente e continua a ouvir.
       let wakeStrippedRaw = rawClean;
       if (source === 'voice' && !docToSend && !isCallMode && !isSaraSilenced) {
         const wakeInfo = extractWakeWordAndRemainder(rawClean);
-        const withinActiveWindow = Date.now() < conversationActiveUntilRef.current;
-        if (!wakeInfo.matched && !withinActiveWindow) {
+        if (!wakeInfo.matched) {
           return;
         }
+        triggerWakeWordIndicator();
         conversationActiveUntilRef.current = Date.now() + 25000;
-        if (wakeInfo.matched && wakeInfo.remainder) {
+        if (wakeInfo.remainder) {
           wakeStrippedRaw = wakeInfo.remainder;
         }
       } else {
@@ -4298,45 +4321,108 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
 
         if (webCmd) {
           if (source === 'text') setInputText('');
-          let finalUrl = webCmd.url;
-          let spokenConfirm = webCmd.confirmSpoken;
-          let searchDone = false;
-          let chosenVideo: string | undefined;
 
+          // MÚSICA / VÍDEO DO YOUTUBE SEMPRE DENTRO DO LEITOR INCORPORADO DA SARA (nunca abre outra aba!)
           if (webCmd.target === 'youtube' && webCmd.query && webCmd.intent === 'open_search') {
-            try {
-              const kindPref = /\b(?:video|vídeo|clipe)\b/i.test(clean) ? 'video' : 'music';
-              const tr = await searchYouTubeTrack(webCmd.query, kindPref);
-              searchDone = Boolean(tr?.videoId);
-              if (tr?.videoId) {
-                chosenVideo = `${tr.title} (${tr.videoId})`;
-                finalUrl = `https://www.youtube.com/watch?v=${tr.videoId}`;
-                spokenConfirm = `Abri ${tr.title} no YouTube.`;
+            const explicitYoutube = /\byoutube\b/i.test(clean);
+            const audioPoolLocal = localFiles.filter((f) => f.kind === 'music' || f.kind === 'audio');
+            if (!explicitYoutube && audioPoolLocal.length > 0 && !/\b(?:video|vídeo|clipe)\b/i.test(clean)) {
+              const localMatches = searchLocalFiles(audioPoolLocal, { query: webCmd.query });
+              if (localMatches.length > 0) {
+                const spokenLocal = await openLocalFileOnStage(localMatches[0], audioPoolLocal);
+                speakAsSara(spokenLocal, voiceEnabled, { level: 'short', forceSpeak: true });
+                return;
               }
-            } catch {
-              searchDone = false;
             }
+
+            const kindPref: 'music' | 'video' = /\b(?:video|vídeo|clipe)\b/i.test(clean)
+              ? 'video'
+              : 'music';
+            const nowYt = getMaputoNowParts().timeHHmm;
+            let tr: JarvisTrack | null = null;
+            try {
+              tr = await searchYouTubeTrack(webCmd.query, kindPref);
+            } catch {
+              tr = null;
+            }
+
+            if (tr && tr.videoId) {
+              const finalTrack: JarvisTrack = {
+                ...tr,
+                watchUrl: tr.watchUrl || `https://www.youtube.com/watch?v=${tr.videoId}`,
+                source: 'youtube',
+              };
+              setPlaylist((prev) => [finalTrack, ...prev.filter((p) => p.id !== finalTrack.id)]);
+              setCurrentTrackIndex(0);
+              setMediaPaused(false);
+              setStageContent({
+                id: `stg_${kindPref}_${Date.now()}`,
+                kind: kindPref,
+                title: finalTrack.title,
+                track: finalTrack,
+              });
+              const spokenPlay = `Já pus ${finalTrack.title} a tocar aqui dentro da Sara.`;
+              recordWebActionLog({
+                intent: kindPref === 'video' ? 'play_video_embedded' : 'play_music_embedded',
+                query: webCmd.query,
+                url: finalTrack.watchUrl || '',
+                blocked: false,
+                searchDone: true,
+                chosenVideo: `${finalTrack.title} (${finalTrack.videoId})`,
+                panelOpened: true,
+                note: 'Reproduzido no leitor YouTube incorporado dentro da Sara',
+              });
+              setConversation((prev) => [
+                ...prev.slice(-26),
+                ...(source === 'text'
+                  ? [{ id: `usr_yt_${Date.now()}`, sender: 'user' as const, text: clean, timestamp: nowYt }]
+                  : []),
+                {
+                  id: `sara_yt_${Date.now()}`,
+                  sender: 'sara',
+                  text: spokenPlay,
+                  timestamp: nowYt,
+                },
+              ]);
+              speakAsSara(spokenPlay, voiceEnabled, { level: 'short', forceSpeak: true });
+              return;
+            }
+
+            const notFoundMsg = `Não consegui carregar "${webCmd.query}" agora no leitor da Sara. Verifica a ligação e tenta de novo.`;
+            setConversation((prev) => [
+              ...prev.slice(-26),
+              ...(source === 'text'
+                ? [{ id: `usr_ytf_${Date.now()}`, sender: 'user' as const, text: clean, timestamp: nowYt }]
+                : []),
+              {
+                id: `sara_ytf_${Date.now()}`,
+                sender: 'sara',
+                text: notFoundMsg,
+                timestamp: nowYt,
+              },
+            ]);
+            speakAsSara(notFoundMsg, voiceEnabled, { level: 'short', forceSpeak: true });
+            return;
           }
 
+          const finalUrl = webCmd.url;
+          const spokenConfirm = webCmd.confirmSpoken;
           const openRes = tryOpenExternalUrl(finalUrl);
           recordWebActionLog({
             intent: webCmd.intent,
             query: webCmd.query,
             url: finalUrl,
             blocked: openRes.blocked,
-            searchDone,
-            chosenVideo,
+            searchDone: false,
             panelOpened: false,
             note: openRes.blocked
               ? 'Popup bloqueado pelo navegador — botão Abrir exibido'
-              : chosenVideo
-              ? `Vídeo direto aberto (${chosenVideo})`
               : `Aberto em nova aba (${webCmd.label})`,
           });
           const nowWeb = getMaputoNowParts().timeHHmm;
           const displayMsg = openRes.opened
             ? spokenConfirm
-            : `O navegador bloqueou a abertura automática. Toca em "Abrir" para ir para ${chosenVideo ? `${chosenVideo} no YouTube` : `${webCmd.label}${webCmd.query ? ` (${webCmd.query})` : ''}`}.`;
+            : `O navegador bloqueou a abertura automática. Toca em "Abrir" para ir para ${webCmd.label}${webCmd.query ? ` (${webCmd.query})` : ''}.`;
           setConversation((prev) => [
             ...prev.slice(-26),
             ...(source === 'text'
@@ -4348,11 +4434,10 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               text: displayMsg,
               timestamp: nowWeb,
               webActionUrl: finalUrl,
-              webActionLabel: chosenVideo ? `Abrir vídeo no YouTube` : `Abrir ${webCmd.label}`,
+              webActionLabel: `Abrir ${webCmd.label}`,
               webActionBlocked: openRes.blocked,
             },
           ]);
-          // Nunca diz que abriu se o navegador bloqueou!
           speakAsSara(
             openRes.opened
               ? spokenConfirm
@@ -5002,6 +5087,24 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         latencyRecordIdRef: parallelLatencyRef,
       });
 
+      const textWebImgQuery = inferGoogleImageQuery(userLabel, res.actions);
+      if (textWebImgQuery && navigator.onLine) {
+        void searchGoogleImages(textWebImgQuery).then((imgRes) => {
+          if (imgRes.images.length === 0) return;
+          setConversation((prev) =>
+            prev.map((item) =>
+              item.id === saraEntryId
+                ? {
+                    ...item,
+                    webImages: imgRes.images,
+                    webImagesNotice: imgRes.notice || undefined,
+                  }
+                : item
+            )
+          );
+        });
+      }
+
       if (pendingResearchAction) {
         void (async () => {
           const { researchRealDiagramOnline } = await import('../../services/diagramResearchService');
@@ -5301,6 +5404,12 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
       const upsertUserTranscriptBubble = (partialText: string) => {
         const cleanPartial = partialText.trim();
         if (!cleanPartial || wakeRejected) return;
+        const partialWake = extractWakeWordAndRemainder(cleanPartial);
+        if (!partialWake.matched) {
+          // Não mostra bolha nem sinal enquanto "Sara" não for detetada no áudio
+          return;
+        }
+        triggerWakeWordIndicator();
         const nowT = new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' });
         if (!userMsgId) {
           userMsgId = `usr_v_${Date.now()}`;
@@ -5332,9 +5441,9 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           conversationActiveUntilRef.current = Date.now() + 25000;
           return;
         }
+        // Palavra de ativação OBRIGATÓRIA ("Sara", "Sarah" ou "Zara" em qualquer parte da frase)
         const wakeInfo = extractWakeWordAndRemainder(cleanTr);
-        const withinActiveWindow = Date.now() < conversationActiveUntilRef.current;
-        if (!wakeInfo.matched && !withinActiveWindow) {
+        if (!wakeInfo.matched) {
           wakeRejected = true;
           abortCtrl.abort();
           speechSession?.abort();
@@ -5345,6 +5454,7 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
           }
           return;
         }
+        triggerWakeWordIndicator();
         conversationActiveUntilRef.current = Date.now() + 25000;
         committedTranscript = cleanTr;
         if (!transcriptCommitted) {
@@ -5588,6 +5698,24 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
         skipGenerateImage: parallelImgLaunched,
         latencyRecordIdRef: parallelLatencyRef,
       });
+
+      const voiceWebImgQuery = inferGoogleImageQuery(userLabel, res.actions);
+      if (voiceWebImgQuery && navigator.onLine) {
+        void searchGoogleImages(voiceWebImgQuery).then((imgRes) => {
+          if (imgRes.images.length === 0) return;
+          setConversation((prev) =>
+            prev.map((item) =>
+              item.id === saraEntryId
+                ? {
+                    ...item,
+                    webImages: imgRes.images,
+                    webImagesNotice: imgRes.notice || undefined,
+                  }
+                : item
+            )
+          );
+        });
+      }
 
       if (pendingResearchAction) {
         void (async () => {
@@ -6967,13 +7095,33 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                         </button>
                       )}
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const input = localMusicFolderInputRef.current;
+                        const supportsFolder =
+                          typeof document !== 'undefined' &&
+                          ('webkitdirectory' in document.createElement('input'));
+                        if (input && supportsFolder) {
+                          input.click();
+                        } else if (localMusicInputRef.current) {
+                          onNotify('O teu navegador não suporta seletor de pasta — seleciona várias músicas de uma vez.');
+                          localMusicInputRef.current.click();
+                        }
+                      }}
+                      className="w-full py-2.5 px-3 rounded-xl bg-emerald-500/25 border border-emerald-400/70 text-emerald-50 text-xs font-bold flex items-center justify-center gap-2 hover:bg-emerald-500/35 transition cursor-pointer"
+                    >
+                      <FolderOpen className="w-4 h-4" />
+                      <span>Importar pasta de músicas</span>
+                    </button>
+
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
                       <button
                         type="button"
                         onClick={() => {
                           void grantLocalPermissionInternal('music');
                         }}
-                        className="py-2 px-2 rounded-xl bg-emerald-500/25 border border-emerald-400/60 text-emerald-100 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                        className="py-2 px-2 rounded-xl bg-emerald-500/15 border border-emerald-400/45 text-emerald-100 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
                       >
                         <Music2 className="w-3.5 h-3.5" />
                         <span>Músicas</span>
@@ -7029,6 +7177,42 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                         Biblioteca ({localFiles.length})
                       </button>
                     </div>
+
+                    {/* Lista visível das músicas importadas localmente (IndexedDB) */}
+                    {(() => {
+                      const importedSongs = localFiles.filter(
+                        (f) => f.kind === 'music' || f.kind === 'audio'
+                      );
+                      if (importedSongs.length === 0) return null;
+                      return (
+                        <div className="pt-2 space-y-1 max-h-52 overflow-y-auto sara-scroll">
+                          <div className="text-[10px] font-mono uppercase tracking-wider text-emerald-300">
+                            Músicas importadas ({importedSongs.length})
+                          </div>
+                          {importedSongs.map((song) => (
+                            <button
+                              key={song.id}
+                              type="button"
+                              onClick={() => {
+                                void openLocalFileOnStage(song, importedSongs);
+                                updatePanelOpen(false);
+                              }}
+                              className="w-full p-2 rounded-xl bg-[#071126] border border-emerald-500/25 hover:border-emerald-400 text-left flex items-center gap-2 transition cursor-pointer"
+                            >
+                              <Music2 className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                              <div className="min-w-0 flex-1">
+                                <div className="text-[11px] font-semibold text-white truncate">
+                                  {song.name.replace(/\.[^.]+$/, '')}
+                                </div>
+                                <div className="text-[9.5px] text-slate-400 truncate">
+                                  {song.folderPath || 'Músicas'} • {song.extension.toUpperCase()}
+                                </div>
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               )}
@@ -8158,6 +8342,13 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                     </div>
                   )}
 
+                  {wakeWordActive && !isSaraSpeaking && !isThinking && (
+                    <div className="mt-2 px-3 py-1 rounded-full bg-cyan-500/20 border border-cyan-300/70 text-[11px] font-medium text-cyan-100 flex items-center gap-1.5 animate-pulse shadow-[0_0_16px_rgba(0,229,255,0.35)]">
+                      <span className="w-2 h-2 rounded-full bg-[#00E5FF]" />
+                      <span>Sara acordou — a ouvir o teu pedido...</span>
+                    </div>
+                  )}
+
                   {/* Identidade limpa e não clicável por baixo do holograma */}
                   <div className="mt-3 flex flex-col items-center text-center pointer-events-none select-none">
                     <div className="text-base sm:text-lg font-extrabold tracking-[0.28em] uppercase text-white drop-shadow-[0_0_12px_rgba(0,229,255,0.5)]">
@@ -8563,7 +8754,17 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
               type="file"
               multiple
               accept="audio/*"
-              onChange={(e) => void handleLocalFileInputChange(e, 'Músicas', 'Músicas', 'audio/*')}
+              onChange={(e) => void handleLocalFileInputChange(e, 'Músicas', 'Músicas', 'audio/*', true)}
+              className="hidden"
+            />
+            <input
+              ref={localMusicFolderInputRef}
+              type="file"
+              multiple
+              {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+              onChange={(e) =>
+                void handleLocalFileInputChange(e, 'Músicas', 'Pasta de Músicas', 'audio folder', true)
+              }
               className="hidden"
             />
             <input
@@ -9410,6 +9611,14 @@ export const JarvisWorkspace: React.FC<JarvisWorkspaceProps> = ({
                       {entry.sender === 'sara' && entry.generatedDocument && (
                         <GeneratedDocumentCard doc={entry.generatedDocument} />
                       )}
+                      {entry.sender === 'sara' &&
+                        entry.webImages &&
+                        entry.webImages.length > 0 && (
+                          <WebImageResultCard
+                            images={entry.webImages}
+                            notice={entry.webImagesNotice}
+                          />
+                        )}
                       {entry.sender === 'sara' && entry.webActionUrl && (
                         <a
                           href={entry.webActionUrl}

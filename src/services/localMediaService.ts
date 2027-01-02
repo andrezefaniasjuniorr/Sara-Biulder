@@ -478,13 +478,15 @@ export async function indexSelectedFileList(
   fileList: FileList | File[],
   userId: string,
   isGuest: boolean,
-  folderHint?: string
+  folderHint?: string,
+  options?: { audioOnly?: boolean }
 ): Promise<LocalLibrarySnapshot> {
   const arr = Array.from(fileList || []);
   const platform: 'pc' | 'mobile' = isMobileDevice() ? 'mobile' : 'pc';
   const files: LocalDeviceFile[] = [];
   const subtitleFiles = new Map<string, File>();
   const storedItems: Array<{ meta: LocalDeviceFile; file?: File }> = [];
+  const audioOnly = Boolean(options?.audioOnly);
 
   for (const file of arr) {
     const rawRel =
@@ -492,7 +494,9 @@ export async function indexSelectedFileList(
       `${folderHint || (platform === 'mobile' ? 'Telemóvel' : 'Local')}/${file.name}`;
     const ext = getExtension(file.name);
     if (SUBTITLE_EXTS.has(ext)) {
-      subtitleFiles.set(rawRel.replace(/\.[^.]+$/, '').toLowerCase(), file);
+      if (!audioOnly) {
+        subtitleFiles.set(rawRel.replace(/\.[^.]+$/, '').toLowerCase(), file);
+      }
       continue;
     }
     const parts = rawRel.split('/');
@@ -501,21 +505,23 @@ export async function indexSelectedFileList(
     if (!kind && file.type) {
       const mime = file.type.toLowerCase();
       if (mime.startsWith('audio/')) kind = 'music';
-      else if (mime.startsWith('video/')) kind = 'video';
-      else if (mime.startsWith('image/')) kind = 'image';
+      else if (!audioOnly && mime.startsWith('video/')) kind = 'video';
+      else if (!audioOnly && mime.startsWith('image/')) kind = 'image';
       else if (
-        mime === 'application/pdf' ||
-        mime.startsWith('text/') ||
-        mime.includes('word') ||
-        mime.includes('excel') ||
-        mime.includes('spreadsheet') ||
-        mime.includes('presentation') ||
-        mime.includes('powerpoint')
+        !audioOnly &&
+        (mime === 'application/pdf' ||
+          mime.startsWith('text/') ||
+          mime.includes('word') ||
+          mime.includes('excel') ||
+          mime.includes('spreadsheet') ||
+          mime.includes('presentation') ||
+          mime.includes('powerpoint'))
       ) {
         kind = 'document';
       }
     }
     if (!kind) continue;
+    if (audioOnly && kind !== 'music' && kind !== 'audio') continue;
 
     const id = makeFileId(userId, rawRel);
     const meta: LocalDeviceFile = {
