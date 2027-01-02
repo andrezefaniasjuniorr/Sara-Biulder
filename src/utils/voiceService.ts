@@ -31,48 +31,33 @@ import {
   triggerShortFadeIn,
   triggerShortFadeOut,
 } from './voiceAudioChain';
-import {
-  SHERPA_LOCAL_MODEL_INFO,
-  checkSherpaLocalCachedOffline,
-  ensureSherpaLocalReady,
-  getSherpaLocalStatus,
-  isRemoteTtsSourceBlocked,
-  prewarmSherpaLocalInBackground,
-  subscribeSherpaLocalStatus,
-  synthesizeWithSherpaLocal,
-  type SherpaLocalStatus,
-} from './sherpaLocalTts';
-
 export {
   createSpeechResponseId,
   ensureSafeSpokenError,
   setLastUserQueryForSpeech,
-  SHERPA_LOCAL_MODEL_INFO,
-  checkSherpaLocalCachedOffline,
-  ensureSherpaLocalReady,
-  getSherpaLocalStatus,
-  isRemoteTtsSourceBlocked,
-  prewarmSherpaLocalInBackground,
-  subscribeSherpaLocalStatus,
 };
-export type { SpeechSource, SherpaLocalStatus };
+export type { SpeechSource };
 
 export const SARA_TEST_VOICE_PHRASE = 'Olá, sou a Sara. Estou aqui contigo, fala comigo.';
 
 /**
- * Perfil fixo e determinístico do Sherpa-ONNX local/offline (Piper/VITS pt_PT-dii-high.onnx).
- * Zero voz remota, zero Google Play, zero assinatura, zero motor externo do Android.
+ * Perfil fixo e determinístico de voz suave da Sara (sem Worker WASM nem importScripts).
+ * Padrão: velocidade 0.93, suavidade 65%, volume 95%.
  */
 export const SHERPA_TTS_FIXED_PROFILE = {
-  model: SHERPA_LOCAL_MODEL_INFO.filename,
-  origin: 'LOCAL_OFFLINE' as const,
-  preferredSpeakerOrder: ['dii'] as const,
-  noiseScale: SHERPA_LOCAL_MODEL_INFO.noiseScale,
-  noiseScaleW: SHERPA_LOCAL_MODEL_INFO.noiseScaleW,
+  model: 'pt_PT-dii-high.onnx',
+  preferredSpeakerOrder: ['dii', 'leticia', 'letícia'] as const,
+  noiseScale: 0.45,
+  noiseScaleW: 0.55,
   defaultRate: 0.93,
   defaultSmoothness: 0.65,
   defaultVolume: 0.95,
 } as const;
+
+// Purga automática da cache antiga do Sherpa WASM caso exista no telemóvel
+if (typeof window !== 'undefined' && 'caches' in window) {
+  window.caches.delete('sara-sherpa-offline-v1').catch(() => {});
+}
 
 export type VoiceLevel = 'short' | 'medium' | 'full';
 
@@ -2998,7 +2983,7 @@ export interface TtsDiagnosticEntry {
   paused: boolean;
 }
 
-export type TtsProvider = 'sherpa-local' | 'edge' | 'gemini';
+export type TtsProvider = 'edge' | 'gemini';
 export type EdgeTtsVoice = 'pt-BR-FranciscaNeural' | 'pt-PT-RaquelNeural';
 
 export interface TtsStatusSnapshot {
@@ -3007,14 +2992,10 @@ export interface TtsStatusSnapshot {
   unlockState: TtsUnlockState;
   provider: TtsProvider;
   edgeVoice: EdgeTtsVoice;
-  engine: 'sherpa-local' | 'edge' | 'gemini' | 'cache' | 'native';
-  modelName: string;
-  modelOrigin: 'LOCAL_OFFLINE';
-  isRemote: false;
-  localCacheReady: boolean;
-  localProgressPct: number;
-  localProgressLabel: string;
-  localState: 'idle' | 'loading' | 'ready' | 'error';
+  engine: 'edge' | 'gemini' | 'cache' | 'native';
+  isLocalVoice: boolean;
+  voiceOriginLabel: string;
+  remoteWarning: string | null;
   lastVoiceUsed: string;
   firstAudioMs: number | null;
   lastServerStatus: string;
@@ -3297,15 +3278,20 @@ export function resolveEffectiveVoiceParams(voiceName?: string | null): {
   };
 }
 
-export function listDetectedPortugueseVoices(): Array<{ name: string; lang: string; tag: string }> {
+export function listDetectedPortugueseVoices(): Array<{
+  name: string;
+  lang: string;
+  tag: string;
+  localService: boolean;
+}> {
   const sel = selectFreshNativeVoice();
   return sel.ptVoices.map((v) => {
     const tag = /let[ií]cia|rhvoice/i.test(v.name)
       ? 'RHVoice'
-      : /\bdii\b|sherpa/i.test(v.name)
+      : /\bdii\b|sherpa|piper|vits/i.test(v.name)
       ? 'SherpaTTS'
       : v.lang;
-    return { name: v.name, lang: v.lang, tag };
+    return { name: v.name, lang: v.lang, tag, localService: Boolean(v.localService) };
   });
 }
 
@@ -3322,19 +3308,33 @@ const ttsAudioCache = new Map<string, CachedTtsAudioEntry>();
 let ttsCallsThisTurn = 0;
 let ttsCacheHits = 0;
 let ttsFirstAudioMs: number | null = null;
-let ttsLastVoiceUsed: string = SHERPA_LOCAL_MODEL_INFO.filename;
+let ttsLastVoiceUsed: string = DEFAULT_EDGE_VOICE_ID;
+let ttsLastVoiceIsLocal = false;
+let ttsLastRemoteWarning: string | null = null;
 
 export function getTtsProviderPreference(): TtsProvider {
-  return 'sherpa-local';
+  if (typeof window === 'undefined') return 'edge';
+  try {
+    const saved = window.localStorage.getItem(TTS_PROVIDER_STORAGE_KEY);
+    return saved === 'gemini' ? 'gemini' : 'edge';
+  } catch {
+    return 'edge';
+  }
 }
 
 export function setTtsProviderPreference(provider: TtsProvider): void {
-  if (provider !== 'sherpa-local') {
-    pushTtsDiagnostic(
-      'warn',
-      `[BLOQUEADO REMOTO] Tentativa de ativar motor remoto "${provider}" bloqueada. Sara usa exclusivamente ${SHERPA_LOCAL_MODEL_INFO.filename} (LOCAL/OFFLINE).`
-    );
+  const next: TtsProvider = provider === 'gemini' ? 'gemini' : 'edge';
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(TTS_PROVIDER_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
   }
+  pushTtsDiagnostic(
+    'info',
+    `Motor de voz definido: ${next === 'gemini' ? 'Gemini TTS (servidor)' : 'Edge TTS (servidor)'} — reserva automática: voz local PT.`
+  );
   notifyTtsDiagnosticListeners();
 }
 
@@ -3349,11 +3349,17 @@ export function getEdgeTtsVoicePreference(): EdgeTtsVoice {
 }
 
 export function setEdgeTtsVoicePreference(voice: EdgeTtsVoice): void {
-  pushTtsDiagnostic(
-    'warn',
-    `[BLOQUEADO REMOTO] Voz remota "${voice}" desativada. A usar apenas ${SHERPA_LOCAL_MODEL_INFO.filename} (LOCAL/OFFLINE).`
-  );
-  ttsLastVoiceUsed = SHERPA_LOCAL_MODEL_INFO.filename;
+  const next: EdgeTtsVoice =
+    voice === 'pt-PT-RaquelNeural' ? 'pt-PT-RaquelNeural' : 'pt-BR-FranciscaNeural';
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(EDGE_VOICE_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
+  }
+  ttsLastVoiceUsed = next;
+  pushTtsDiagnostic('info', `Voz Edge TTS selecionada: ${next} (servidor neural gratuito).`);
   notifyTtsDiagnosticListeners();
 }
 
@@ -3362,8 +3368,8 @@ let mobileTtsUnlocked = false;
 let mobileTtsUnlockState: TtsUnlockState = 'locked';
 let ttsUnlockInFlight = false;
 let ttsLastError: string | null = null;
-let ttsLastEngine: 'sherpa-local' | 'edge' | 'gemini' | 'cache' | 'native' = 'sherpa-local';
-let ttsLastServerStatus = 'LOCAL/OFFLINE pronto';
+let ttsLastEngine: 'edge' | 'gemini' | 'cache' | 'native' = 'edge';
+let ttsLastServerStatus = '—';
 let ttsLastServerSizeKb: number | null = null;
 let ttsLastPlayStatus = '—';
 const ttsDiagnosticLogs: TtsDiagnosticEntry[] = [];
@@ -3495,45 +3501,40 @@ export function isMobileTtsUnlocked(): boolean {
 
 export function getTtsStatusSnapshot(): TtsStatusSnapshot {
   const flags = readRawTtsFlags();
-  const local = getSherpaLocalStatus();
-  const derivedStatus =
-    local.state === 'ready'
-      ? `LOCAL/OFFLINE OK (${local.modelName})`
-      : local.state === 'loading'
-      ? `A preparar local ${local.progressPct}%`
-      : local.state === 'error'
-      ? `ERRO LOCAL: ${local.error || 'falha no modelo'}`
-      : ttsLastServerStatus;
+  const originLabel =
+    ttsLastEngine === 'native'
+      ? ttsLastVoiceIsLocal
+        ? 'LOCAL (dispositivo)'
+        : 'REMOTO (app externa/rede)'
+      : ttsLastEngine === 'cache'
+      ? 'CACHE (memória)'
+      : 'SERVIDOR (Edge/Gemini)';
   return {
-    supported: typeof Audio !== 'undefined' && typeof Worker !== 'undefined',
+    supported: flags.supported,
     unlocked: mobileTtsUnlocked,
     unlockState: mobileTtsUnlockState,
-    provider: 'sherpa-local',
+    provider: getTtsProviderPreference(),
     edgeVoice: getEdgeTtsVoicePreference(),
-    engine: 'sherpa-local',
-    modelName: local.modelName,
-    modelOrigin: 'LOCAL_OFFLINE',
-    isRemote: false,
-    localCacheReady: local.cachedOffline,
-    localProgressPct: local.progressPct,
-    localProgressLabel: local.progressLabel,
-    localState: local.state,
-    lastVoiceUsed: local.modelName,
+    engine: ttsLastEngine,
+    isLocalVoice: ttsLastEngine === 'native' ? ttsLastVoiceIsLocal : ttsLastEngine === 'cache',
+    voiceOriginLabel: originLabel,
+    remoteWarning: ttsLastRemoteWarning,
+    lastVoiceUsed: ttsLastVoiceUsed,
     firstAudioMs: ttsFirstAudioMs,
-    lastServerStatus: derivedStatus,
+    lastServerStatus: ttsLastServerStatus,
     lastServerSizeKb: ttsLastServerSizeKb,
     lastPlayStatus: ttsLastPlayStatus,
     callsLastTurn: ttsCallsThisTurn,
     maxCallsPerTurn: MAX_TTS_BLOCKS_PER_TURN,
     cacheHits: ttsCacheHits,
-    voicesCount: 1,
-    selectedVoice: `${local.modelName} [LOCAL/OFFLINE]`,
+    voicesCount: flags.voicesCount,
+    selectedVoice: flags.selectedVoice,
     speaking: flags.speaking,
     pending: flags.pending,
     paused: flags.paused,
     silenced: saraSilenciada,
     callMode: saraModoChamada,
-    lastError: local.error || ttsLastError,
+    lastError: ttsLastError,
   };
 }
 
@@ -3586,9 +3587,12 @@ export function unlockMobileAudio(forceRetry = false): void {
     // ignore WebAudio errors
   }
 
-  // 2. Pré-carregar exclusivamente o Sherpa local/offline (nunca vozes externas/Android!)
+  // 2. Limpar cache antiga do Worker WASM e aquecer seleção de voz PT local gratuita
   try {
-    prewarmSherpaLocalInBackground();
+    if ('caches' in window) {
+      window.caches.delete('sara-sherpa-offline-v1').catch(() => {});
+    }
+    pickBestFemalePortugueseVoice();
   } catch {
     // ignore
   }
@@ -3699,9 +3703,157 @@ async function requestServerTtsAudio(
 ): Promise<ServerTtsResult> {
   const src: SpeechSource = meta?.source || activeSpeechSource || 'assistant_reply';
   const respId = meta?.responseId || activeSpeechResponseId || 'n/a';
-  const blockedMsg = `[BLOQUEADO REMOTO] Chamada TTS remota bloqueada (origem=${src}, resp=${respId}, lang=${lang}, override=${overrideVoice || 'none'}, chars=${String(text || '').length}, sig=${signal ? 'yes' : 'no'}). Use apenas Sherpa local offline.`;
-  pushTtsDiagnostic('error', blockedMsg);
-  return { ok: false, error: blockedMsg, provider: 'sherpa-local' };
+  const trimmedText = applySpeechContentGuard(
+    String(text || '').replace(/\s+/g, ' ').trim(),
+    src,
+    respId
+  );
+  if (!trimmedText) {
+    return { ok: false, error: 'Texto vazio ou bloqueado pelo filtro de conteúdo.' };
+  }
+
+  const provider: TtsProvider = getTtsProviderPreference();
+  const edgeVoice: EdgeTtsVoice =
+    overrideVoice === 'pt-PT-RaquelNeural' || overrideVoice === 'pt-BR-FranciscaNeural'
+      ? overrideVoice
+      : getEdgeTtsVoicePreference();
+  const requestedVoice = provider === 'gemini' ? 'Kore' : edgeVoice;
+  const cacheKey = buildTtsCacheKey(trimmedText, provider, requestedVoice, lang);
+
+  const cached = ttsAudioCache.get(cacheKey);
+  if (cached) {
+    ttsCacheHits += 1;
+    const { url, sizeKb } = base64ToAudioBlobUrl(cached.base64, cached.mimeType);
+    ttsLastEngine = 'cache';
+    ttsLastVoiceUsed = cached.voice;
+    ttsLastVoiceIsLocal = false;
+    ttsLastRemoteWarning = null;
+    ttsLastServerStatus = `OK (cache ${cached.provider})`;
+    ttsLastServerSizeKb = sizeKb;
+    pushTtsDiagnostic(
+      'info',
+      `[VOZ EXATA] [VOZ FALADA] motor=cache (${cached.provider}) | modelo=${cached.model} | voz=${cached.voice} | origem=CACHE_MEMORIA | resp=${respId} | ${sizeKb} KB | texto="${trimmedText.slice(0, 260)}"`
+    );
+    return {
+      ok: true,
+      blobUrl: url,
+      sizeKb,
+      mimeType: cached.mimeType,
+      model: cached.model,
+      provider: cached.provider,
+      voice: cached.voice,
+      elapsedMs: 0,
+      fromCache: true,
+    };
+  }
+
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (provider === 'gemini') {
+    const customKey = ttsApiKeyProvider?.() || '';
+    if (customKey) headers['X-Gemini-Api-Key'] = customKey;
+  }
+
+  pushTtsDiagnostic(
+    'info',
+    `[VOZ EXATA] [VOZ FALADA] motor=${provider} | modelo=${provider === 'gemini' ? 'gemini-tts' : 'edge-tts-neural'} | voz=${requestedVoice} | origem=REMOTO (servidor) | resp=${respId} | texto="${trimmedText.slice(0, 260)}"`
+  );
+
+  try {
+    const res = await fetch('/api/jarvis', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        action: 'tts_speak',
+        provider,
+        text: trimmedText,
+        voice: requestedVoice,
+        edgeVoice,
+        geminiVoice: 'Kore',
+        lang,
+      }),
+      signal,
+    });
+    const elapsedMs = Math.round(
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0
+    );
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok || !data?.audioBase64) {
+      const errMsg = String(data?.error || data?.apiError || `HTTP ${res.status}`);
+      ttsLastServerStatus = `ERRO ${res.status}: ${errMsg.slice(0, 80)}`;
+      ttsLastError = errMsg;
+      pushTtsDiagnostic(
+        'warn',
+        `Servidor TTS (${provider}) falhou em ${elapsedMs}ms (${errMsg}) — a usar voz local PT de reserva.`
+      );
+      return {
+        ok: false,
+        httpStatus: res.status,
+        elapsedMs,
+        provider,
+        error: errMsg,
+      };
+    }
+
+    const mimeType = String(data.mimeType || 'audio/mpeg');
+    const resolvedVoice = String(data.voice || requestedVoice);
+    const resolvedModel = String(data.model || (provider === 'gemini' ? 'gemini-tts' : 'edge-tts'));
+    const resolvedProvider: TtsProvider = data.provider === 'gemini' ? 'gemini' : 'edge';
+    const { url, sizeKb } = base64ToAudioBlobUrl(String(data.audioBase64), mimeType);
+
+    ttsAudioCache.set(cacheKey, {
+      base64: String(data.audioBase64),
+      mimeType,
+      sizeKb,
+      model: resolvedModel,
+      provider: resolvedProvider,
+      voice: resolvedVoice,
+    });
+    while (ttsAudioCache.size > TTS_CACHE_MAX_ENTRIES) {
+      const oldestKey = ttsAudioCache.keys().next().value;
+      if (!oldestKey) break;
+      ttsAudioCache.delete(oldestKey);
+    }
+
+    ttsLastEngine = resolvedProvider;
+    ttsLastVoiceUsed = resolvedVoice;
+    ttsLastVoiceIsLocal = false;
+    ttsLastRemoteWarning = null;
+    ttsLastServerStatus = `OK (${resolvedProvider === 'gemini' ? 'Gemini TTS' : 'Edge TTS'})`;
+    ttsLastServerSizeKb = sizeKb;
+    ttsLastError = null;
+    pushTtsDiagnostic(
+      'info',
+      `Servidor TTS OK | motor=${resolvedProvider} | modelo=${resolvedModel} | voz=${resolvedVoice} | origem=SERVIDOR (sem app externa/Google Play) | ${sizeKb} KB | ${elapsedMs}ms`
+    );
+    return {
+      ok: true,
+      blobUrl: url,
+      sizeKb,
+      mimeType,
+      model: resolvedModel,
+      provider: resolvedProvider,
+      voice: resolvedVoice,
+      elapsedMs,
+      httpStatus: res.status,
+      fromCache: false,
+    };
+  } catch (err: any) {
+    const elapsedMs = Math.round(
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0
+    );
+    if (signal?.aborted) {
+      return { ok: false, error: 'cancelled', provider, elapsedMs };
+    }
+    const errMsg = err?.message || String(err);
+    ttsLastServerStatus = `ERRO rede: ${errMsg.slice(0, 60)}`;
+    ttsLastError = errMsg;
+    pushTtsDiagnostic(
+      'warn',
+      `Servidor TTS inacessível (${errMsg}) — a usar voz local PT de reserva.`
+    );
+    return { ok: false, error: errMsg, provider, elapsedMs };
+  }
 }
 
 function playBlobOnSharedAudioElement(
@@ -3857,8 +4009,7 @@ function playBlobOnSharedAudioElement(
       audioEl.src = blobUrl;
       audioEl.muted = false;
       audioEl.currentTime = 0;
-      // Sherpa local WAV já foi sintetizado na velocidade pedida — evita abrandar duas vezes!
-      audioEl.playbackRate = ttsLastEngine === 'sherpa-local' ? 1.0 : Math.max(0.75, Math.min(1.25, tuning.rate));
+      audioEl.playbackRate = Math.max(0.75, Math.min(1.25, tuning.rate));
       try {
         (audioEl as any).preservesPitch = true;
         (audioEl as any).webkitPreservesPitch = true;
@@ -3915,39 +4066,43 @@ function getAllSpeechVoicesSafe(): SpeechSynthesisVoice[] {
 }
 
 function pickPreferredVoiceFromList(pool: SpeechSynthesisVoice[]): SpeechSynthesisVoice {
-  // Seleção determinística da voz feminina mais suave em português (Sherpa Piper/VITS Dii -> RHVoice Letícia -> Google feminina)
-  const sherpaDii = pool.find((v) => /\bdii\b/i.test(v.name));
+  // Prioriza SEMPRE vozes GRATUITAS LOCAIS/OFFLINE instaladas no telemóvel (localService === true)
+  // para evitar apps externas/vozes remotas que possam injetar avisos de assinatura/Google Play.
+  const localPool = pool.filter((v) => v.localService);
+  const activePool = localPool.length > 0 ? localPool : pool;
+
+  const sherpaDii = activePool.find((v) => /\bdii\b/i.test(v.name));
   if (sherpaDii) return sherpaDii;
 
-  const sherpaOther = pool.find(
+  const sherpaOther = activePool.find(
     (v) => /sherpa|piper|vits/i.test(v.name) && !/male|duarte|antonio|antónio|daniel|pedro/i.test(v.name)
   );
   if (sherpaOther) return sherpaOther;
 
-  const rhvoiceLeticia = pool.find((v) => /let[ií]cia/i.test(v.name));
+  const rhvoiceLeticia = activePool.find((v) => /let[ií]cia/i.test(v.name));
   if (rhvoiceLeticia) return rhvoiceLeticia;
 
-  const rhvoiceAny = pool.find((v) => /rhvoice/i.test(v.name));
+  const rhvoiceAny = activePool.find((v) => /rhvoice/i.test(v.name));
   if (rhvoiceAny) return rhvoiceAny;
 
-  const googleFemale = pool.find(
+  const googleFemale = activePool.find(
     (v) =>
       /google/i.test(v.name) &&
       !/male|duarte|antonio|antónio|daniel|pedro/i.test(v.name)
   );
   if (googleFemale) return googleFemale;
 
-  const preferredFemale = pool.find((v) =>
+  const preferredFemale = activePool.find((v) =>
     /francisca|raquel|maria|joana|luciana|vitoria|vitória|camila|ines|inês|fernanda|helena|female/i.test(
       v.name
     )
   );
   if (preferredFemale) return preferredFemale;
 
-  const nonMale = pool.find(
+  const nonMale = activePool.find(
     (v) => !/duarte|antonio|antónio|daniel|pedro|ricardo|tiago|male/i.test(v.name)
   );
-  return nonMale || pool[0];
+  return nonMale || activePool[0];
 }
 
 function selectFreshNativeVoice(providedVoices?: SpeechSynthesisVoice[]): {
@@ -4138,6 +4293,10 @@ function speakRealSentenceNativeFallback(
 
       const selectedVoice = selection.voice!;
       const chosenLabel = `${selectedVoice.name} (${selectedVoice.lang})`;
+      const isLocal = Boolean(selectedVoice.localService);
+      const originLabel = isLocal
+        ? 'LOCAL (dispositivo)'
+        : 'REMOTO (app externa/rede — pode injetar avisos)';
       const effectiveParams = resolveEffectiveVoiceParams(selectedVoice.name);
       const engineKind = /sherpa|piper|vits|\bdii\b/i.test(selectedVoice.name)
         ? SHERPA_TTS_FIXED_PROFILE.model
@@ -4145,9 +4304,17 @@ function speakRealSentenceNativeFallback(
         ? 'rhvoice-pt'
         : 'system-tts-pt';
       ttsLastVoiceUsed = chosenLabel;
+      ttsLastVoiceIsLocal = isLocal;
+      if (!isLocal) {
+        const warnText = `A voz nativa ativa "${selectedVoice.name}" é REMOTA/EXTERNA (${selectedVoice.lang}). Se ouvires aviso de assinatura ou Google Play, vem dessa app/voz.`;
+        ttsLastRemoteWarning = warnText;
+        pushTtsDiagnostic('warn', `[VOZ EXATA] [AVISO ORIGEM] ${warnText}`);
+      } else {
+        ttsLastRemoteWarning = null;
+      }
       pushTtsDiagnostic(
         'info',
-        `Nativo válido | modelo=${engineKind} | speaker="${selectedVoice.name}" | lang=pt-BR | vel=${effectiveParams.rate.toFixed(2)} | tom=${effectiveParams.pitch.toFixed(2)} | vol=${Math.round(effectiveParams.volume * 100)}% | suav=${Math.round(effectiveParams.smoothness * 100)}% | noiseScale=${effectiveParams.noiseScale} | noiseScaleW=${effectiveParams.noiseScaleW} | total=${totalCount} vozes | pt=${ptCount}: ${ptListLog}`
+        `[VOZ EXATA] Nativo ativo | motor=native | modelo=${engineKind} | voz="${selectedVoice.name}" | origem=${originLabel} | localService=${String(isLocal)} | lang=pt-BR | vel=${effectiveParams.rate.toFixed(2)} | tom=${effectiveParams.pitch.toFixed(2)} | vol=${Math.round(effectiveParams.volume * 100)}% | suav=${Math.round(effectiveParams.smoothness * 100)}% | total=${totalCount} vozes | pt=${ptCount}: ${ptListLog}`
       );
 
       let done = false;
@@ -4380,6 +4547,13 @@ function createServerAudioStreamingSession(
     queue.length = 0;
     bufferedTextParts.length = 0;
     stopSharedTtsAudioElement();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
     if (activeStreamingAbortFn === abortThisSession) {
       activeStreamingAbortFn = null;
     }
@@ -4494,68 +4668,20 @@ function createServerAudioStreamingSession(
     if (queuedBlockCount >= MAX_TTS_BLOCKS_PER_TURN) return;
     queuedBlockCount += 1;
 
-    if (isRemoteTtsSourceBlocked(SHERPA_LOCAL_MODEL_INFO.workerPath)) {
-      pushTtsDiagnostic('error', '[BLOQUEADO REMOTO] Tentativa de usar fonte remota bloqueada.');
-      return;
-    }
-
-    const tuning = getVoiceTuningSettings();
     const controller = new AbortController();
     abortControllers.add(controller);
-    const localStartedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
     ttsCallsThisTurn += 1;
-    ttsLastEngine = 'sherpa-local';
-    ttsLastVoiceUsed = SHERPA_LOCAL_MODEL_INFO.filename;
-    pushTtsDiagnostic(
-      'info',
-      `[VOZ FALADA] [SHERPA LOCAL OFFLINE] modelo=${SHERPA_LOCAL_MODEL_INFO.filename} | origem=LOCAL/OFFLINE | remoto=NAO | vel=${tuning.rate.toFixed(2)} | suav=${Math.round(tuning.smoothness * 100)}% | vol=${Math.round(tuning.volume * 100)}% | noiseScale=${SHERPA_LOCAL_MODEL_INFO.noiseScale} | noiseScaleW=${SHERPA_LOCAL_MODEL_INFO.noiseScaleW} | bloco=${queuedBlockCount} | texto="${guarded.slice(0, 260)}"`
-    );
     notifyTtsDiagnosticListeners();
 
-    const fetchPromise: Promise<ServerTtsResult> = synthesizeWithSherpaLocal(guarded, {
-      speed: tuning.rate,
-      sid: SHERPA_LOCAL_MODEL_INFO.sid,
-      signal: controller.signal,
-    })
-      .then((res) => {
-        ttsLastEngine = 'sherpa-local';
-        ttsLastVoiceUsed = res.modelName;
-        ttsLastServerStatus = `OK LOCAL/OFFLINE (${res.modelName})`;
-        ttsLastServerSizeKb = res.sizeKb;
-        ttsLastError = null;
-        pushTtsDiagnostic(
-          'info',
-          `[SHERPA LOCAL OK] modelo=${res.modelName} | origem=LOCAL/OFFLINE | sr=${res.sampleRate}Hz | dur=${res.durationSec}s | gerado=${res.genMs}ms | total=${Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - localStartedAt)}ms | ${res.sizeKb} KB | rms=${res.rms} | noiseScale=${res.noiseScale} | noiseScaleW=${res.noiseScaleW}`
-        );
-        notifyTtsDiagnosticListeners();
-        return {
-          ok: true,
-          blobUrl: res.blobUrl,
-          sizeKb: res.sizeKb,
-          provider: 'sherpa-local' as TtsProvider,
-          voice: res.modelName,
-        };
-      })
-      .catch((err: any) => {
-        const msg = err?.message || String(err);
-        if (!controller.signal.aborted) {
-          ttsLastError = msg;
-          ttsLastServerStatus = `ERRO LOCAL: ${msg}`;
-          pushTtsDiagnostic(
-            'error',
-            `[SHERPA LOCAL ERRO] ${msg} | Silêncio mantido (sem fallback remoto nem motor externo Android).`
-          );
-          notifyTtsDiagnosticListeners();
-        }
-        return {
-          ok: false,
-          error: msg,
-          provider: 'sherpa-local' as TtsProvider,
-        };
-      })
-      .finally(() => {
-        abortControllers.delete(controller);
-      });
+    const fetchPromise: Promise<ServerTtsResult> = requestServerTtsAudio(
+      guarded,
+      controller.signal,
+      undefined,
+      'pt-PT',
+      { source: mySource, responseId: myResponseId }
+    ).finally(() => {
+      abortControllers.delete(controller);
+    });
 
     queue.push({ text: guarded, mode: 'server', fetchPromise });
     void runPump();
@@ -4571,11 +4697,11 @@ function createServerAudioStreamingSession(
         currentUtteranceNormalized = normalizeForRepeatCheck(item.text);
         recordSpokenEcho(item.text);
 
-        if (!item.fetchPromise) {
-          pushTtsDiagnostic(
-            'error',
-            '[BLOQUEADO REMOTO] Bloco sem origem Sherpa local offline rejeitado (sem fallback).'
-          );
+        if (item.mode === 'native' || !item.fetchPromise) {
+          await speakRealSentenceNativeFallback(item.text, isStillActive, handleRealPlaybackState, {
+            source: mySource,
+            responseId: myResponseId,
+          });
           continue;
         }
 
@@ -4600,16 +4726,24 @@ function createServerAudioStreamingSession(
             isStillActive,
             handleRealPlaybackState
           );
-          if (!playRes.played && isStillActive()) {
+          if (!playRes.played && isStillActive() && playRes.reason !== 'cancelled') {
             pushTtsDiagnostic(
-              'error',
-              `[SHERPA LOCAL ERRO] Reprodução WAV falhou (${playRes.reason}). Silêncio mantido (nunca cai para outra voz).`
+              'warn',
+              `Reprodução servidor falhou (${playRes.reason}) — reserva automática para voz local PT.`
+            );
+            await speakRealSentenceNativeFallback(
+              item.text,
+              isStillActive,
+              handleRealPlaybackState,
+              { source: mySource, responseId: myResponseId }
             );
           }
         } else if (isStillActive()) {
-          // Estrito: se o modelo local falhar -> silêncio + erro no log. Nunca cair para outra voz!
-          ttsLastPlayStatus = 'silêncio (falha local)';
-          notifyTtsDiagnosticListeners();
+          // Reserva automática: se o servidor TTS falhar, fala com voz local PT instalada (nunca muda!)
+          await speakRealSentenceNativeFallback(item.text, isStillActive, handleRealPlaybackState, {
+            source: mySource,
+            responseId: myResponseId,
+          });
         }
       }
     } finally {
@@ -4696,8 +4830,8 @@ function createServerAudioStreamingSession(
 }
 
 /**
- * Botão "Testar voz": testa EXCLUSIVAMENTE o Sherpa local/offline (pt_PT-dii-high.onnx).
- * Nunca usa voz remota, Google Play, assinatura ou motor padrão do Android.
+ * Botão "Testar voz": usa o motor restaurado (Edge TTS no servidor, com reserva automática
+ * para voz gratuita local PT do dispositivo) — sem Worker WASM, sem ExceptionInfo, sem silêncio.
  */
 export function testSaraVoice(phrase = SARA_TEST_VOICE_PHRASE): void {
   if (typeof window === 'undefined') return;
@@ -4710,12 +4844,14 @@ export function testSaraVoice(phrase = SARA_TEST_VOICE_PHRASE): void {
   activeStreamingAbortFn?.();
   activeStreamingAbortFn = null;
 
-  ttsLastEngine = 'sherpa-local';
-  ttsLastVoiceUsed = SHERPA_LOCAL_MODEL_INFO.filename;
+  const provider = getTtsProviderPreference();
+  const edgeVoice = getEdgeTtsVoicePreference();
+  ttsLastEngine = provider;
+  ttsLastVoiceUsed = provider === 'gemini' ? 'Kore' : edgeVoice;
   ttsCallsThisTurn = 0;
   pushTtsDiagnostic(
     'info',
-    `Teste Sherpa LOCAL/OFFLINE iniciado (${SHERPA_LOCAL_MODEL_INFO.filename}): "${cleanText}"${
+    `[VOZ EXATA] Teste de voz iniciado | motor=${provider} | voz=${ttsLastVoiceUsed} | reserva=voz local PT | texto="${cleanText}"${
       saraSilenciada ? ' (aviso: Sara silenciada)' : ''
     }`
   );

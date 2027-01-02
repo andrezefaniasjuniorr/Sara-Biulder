@@ -1,13 +1,2 @@
 /*
   Permissions-Policy: microphone=(self), camera=(self)
-
-/sherpa-tts/*.wasm
-  Content-Type: application/wasm
-  Cache-Control: public, max-age=2592000, immutable
-
-/sherpa-tts/model/*.onnx
-  Content-Type: application/octet-stream
-  Cache-Control: public, max-age=2592000, immutable
-
-/sherpa-tts/*
-  Cache-Control: public, max-age=2592000, immutable

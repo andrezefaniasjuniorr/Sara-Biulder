@@ -3,6 +3,7 @@ import { CheckCircle2, AlertTriangle, XCircle, ClipboardCheck, Loader2 } from 'l
 import {
   getTtsStatusSnapshot,
   getVoiceTuningSettings,
+  listDetectedPortugueseVoices,
 } from '../../utils/voiceService';
 import { getImageDiagnosticLogs } from '../../services/imageGenService';
 import { getWebActionLogs } from '../../utils/webActionIntent';
@@ -84,24 +85,22 @@ export const SaraAuditPanel: React.FC<SaraAuditPanelProps> = ({
           : 'Microfone indisponível neste navegador ou sem permissão HTTPS.',
     });
 
-    // 3. Voz Sherpa LOCAL/OFFLINE (pt_PT-dii-high.onnx — zero remoto, zero Google Play)
+    // 3. Voz (Edge TTS restaurado + reserva gratuita local PT)
     const tts = getTtsStatusSnapshot();
     const tuning = getVoiceTuningSettings();
+    const ptVoices = listDetectedPortugueseVoices();
+    const localPtVoices = ptVoices.filter((v) => v.localService);
+    const hasSpecial = ptVoices.some((v) => /dii|sherpa|let[ií]cia|rhvoice/i.test(v.name));
     items.push({
       id: 'voice',
-      label: 'Voz Sherpa local/offline (sem remoto/Google Play)',
-      status:
-        tts.localState === 'ready'
-          ? 'pass'
-          : tts.localState === 'error'
-          ? 'fail'
-          : 'warn',
-      detail: `Modelo=${tts.modelName} | Origem=${
-        tts.isRemote ? 'REMOTO (BLOQUEADO!)' : 'LOCAL/OFFLINE'
-      } | Cache avião=${tts.localCacheReady ? 'Sim' : `${tts.localProgressPct}%`} | HTML=${
+      label: 'Voz (Edge TTS + reserva local PT)',
+      status: tts.remoteWarning ? 'warn' : online || ptVoices.length > 0 ? 'pass' : 'fail',
+      detail: `Motor=${tts.engine} | Voz=${tts.lastVoiceUsed} | Origem=${tts.voiceOriginLabel} | HTML=${
         tts.unlocked ? 'Pronto' : 'Pendente'
-      } | Remoto/Android TTS=Bloqueado | 1.º som=${
-        lastTtsFirstMs !== null ? `${lastTtsFirstMs}ms` : '—'
+      } | Vozes pt=${ptVoices.length} (${localPtVoices.length} local)${
+        hasSpecial ? ' [Dii/Letícia detetada]' : ''
+      } | 1.º som=${lastTtsFirstMs !== null ? `${lastTtsFirstMs}ms` : '—'}${
+        tts.remoteWarning ? ` | AVISO: ${tts.remoteWarning}` : ''
       }`,
     });
 
